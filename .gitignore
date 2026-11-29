@@ -12,3 +12,8 @@ _to_delete/
 
 # FAA NMS-API spec files saved from email (local only; never commit)
 tools/canopy-proxy/nms-docs/
+
+# Python test/bytecode caches
+__pycache__/
+*.pyc
+.pytest_cache/

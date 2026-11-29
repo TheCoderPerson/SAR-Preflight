@@ -320,33 +320,44 @@ describe('elevation (USGS 3DEP, Open-Meteo fallback)', () => {
 });
 
 // ------------------------------------------------------------------
-describe('utility wires (PG&E feeders + CEC transmission)', () => {
-  const line = fc([{ type: 'Feature', properties: { FEEDERID: 'X1' },
+describe('utility wires (CEC transmission)', () => {
+  const line = fc([{ type: 'Feature', properties: { Name: 'CEC 115kV', kV: '115', Status: 'Operational' },
     geometry: { type: 'LineString', coordinates: [[-121.0, 38.65], [-121.01, 38.66]] } }]);
 
   it('SW offline copies make the line "cached" and are not re-saved', async () => {
     const hdr = { headers: { 'X-SAR-SW-Cache': Date.now() - 86400000 } };
-    route({ DRPComplianceRelProd: resp(line, hdr), Transmission_Line: resp(fc([]), hdr) });
+    route({ Transmission_Line: resp(line, hdr) });
     await app.fetchUtilityWires(bbox(A.lat, A.lng));
     expect(S.sectionMeta.obstacles.sources.utility.status).toBe('cached');
     expect(cached('utility_wires')).toBe(false);
   });
 
   it('one source cached, the other live → still "cached" (the live one cannot relabel it)', async () => {
-    route({ DRPComplianceRelProd: resp(line, { headers: { 'X-SAR-SW-Cache': 'unknown' } }), Transmission_Line: resp(fc([])) });
-    await app.fetchUtilityWires(bbox(A.lat, A.lng));
-    expect(S.sectionMeta.obstacles.sources.utility.status).toBe('cached');
+    const extra = {
+      id: 'synth-cached', category: 'utility_transmission', label: 'Synthetic Cached',
+      url: 'https://example.test/arcgis/rest/services/SyntheticWire/FeatureServer/0',
+      maxRecordCount: 2000, bbox: { west: -125, south: 32, east: -113, north: 43 },
+      fields: { name: 'Name' },
+    };
+    core.UTILITY_WIRE_SOURCES.push(extra);
+    try {
+      route({ SyntheticWire: resp(line, { headers: { 'X-SAR-SW-Cache': 'unknown' } }), Transmission_Line: resp(fc([])) });
+      await app.fetchUtilityWires(bbox(A.lat, A.lng));
+      expect(S.sectionMeta.obstacles.sources.utility.status).toBe('cached');
+    } finally {
+      core.UTILITY_WIRE_SOURCES.pop();
+    }
   });
 
   it('a late answer for the previous area does not draw into the new layers', async () => {
     const pending = [];
     route({ arcgis: () => new Promise(r => pending.push(r)), ArcGIS: () => new Promise(r => pending.push(r)) });
     const a = app.fetchUtilityWires(bbox(A.lat, A.lng));
-    route({ DRPComplianceRelProd: resp(fc([])), Transmission_Line: resp(fc([])) });
+    route({ Transmission_Line: resp(fc([])) });
     await app.fetchUtilityWires(bbox(A.lat + 0.001, A.lng));
     pending.forEach(r => r(resp(line)));
     await a;
-    expect(S.utilityWireCounts.utility_distribution || 0).toBe(0);
+    expect(S.utilityWireCounts.utility_transmission || 0).toBe(0);
   });
 });
 

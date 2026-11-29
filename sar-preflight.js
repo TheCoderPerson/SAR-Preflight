@@ -11,7 +11,7 @@ const S = {
   areaCenter: null, areaBounds: null, areaType: null, areaCoords: [],
   drawHandler: null, panelOpen: true, activeTab: 'wx',
   mapLayers: {}, wireHazardCounts: {}, faaCharts: {},
-  utilityWireCounts: {}, utilityWireInfo: {}, // CA utility circuits (PG&E GRIP / CEC), keyed by category / source id
+  utilityWireCounts: {}, utilityWireInfo: {}, // CA utility circuits (CEC transmission), keyed by category / source id
   // Cached live data
   wx: {}, wind: {}, elev: {}, astro: {}, notams: [],
   metar: null,              // observed aviation weather (ceiling / vis / flight category)
@@ -92,6 +92,13 @@ const S = {
   _responsePicking: false,  // false | 'staging' | 'start' — armed: the next map tap sets that point
   _responseTimer: null,     // debounce for observer changes
   _responseMemo: null,      // Map<routeKey, leg> — session-scoped, bounded
+  // Offline OSM Data Packs (US) — cached installed list + remote manifest catalog
+  _osmPacks: null,          // Array of installed pack metadata records (null = not loaded yet)
+  _osmManifestPacks: [],    // Merged available packs from OSM_PACK_MANIFEST_URLS
+  _osmManifestLoaded: false,
+  _osmManifestUrls: null,   // Optional override array of manifest URLs (for tests / custom mirrors)
+  _osmPackBusy: false,
+  _osmExtraMeta: {},        // Per-layer counts/truncation info (e.g. osm_poles { total, shown, truncated })
 };
 
 // ============================================================
@@ -1524,11 +1531,16 @@ function _resetPanelForNewArea() {
 }
 
 // Every map layer one area's fetches fill.
+const OSM_EXTRA_LAYER_IDS = [
+  'osm_poles', 'osm_substations', 'osm_aviation_sports', 'osm_emergency_stations',
+  'osm_sensitive_sites', 'osm_unnamed_tracks', 'osm_barriers', 'osm_staging',
+  'osm_railways', 'osm_landmarks',
+];
 const AREA_DATA_LAYERS = ['airports', 'nws_alerts', 'cell_towers', 'fire_perimeters', 'emergency_lz', 'swap_radius',
   'faa_class_airspace', 'faa_sua', 'faa_tfr', 'faa_laanc', 'faa_ns_restrictions', 'faa_prohibited', 'faa_obstacles',
   'dams', 'wilderness', 'national_parks', 'hms_smoke', 'avalanche', 'hospitals', 'trails',
   'usfs_roads', 'usfs_trails', 'mvum_roads', 'mvum_trails', 'blm_gtlf', 'public_lands', 'nhd_water',
-  'buildings'];
+  'buildings', ...OSM_EXTRA_LAYER_IDS];
 
 // Forget everything that was fetched FOR AN AREA: state, map layers, cards.
 // One list, used when the area is cleared and when a different area replaces
@@ -1553,6 +1565,7 @@ function _dropAreaData() {
   S.faaAirspace = null; S.nearbyAirports = [];
   S.faaObstacles = null; S.protectedAreas = null;
   S.wireHazardCounts = {}; S.utilityWireCounts = {}; S.utilityWireInfo = {}; S.towerCount = 0;
+  S._osmExtraMeta = {};
   // Smoke, avalanche, land ownership, sun times
   S.hmsSmoke = null; S.avalanche = null;
   S.publicLands = null; S.landStatus = null;
@@ -1768,6 +1781,7 @@ async function processArea(layer, type) {
     fetchWaterFeatures(bounds),
     fetchHospitals(bounds),
     fetchTrails(bounds),
+    fetchOsmExtraLayers(bounds),
   ]);
   // A newer area (or a clear) took over while these were loading: its own
   // processArea computes the derived data — don't overwrite it with ours.
@@ -5457,6 +5471,25 @@ async function fetchNearbyAirports(center, bounds) {
   try {
     const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
     const pad = 0.8; // ~55nm buffer for airport search
+
+    // Zero-Overpass local query when installed offline OSM pack(s) cover the padded bbox.
+    const packHit = _canHaveInstalledOsmPacks(bounds, pad)
+      ? await _queryInstalledOsmPacks(bounds, pad, { needCells: false }) : null;
+    if (!_requestCurrent(tok)) return;
+    if (packHit && typeof queryOsmPackAirports === 'function') {
+      const data = queryOsmPackAirports(packHit.packs, packHit.bbox);
+      commit(data);
+      clearDataSourceError('Airports');
+      markSection('airspace', {
+        source: 'airports',
+        status: 'cached',
+        cachedAt: packHit.osmTimestampMs,
+        cachedLabel: 'OSM pack',
+        error: null,
+      });
+      return;
+    }
+
     const bbox = `${sw.lat - pad},${sw.lng - pad},${ne.lat + pad},${ne.lng + pad}`;
 
     // Network first: a stored copy used to be served (and labeled LIVE when
@@ -5511,7 +5544,7 @@ function _parseOverpassAirports(data) {
   data.elements.forEach(el => {
     const tags = el.tags || {};
     const isHelipad = tags.aeroway === 'helipad';
-    const isAerodrome = tags.aeroway === 'aerodrome';
+    const isAerodrome = tags.aeroway === 'aerodrome' || tags.aeroway === 'airstrip';
     if (!isHelipad && !isAerodrome) return;
 
     // Get coordinates (node has lat/lon directly, way/relation uses center)
@@ -5526,7 +5559,7 @@ function _parseOverpassAirports(data) {
     seen.add(coordKey);
 
     // Determine identifier
-    const icao = tags.icao || tags.ref || tags.faa || tags['ref:ICAO'] || '';
+    const icao = tags.icao || tags.ref || tags.faa || tags['faa:lid'] || tags['ref:ICAO'] || '';
     const name = tags.name || tags['name:en'] || (isHelipad ? 'Helipad' : 'Airfield');
 
     // Determine type
@@ -6831,8 +6864,9 @@ function _syncStatusFromMeta(statusId, key) {
   if (!m) return;
   if (m.status === 'error' && m.partial) { setStatus(statusId, 'partial', 'PARTIAL'); return; }
   if (m.status === 'cached') {
+    const prefix = m.cachedLabel === 'OSM pack' ? 'OSM PACK' : 'CACHED';
     setStatus(statusId, 'cached', m.cachedAt != null && typeof formatAge === 'function'
-      ? 'CACHED ' + formatAge(Date.now() - m.cachedAt) : 'CACHED (age unknown)');
+      ? prefix + ' ' + formatAge(Date.now() - m.cachedAt) : prefix + ' (age unknown)');
     return;
   }
   const map = { live: ['live', 'LIVE'], error: ['error', 'ERROR'], never: ['', ''] };
@@ -7388,6 +7422,28 @@ async function fetchHospitals(bounds) {
     + `);out center tags;`;
   let data = null, fromCache = false, cachedAt = null, fetchErr = null;
   try {
+    // Zero-Overpass local query when installed offline OSM pack(s) cover the padded bbox.
+    const packHit = _canHaveInstalledOsmPacks(bounds, pad)
+      ? await _queryInstalledOsmPacks(bounds, pad, { needCells: false }) : null;
+    if (!_requestCurrent(tok)) return;
+    if (packHit && typeof queryOsmPackHospitals === 'function') {
+      const packData = queryOsmPackHospitals(packHit.packs, packHit.bbox);
+      const counts = _renderHospitals(packData.elements || []);
+      _setDataArea('hospitals', cacheKey);
+      setText('terrHospitals', counts.total ? `${counts.hospitals} hospitals · ${counts.helipads} helipads` : 'None found in area');
+      clearDataSourceError('Hospitals');
+      if (typeof markSection === 'function') {
+        markSection('hospitals', {
+          status: 'cached',
+          cachedAt: packHit.osmTimestampMs,
+          cachedLabel: 'OSM pack',
+          error: null,
+        });
+      }
+      _syncStatusFromMeta('hospitalsStatus', 'hospitals');
+      buildLayerControl();
+      return;
+    }
     if ((typeof isOnline !== 'function') || isOnline()) {
       try { data = await _overpassFetch(query, { signal: tok.signal }); } catch (e) { fetchErr = e; }
     } else {
@@ -7454,6 +7510,28 @@ async function fetchTrails(bounds) {
   const query = buildTrailsOverpassQuery(bbox);
   let data = null, fromCache = false, cachedAt = null, fetchErr = null;
   try {
+    // Zero-Overpass local query when installed offline OSM pack(s) cover the padded bbox.
+    const packHit = _canHaveInstalledOsmPacks(bounds, pad)
+      ? await _queryInstalledOsmPacks(bounds, pad, { needCells: true }) : null;
+    if (!_requestCurrent(tok)) return;
+    if (packHit && typeof queryOsmPackTrails === 'function') {
+      const records = queryOsmPackTrails(packHit.cellRecords, packHit.bbox);
+      const count = _renderTrails(records);
+      _setDataArea('trails', cacheKey);
+      setText('terrTrails', count ? `${count} named trail${count === 1 ? '' : 's'} / paths` : 'None found in area');
+      clearDataSourceError('Trails');
+      if (typeof markSection === 'function') {
+        markSection('trails', {
+          status: 'cached',
+          cachedAt: packHit.osmTimestampMs,
+          cachedLabel: 'OSM pack',
+          error: null,
+        });
+      }
+      _syncStatusFromMeta('trailsStatus', 'trails');
+      buildLayerControl();
+      return;
+    }
     if ((typeof isOnline !== 'function') || isOnline()) {
       try { data = await _overpassFetch(query, { signal: tok.signal }); } catch (e) { fetchErr = e; }
     } else {
@@ -7769,7 +7847,7 @@ function _renderOsmWireElements(elements) {
     S.mapLayers['wire_' + cat].addLayer(polyline);
   });
 
-  // Tower/structure node processing (comm towers, masts, chimneys, wind turbines, etc.)
+  // Tower/structure node processing (comm towers, masts, chimneys, wind turbines, silos, lookouts, etc.)
   let towerCount = 0;
   const TOWER_TYPES = {
     'communications_tower': 'Comm Tower',
@@ -7780,16 +7858,31 @@ function _renderOsmWireElements(elements) {
     'water_tower': 'Water Tower',
     'wind_turbine': 'Wind Turbine',
     'antenna': 'Antenna',
+    'silo': 'Silo',
+    'storage_tank': 'Storage Tank',
+    'crane': 'Crane',
+    'flare': 'Flare Stack',
+    'beacon': 'Beacon',
+    'monitoring_station': 'Monitoring Station',
+    'lookout': 'Fire Lookout',
+    'fire_lookout': 'Fire Lookout',
+    'power_tower': 'Power Tower',
   };
   elements.forEach(el => {
     if (el.type !== 'node') return;
     const tags = el.tags || {};
     const mm = tags['man_made'];
-    const isTower = TOWER_TYPES[mm] || tags['tower:type'] === 'communication';
-    if (!isTower) return;
+    const isWindGen = tags.power === 'generator' && tags['generator:source'] === 'wind';
+    const isPowerTower = tags.power === 'tower';
+    const isFireLookout = tags.building === 'fire_lookout';
+    const label = TOWER_TYPES[mm]
+      || (isWindGen ? 'Wind Turbine' : null)
+      || (isPowerTower ? 'Power Tower' : null)
+      || (isFireLookout ? 'Fire Lookout' : null)
+      || (tags['tower:type'] === 'communication' ? 'Comm Tower' : null)
+      || (tags['tower:type'] === 'observation' ? 'Observation Tower' : null);
+    if (!label) return;
     towerCount++;
-
-    const label = TOWER_TYPES[mm] || 'Comm Tower';
     const parsedH = osmTowerHeightFt(tags);
     const heightFt = parsedH ? parsedH.heightFt : null;
     const heightLabel = heightFt ? heightFt + "'" : '';
@@ -7868,6 +7961,33 @@ async function fetchWireHazards(bounds) {
     : `${((sw.lat + ne.lat) / 2).toFixed(3)}_${((sw.lng + ne.lng) / 2).toFixed(3)}`;
 
   try {
+    // Zero-Overpass local query when installed offline OSM pack(s) cover the padded bbox.
+    const packHit = _canHaveInstalledOsmPacks(bounds, pad)
+      ? await _queryInstalledOsmPacks(bounds, pad, { needCells: true }) : null;
+    if (!_requestCurrent(tok)) return;
+    if (packHit && typeof queryOsmPackWires === 'function') {
+      const data = queryOsmPackWires(packHit.cellRecords, packHit.bbox, packHit.osmTimestamp);
+      const { counts, towerCount } = _renderOsmWireElements(data.elements || []);
+      S.towerCount = towerCount;
+      S.wireHazardCounts = counts;
+      _setDataArea('wireHazards', wireKey);
+      _noteSourceAnswer('wire', true);
+      const total = Object.values(counts).reduce((a, b) => a + b, 0);
+      updateWireDisplay(counts, towerCount);
+      buildLayerControl();
+      const asOf = packHit.osmTimestampMs != null ? new Date(packHit.osmTimestampMs).toISOString().slice(0, 10) : '';
+      setStatus('wireStatus', 'cached', `${total + towerCount} FEAT · OSM PACK${asOf ? ' ' + asOf : ''}`);
+      clearDataSourceError('Wire Hazards');
+      markSection('obstacles', {
+        source: 'wire',
+        status: 'cached',
+        cachedAt: packHit.osmTimestampMs,
+        cachedLabel: 'OSM pack',
+        error: null,
+      });
+      return;
+    }
+
     const data = await _overpassFetch(query, { signal: tok.signal });
     // A newer area/refresh owns the wire layers now — don't draw into them.
     if (!_requestCurrent(tok)) return;
@@ -7950,12 +8070,847 @@ async function fetchWireHazards(bounds) {
 }
 
 // ============================================================
-// API: CA UTILITY CIRCUITS — PG&E GRIP feeders + CEC transmission (FREE, no key)
+// OFFLINE OSM DATA PACKS (US) — LOCAL QUERYING, EXTRA LAYERS & CONFIG UI
+// Data © OpenStreetMap contributors (ODbL 1.0) · Built weekly from Geofabrik extracts
+// ============================================================
+const OSM_POPUP_ATTRIB = '<span style="font-size:10px;opacity:0.6">\u00A9 OpenStreetMap contributors</span>';
+const OSM_POLES_MAX_POINTS = 2500;
+
+function _osmPackManifestUrls() {
+  if (Array.isArray(S._osmManifestUrls) && S._osmManifestUrls.length) return S._osmManifestUrls;
+  return (typeof OSM_PACK_MANIFEST_URLS !== 'undefined' && Array.isArray(OSM_PACK_MANIFEST_URLS))
+    ? OSM_PACK_MANIFEST_URLS : [];
+}
+
+function _invalidateOsmPacksCache() {
+  S._osmPacks = null;
+}
+
+async function _loadInstalledOsmPacks(force) {
+  if (!force && Array.isArray(S._osmPacks)) return S._osmPacks;
+  if (typeof getOsmPacks !== 'function') return [];
+  try {
+    const list = await getOsmPacks();
+    S._osmPacks = Array.isArray(list) ? list : [];
+    return S._osmPacks;
+  } catch (_) {
+    return [];
+  }
+}
+
+function _boundsToPaddedBbox(bounds, padDeg) {
+  const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
+  const pad = padDeg || 0;
+  return {
+    west: sw.lng - pad,
+    south: sw.lat - pad,
+    east: ne.lng + pad,
+    north: ne.lat + pad,
+  };
+}
+
+// Synchronous fast-path guard so Overpass calls begin without an extra microtask
+// when offline pack storage isn't loaded or known installed packs do not cover bounds.
+function _canHaveInstalledOsmPacks(bounds, padDeg) {
+  if (typeof getOsmPacks !== 'function') return false;
+  if (Array.isArray(S._osmPacks)) {
+    if (!S._osmPacks.length) return false;
+    if (bounds && typeof bounds.getSouthWest === 'function' && typeof osmPacksFullyCoverBbox === 'function') {
+      return osmPacksFullyCoverBbox(S._osmPacks, _boundsToPaddedBbox(bounds, padDeg || 0));
+    }
+  }
+  return true;
+}
+
+// Check whether installed offline OSM pack(s) cover `bounds` (+ `padDeg`).
+// When `opts.requireFullCoverage !== false`, all 4 corners + center must fall
+// inside the union of installed packs so cross-border areas seamlessly fall back
+// to Overpass. When `opts.needCells !== false`, reads only the intersecting cells.
+async function _queryInstalledOsmPacks(bounds, padDeg, opts) {
+  opts = opts || {};
+  if (!bounds || typeof bounds.getSouthWest !== 'function') return null;
+  const packs = await _loadInstalledOsmPacks(false);
+  if (!packs.length) return null;
+  if (typeof osmPacksCoveringBbox !== 'function') return null;
+  const bbox = _boundsToPaddedBbox(bounds, padDeg || 0);
+  if (opts.requireFullCoverage !== false) {
+    if (typeof osmPacksFullyCoverBbox !== 'function' || !osmPacksFullyCoverBbox(packs, bbox)) return null;
+  }
+  const covering = osmPacksCoveringBbox(packs, bbox);
+  if (!covering.length) return null;
+
+  let oldestMs = null, oldestIso = null;
+  covering.forEach(p => {
+    const ms = p && p.osmTimestamp ? Date.parse(p.osmTimestamp) : NaN;
+    if (Number.isFinite(ms) && (oldestMs == null || ms < oldestMs)) {
+      oldestMs = ms;
+      oldestIso = p.osmTimestamp;
+    }
+  });
+
+  let cellRecords = [];
+  if (opts.needCells !== false) {
+    if (typeof osmPackCellKeysForBbox !== 'function' || typeof getOsmPackCells !== 'function') return null;
+    const defaultDeg = (typeof OSM_PACK_CELL_DEG !== 'undefined') ? OSM_PACK_CELL_DEG : 0.25;
+    const batches = await Promise.all(covering.map(p => {
+      const keys = osmPackCellKeysForBbox(bbox, p.cellDeg || defaultDeg);
+      return getOsmPackCells(p.id, keys).catch(() => []);
+    }));
+    batches.forEach(arr => {
+      if (Array.isArray(arr)) arr.forEach(rec => { if (rec) cellRecords.push(rec); });
+    });
+  }
+
+  return {
+    packs: covering,
+    bbox,
+    cellRecords,
+    osmTimestamp: oldestIso,
+    osmTimestampMs: oldestMs,
+    packIds: covering.map(p => p.id),
+  };
+}
+
+function _osmDecodedCoords(val) {
+  if (!Array.isArray(val) || !val.length) return null;
+  if (Array.isArray(val[0])) return val;
+  if (typeof val[0] === 'number' && typeof decodeOsmDeltaCoords === 'function') {
+    const dec = decodeOsmDeltaCoords(val);
+    return dec && dec.length ? dec : null;
+  }
+  return null;
+}
+
+function _osmElevFt(ele) {
+  if (ele == null || ele === '') return null;
+  const s = String(ele).trim();
+  const n = parseFloat(s);
+  if (!Number.isFinite(n)) return null;
+  if (/ft|feet|'/i.test(s)) return Math.round(n);
+  return Math.round(n * 3.28084);
+}
+
+function _formatOsmVoltage(v) {
+  if (v == null || v === '') return '';
+  return String(v).split(/[;,]/).map(part => {
+    const t = part.trim();
+    if (/^\d+$/.test(t)) {
+      const volts = parseInt(t, 10);
+      if (volts >= 1000) return `${(volts / 1000).toFixed(volts % 1000 === 0 ? 0 : 1)} kV`;
+      return `${volts} V`;
+    }
+    return t;
+  }).filter(Boolean).join(' / ');
+}
+
+function _osmBadgeIcon(color, glyph, sz) {
+  if (typeof L === 'undefined' || typeof L.divIcon !== 'function') return undefined;
+  const s = sz || 20;
+  return L.divIcon({
+    html: `<svg width="${s}" height="${s}" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="${color}" fill-opacity="0.9" stroke="#0a0e14" stroke-width="1.6"/><text x="12" y="16" text-anchor="middle" fill="#0a0e14" font-size="12" font-weight="700" font-family="sans-serif">${glyph}</text></svg>`,
+    className: '',
+    iconSize: [s, s],
+    iconAnchor: [s / 2, s / 2],
+  });
+}
+
+function _osmPeakIcon(color, sz) {
+  if (typeof L === 'undefined' || typeof L.divIcon !== 'function') return undefined;
+  const s = sz || 18;
+  return L.divIcon({
+    html: `<svg width="${s}" height="${s}" viewBox="0 0 24 24"><polygon points="12,3 22,20 2,20" fill="${color}" fill-opacity="0.92" stroke="#0a0e14" stroke-width="1.8"/></svg>`,
+    className: '',
+    iconSize: [s, s],
+    iconAnchor: [s / 2, s / 2],
+  });
+}
+
+function _ensureOsmExtraLayer(id, defaultOn) {
+  if (S.mapLayers[id]) {
+    if (S.mapLayers[id].clearLayers) S.mapLayers[id].clearLayers();
+    return S.mapLayers[id];
+  }
+  const grp = L.layerGroup();
+  S.mapLayers[id] = grp;
+  if (defaultOn && S.map) {
+    if (typeof S.map.addLayer === 'function') S.map.addLayer(grp);
+    else if (typeof grp.addTo === 'function') grp.addTo(S.map);
+  }
+  return grp;
+}
+
+function _renderOsmExtraLayers(cellRecords, bbox) {
+  if (typeof L === 'undefined' || typeof queryOsmPackExtraLayer !== 'function') return {};
+  const meta = (typeof OSM_EXTRA_LAYERS !== 'undefined') ? OSM_EXTRA_LAYERS : {};
+  const extraMeta = {};
+  const defOn = id => (meta[id] ? meta[id].defaultOn !== false : true);
+  const colOf = (id, fallback) => (meta[id] && meta[id].color) || fallback;
+  const makeMarker = (lat, lng, icon) => (icon ? L.marker([lat, lng], { icon }) : L.marker([lat, lng]));
+
+  // 1. osm_poles — lightweight circleMarker, default OFF, cap 2500 pts
+  {
+    const id = 'osm_poles';
+    const color = colOf(id, '#fde047');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'poles', bbox, { maxPoints: OSM_POLES_MAX_POINTS }) || { points: [], total: 0, truncated: false };
+    const pts = res.points || [];
+    extraMeta[id] = { total: res.total || pts.length, shown: pts.length, truncated: !!res.truncated };
+    const capNote = res.truncated
+      ? `<br><span style="opacity:0.75">Showing ${pts.length.toLocaleString()} of ${(res.total || pts.length).toLocaleString()} poles in area</span>` : '';
+    const popup = `<b style="color:${color}">Utility Pole</b>${capNote}<br>${OSM_POPUP_ATTRIB}`;
+    pts.forEach(pt => {
+      if (!Array.isArray(pt) || pt.length < 2) return;
+      const m = (typeof L.circleMarker === 'function')
+        ? L.circleMarker([pt[0], pt[1]], { radius: 2.5, color, fillColor: color, fillOpacity: 0.85, weight: 1 })
+        : L.marker([pt[0], pt[1]]);
+      m.bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 2. osm_substations — substations & power plants
+  {
+    const id = 'osm_substations';
+    const color = colOf(id, '#fb923c');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'substations', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const icon = _osmBadgeIcon(color, 'S', 20);
+    items.forEach(it => {
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const kind = it.k === 'plant' ? 'Power Plant' : 'Substation';
+      const title = it.n || kind;
+      const vFmt = _formatOsmVoltage(it.v);
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(kind)}` : '')
+        + (vFmt ? `<br>Voltage: ${_esc(vFmt)}` : '')
+        + (it.op ? `<br>Operator: ${_esc(it.op)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      makeMarker(it.lat, it.lng, icon).bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 3. osm_aviation_sports — paragliding, RC model airfields, parachuting, airstrips, runways
+  {
+    const id = 'osm_aviation_sports';
+    const color = colOf(id, '#38bdf8');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'aviation_sports', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_LABELS = {
+      free_flying: 'Paragliding / Free Flying',
+      paragliding: 'Paragliding / Free Flying',
+      model_aerodrome: 'RC Model Airfield',
+      parachuting: 'Parachuting Dropzone',
+      airstrip: 'Airstrip',
+      runway: 'Runway',
+    };
+    const icon = _osmBadgeIcon(color, 'A', 20);
+    items.forEach(it => {
+      const kindLabel = KIND_LABELS[it.k] || (it.k ? String(it.k).replace(/_/g, ' ') : 'Aviation Sport Site');
+      const title = it.n || kindLabel;
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + `<br>${_esc(kindLabel)}${it.site ? ' (' + _esc(it.site) + ')' : ''}`
+        + `<br><span style="color:var(--accent-amber,#f59e0b)">Low-altitude aviation activity</span>`
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      const lineCoords = _osmDecodedCoords(it.coords || it.g);
+      if (lineCoords && lineCoords.length >= 2) {
+        L.polyline(lineCoords, { color, weight: 3, opacity: 0.9 }).bindPopup(popup).addTo(grp);
+      }
+      if (Number.isFinite(it.lat) && Number.isFinite(it.lng)) {
+        makeMarker(it.lat, it.lng, icon).bindPopup(popup).addTo(grp);
+      }
+    });
+  }
+
+  // 4. osm_emergency_stations — fire, police, ranger, mountain rescue
+  {
+    const id = 'osm_emergency_stations';
+    const color = colOf(id, '#f87171');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'emergency_stations', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_META = {
+      fire_station: ['Fire Station', 'F'],
+      police: ['Police Station', 'P'],
+      ranger_station: ['Ranger Station', 'R'],
+      mountain_rescue: ['Mountain Rescue / SAR', 'S'],
+    };
+    items.forEach(it => {
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const km = KIND_META[it.k] || [it.k ? String(it.k).replace(/_/g, ' ') : 'Emergency Station', 'E'];
+      const title = it.n || km[0];
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(km[0])}` : '')
+        + (it.op ? `<br>Operator: ${_esc(it.op)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      makeMarker(it.lat, it.lng, _osmBadgeIcon(color, km[1], 20)).bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 5. osm_sensitive_sites — schools, prisons, stadiums, military (Part 107)
+  {
+    const id = 'osm_sensitive_sites';
+    const color = colOf(id, '#c084fc');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'sensitive_sites', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_LABELS = {
+      school: 'School',
+      prison: 'Correctional Facility / Prison',
+      stadium: 'Stadium',
+      military: 'Military Area',
+    };
+    const icon = _osmBadgeIcon(color, '!', 20);
+    items.forEach(it => {
+      const kindLabel = KIND_LABELS[it.k] || (it.k ? String(it.k).replace(/_/g, ' ') : 'Sensitive Site');
+      const title = it.n || kindLabel;
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + `<br>Part 107 / Sensitive Site \u00B7 ${_esc(kindLabel)}`
+        + `<br><span style="color:var(--accent-amber,#f59e0b)">Verify operations over people / local restrictions</span>`
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      const poly = _osmDecodedCoords(it.polygon || it.ring || it.p);
+      if (poly && poly.length >= 3 && typeof L.polygon === 'function') {
+        L.polygon(poly, { color, weight: 2, fillColor: color, fillOpacity: 0.22, opacity: 0.85 })
+          .bindPopup(popup).addTo(grp);
+      } else if (Number.isFinite(it.lat) && Number.isFinite(it.lng)) {
+        makeMarker(it.lat, it.lng, icon).bindPopup(popup).addTo(grp);
+      }
+    });
+  }
+
+  // 6. osm_unnamed_tracks — dashed backcountry polylines, default OFF
+  {
+    const id = 'osm_unnamed_tracks';
+    const color = colOf(id, '#f9a8d4');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'unnamed_tracks', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const TYPE_LABELS = { track: 'Unnamed Track', path: 'Unnamed Path', bridleway: 'Unnamed Bridleway' };
+    items.forEach(it => {
+      const coords = _osmDecodedCoords(it.coords || it.g);
+      if (!coords || coords.length < 2) return;
+      const label = TYPE_LABELS[it.t] || (it.t ? 'Unnamed ' + String(it.t) : 'Unnamed Track');
+      const popup = `<b style="color:${color}">${_esc(label)}</b>`
+        + (it.sf ? `<br>Surface: ${_esc(it.sf)}` : '')
+        + (it.tt ? `<br>Track grade: ${_esc(it.tt)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      L.polyline(coords, { color, weight: 1.5, dashArray: '3,5', opacity: 0.78 })
+        .bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 7. osm_barriers — gates, lift gates, chains, bollards, cattle grids, fords, mountain passes
+  {
+    const id = 'osm_barriers';
+    const color = colOf(id, '#facc15');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'barriers', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_META = {
+      gate: ['Gate', 'G'],
+      lift_gate: ['Lift Gate', 'G'],
+      chain: ['Chain Barrier', 'X'],
+      bollard: ['Bollard', 'B'],
+      cattle_grid: ['Cattle Grid', 'C'],
+      ford: ['Stream Ford', 'F'],
+      mountain_pass: ['Mountain Pass', 'P'],
+    };
+    items.forEach(it => {
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const km = KIND_META[it.k] || [it.k ? String(it.k).replace(/_/g, ' ') : 'Barrier', 'G'];
+      const title = it.n ? `${it.n} (${km[0]})` : km[0];
+      let accessHtml = '';
+      if (it.acc) {
+        const restricted = /^(no|private|locked|restricted|military|customers)$/i.test(String(it.acc).trim());
+        accessHtml = restricted
+          ? `<br><b style="color:#ef4444">Access: ${_esc(it.acc)} (Restricted/Locked)</b>`
+          : `<br>Access: ${_esc(it.acc)}`;
+      }
+      const popup = `<b style="color:${color}">${_esc(title)}</b>${accessHtml}<br>${OSM_POPUP_ATTRIB}`;
+      makeMarker(it.lat, it.lng, _osmBadgeIcon(color, km[1], 18)).bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 8. osm_staging — trailheads, campgrounds, picnic sites, shelters, huts, viewpoints, parking (default OFF)
+  {
+    const id = 'osm_staging';
+    const color = colOf(id, '#4ade80');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'staging', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_META = {
+      trailhead: ['Trailhead', 'T'],
+      parking: ['Parking', 'P'],
+      shelter: ['Shelter', 'S'],
+      camp_site: ['Campground', 'C'],
+      picnic_site: ['Picnic Site', 'C'],
+      alpine_hut: ['Alpine Hut', 'H'],
+      wilderness_hut: ['Wilderness Hut', 'H'],
+      viewpoint: ['Viewpoint', 'V'],
+    };
+    items.forEach(it => {
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const km = KIND_META[it.k] || [it.k ? String(it.k).replace(/_/g, ' ') : 'Staging', 'P'];
+      const title = it.n || km[0];
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(km[0])}` : '')
+        + (it.acc ? `<br>Access: ${_esc(it.acc)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      makeMarker(it.lat, it.lng, _osmBadgeIcon(color, km[1], 18)).bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 9. osm_railways — rail polylines
+  {
+    const id = 'osm_railways';
+    const color = colOf(id, '#94a3b8');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'railways', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_LABELS = { rail: 'Railway', light_rail: 'Light Rail', narrow_gauge: 'Narrow Gauge Railway' };
+    items.forEach(it => {
+      const coords = _osmDecodedCoords(it.coords || it.g);
+      if (!coords || coords.length < 2) return;
+      const kindLabel = KIND_LABELS[it.k] || 'Railway';
+      const title = it.n || kindLabel;
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(kindLabel)}` : '')
+        + (it.op ? `<br>Operator: ${_esc(it.op)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      L.polyline(coords, { color, weight: 2.5, dashArray: '8,4', opacity: 0.85 })
+        .bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 10. osm_landmarks — peaks (permanent name + elev ft tooltip), saddles, cliffs (polylines), waterfalls, caves, mines
+  {
+    const id = 'osm_landmarks';
+    const color = colOf(id, '#2dd4bf');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'landmarks', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_META = {
+      peak: ['Peak', '\u25B2'],
+      saddle: ['Saddle / Pass', 'S'],
+      cliff: ['Cliff', 'C'],
+      cave_entrance: ['Cave Entrance', 'O'],
+      waterfall: ['Waterfall', 'W'],
+      mineshaft: ['Mine Shaft', 'M'],
+      adit: ['Mine Adit', 'M'],
+    };
+    const peakIcon = _osmPeakIcon(color, 18);
+    items.forEach(it => {
+      const km = KIND_META[it.k] || [it.k ? String(it.k).replace(/_/g, ' ') : 'Landmark', 'L'];
+      const title = it.n || km[0];
+      const elevFt = _osmElevFt(it.ele);
+      const elevText = elevFt != null ? `${elevFt.toLocaleString()} ft` : (it.ele ? _esc(it.ele) : '');
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(km[0])}` : '')
+        + (elevText ? `<br>Elevation: ${elevText}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      const lineCoords = _osmDecodedCoords(it.coords || it.g);
+      if (lineCoords && lineCoords.length >= 2) {
+        L.polyline(lineCoords, { color, weight: 2.5, dashArray: '4,3', opacity: 0.85 })
+          .bindPopup(popup).addTo(grp);
+        return;
+      }
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const isPeak = it.k === 'peak';
+      const marker = makeMarker(it.lat, it.lng, isPeak ? peakIcon : _osmBadgeIcon(color, km[1], 18));
+      marker.bindPopup(popup);
+      if (isPeak) {
+        const peakLabel = [it.n || '', elevFt != null ? `${elevFt.toLocaleString()} ft` : ''].filter(Boolean).join(' \u00B7 ');
+        if (peakLabel && typeof marker.bindTooltip === 'function') {
+          marker.bindTooltip(_esc(peakLabel), {
+            permanent: true,
+            direction: 'right',
+            offset: [8, 0],
+            className: 'osm-peak-tooltip',
+          });
+        }
+      }
+      marker.addTo(grp);
+    });
+  }
+
+  S._osmExtraMeta = extraMeta;
+  return extraMeta;
+}
+
+async function fetchOsmExtraLayers(bounds) {
+  const tok = _beginRequest('osmExtra');
+  try {
+    const packHit = await _queryInstalledOsmPacks(bounds, 0.015, { needCells: true, requireFullCoverage: false });
+    if (!_requestCurrent(tok)) return false;
+    if (!packHit) return false;
+    _renderOsmExtraLayers(packHit.cellRecords, packHit.bbox);
+    if (typeof buildLayerControl === 'function' && document.getElementById('layerList')) buildLayerControl();
+    return true;
+  } catch (err) {
+    console.warn('OSM extra layers load error:', err);
+    return false;
+  }
+}
+
+function _formatPackSize(bytes) {
+  const b = Number(bytes) || 0;
+  if (b <= 0) return '0 B';
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function _osmPackUpdateCount(installed, manifest) {
+  if (typeof osmPackUpdateAvailable !== 'function') return 0;
+  const byId = {};
+  (manifest || []).forEach(m => { if (m && m.id) byId[m.id] = m; });
+  return (installed || []).filter(p => p && byId[p.id] && osmPackUpdateAvailable(p, byId[p.id])).length;
+}
+
+function _updateOsmPackCacheNote() {
+  if (typeof document === 'undefined') return;
+  const noteEl = document.getElementById('osmPackCacheNote');
+  if (!noteEl) return;
+  const packs = Array.isArray(S._osmPacks) ? S._osmPacks : [];
+  if (!packs.length) {
+    noteEl.style.display = 'none';
+    noteEl.textContent = '';
+    return;
+  }
+  const totalBytes = packs.reduce((sum, p) => sum + (Number(p && p.sizeBytes) || 0), 0);
+  noteEl.style.display = 'block';
+  noteEl.textContent = `Offline OSM Packs: ${packs.length} installed (${_formatPackSize(totalBytes)}) \u2014 preserved by Clear All Caches`;
+}
+
+function renderOsmPackSelect() {
+  if (typeof document === 'undefined') return;
+  const sel = document.getElementById('osmPackSelect');
+  if (!sel) return;
+  const searchEl = document.getElementById('osmPackSearch');
+  const q = (searchEl ? searchEl.value : '').trim().toLowerCase();
+  const prev = sel.value;
+  const installedById = {};
+  (S._osmPacks || []).forEach(p => { if (p && p.id) installedById[p.id] = p; });
+  const list = (S._osmManifestPacks || []).filter(p => {
+    if (!q) return true;
+    return [p.name, p.state, p.id, p.region].some(s => s && String(s).toLowerCase().includes(q));
+  });
+  sel.textContent = '';
+  if (!S._osmManifestPacks || !S._osmManifestPacks.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = S._osmManifestLoaded ? 'No packs available (offline or manifest unreachable)' : 'Click "Check for Updates" to list US regions\u2026';
+    sel.appendChild(opt);
+    return;
+  }
+  if (!list.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'No matching US regions';
+    sel.appendChild(opt);
+    return;
+  }
+  list.forEach(p => {
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    const inst = installedById[p.id];
+    const hasUpd = inst && typeof osmPackUpdateAvailable === 'function' && osmPackUpdateAvailable(inst, p);
+    const tag = hasUpd ? ' [Update available]' : (inst ? ' [Installed]' : '');
+    const sz = p.sizeBytes ? ` (${_formatPackSize(p.sizeBytes)})` : '';
+    opt.textContent = `${p.name || p.id}${sz}${tag}`;
+    sel.appendChild(opt);
+  });
+  if (prev && list.some(p => p.id === prev)) sel.value = prev;
+}
+
+function renderOsmPackUI() {
+  if (typeof document === 'undefined') return;
+  const installed = Array.isArray(S._osmPacks) ? S._osmPacks : [];
+  const manifest = Array.isArray(S._osmManifestPacks) ? S._osmManifestPacks : [];
+  const manifestById = {};
+  manifest.forEach(m => { if (m && m.id) manifestById[m.id] = m; });
+
+  const sumEl = document.getElementById('osmPackSummary');
+  if (sumEl) {
+    sumEl.textContent = '';
+    if (!installed.length) {
+      sumEl.textContent = 'No packs installed';
+    } else {
+      const totalBytes = installed.reduce((sum, p) => sum + (Number(p && p.sizeBytes) || 0), 0);
+      const updCount = _osmPackUpdateCount(installed, manifest);
+      const base = `${installed.length} pack${installed.length === 1 ? '' : 's'} installed \u00B7 ${_formatPackSize(totalBytes)}`;
+      sumEl.appendChild(document.createTextNode(base));
+      if (updCount > 0) {
+        sumEl.appendChild(document.createTextNode(' \u00B7 '));
+        const badge = document.createElement('span');
+        badge.className = 'fetch-status cached';
+        badge.textContent = `${updCount} update${updCount === 1 ? '' : 's'} available`;
+        sumEl.appendChild(badge);
+      }
+    }
+  }
+
+  const listEl = document.getElementById('osmPackInstalledList');
+  if (listEl) {
+    listEl.textContent = '';
+    installed.forEach(p => {
+      const row = document.createElement('div');
+      row.className = 'osm-pack-row';
+      row.dataset.packId = p.id;
+
+      const meta = document.createElement('div');
+      meta.className = 'osm-pack-meta';
+      const nameDiv = document.createElement('div');
+      nameDiv.className = 'osm-pack-name';
+      nameDiv.textContent = p.name || p.id;
+      const subDiv = document.createElement('div');
+      subDiv.className = 'osm-pack-sub';
+      const dt = p.osmTimestamp ? String(p.osmTimestamp).slice(0, 10) : 'unknown date';
+      subDiv.textContent = `OSM ${dt} \u00B7 ${_formatPackSize(p.sizeBytes)}`;
+      meta.appendChild(nameDiv);
+      meta.appendChild(subDiv);
+      row.appendChild(meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'osm-pack-actions';
+      const mPack = manifestById[p.id];
+      if (mPack && typeof osmPackUpdateAvailable === 'function' && osmPackUpdateAvailable(p, mPack)) {
+        const updBtn = document.createElement('button');
+        updBtn.type = 'button';
+        updBtn.className = 'btn btn-primary';
+        updBtn.style.cssText = 'padding:3px 8px;font-size:10px;';
+        updBtn.textContent = 'Update';
+        updBtn.disabled = !!S._osmPackBusy;
+        updBtn.addEventListener('click', () => downloadOsmPack(p.id));
+        actions.appendChild(updBtn);
+      }
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-ghost';
+      delBtn.style.cssText = 'padding:3px 8px;font-size:10px;';
+      delBtn.textContent = 'Delete';
+      delBtn.disabled = !!S._osmPackBusy;
+      delBtn.addEventListener('click', () => removeOsmPack(p.id));
+      actions.appendChild(delBtn);
+
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    });
+  }
+
+  renderOsmPackSelect();
+  _updateOsmPackCacheNote();
+}
+
+function _setOsmPackProgress(pct, text) {
+  if (typeof document === 'undefined') return;
+  const bar = document.getElementById('osmPackProgressBar');
+  const txt = document.getElementById('osmPackProgressText');
+  if (bar && pct != null) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  if (txt && text != null) txt.textContent = text;
+}
+
+async function refreshOsmPackManifests(userInitiated) {
+  const urls = _osmPackManifestUrls();
+  if (!urls.length || typeof fetch !== 'function') return [];
+  const checkBtn = typeof document !== 'undefined' ? document.getElementById('btnOsmCheckUpdates') : null;
+  if (checkBtn) checkBtn.disabled = true;
+  if (userInitiated) _setOsmPackProgress(null, 'Checking OSM pack catalog\u2026');
+  try {
+    const results = await Promise.allSettled(urls.map(async u => {
+      const res = await fetch(u, { cache: 'no-store' });
+      if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : '?'}`);
+      return res.json();
+    }));
+    const manifests = results.map(r => (r.status === 'fulfilled' ? r.value : null)).filter(Boolean);
+    if (manifests.length && typeof mergeOsmManifests === 'function') {
+      S._osmManifestPacks = mergeOsmManifests(manifests);
+    }
+    S._osmManifestLoaded = true;
+    await _loadInstalledOsmPacks(false);
+    renderOsmPackUI();
+    if (userInitiated) {
+      if (!manifests.length) {
+        _setOsmPackProgress(0, 'Could not reach OSM pack manifests (offline or unavailable).');
+      } else {
+        const upd = _osmPackUpdateCount(S._osmPacks || [], S._osmManifestPacks);
+        _setOsmPackProgress(0, `${S._osmManifestPacks.length} US region packs available`
+          + (upd ? ` \u00B7 ${upd} update${upd === 1 ? '' : 's'} available` : ' \u00B7 all installed packs up to date'));
+      }
+    }
+    return S._osmManifestPacks;
+  } catch (err) {
+    if (userInitiated) _setOsmPackProgress(0, `Manifest check failed: ${err && err.message ? err.message : err}`);
+    return S._osmManifestPacks || [];
+  } finally {
+    if (checkBtn) checkBtn.disabled = false;
+  }
+}
+
+async function downloadOsmPack(packId) {
+  if (!packId || S._osmPackBusy) return false;
+  const manifestPack = (S._osmManifestPacks || []).find(p => p && p.id === packId);
+  if (!manifestPack || !manifestPack.url) {
+    _setOsmPackProgress(0, 'Select a region pack first (click Check for Updates).');
+    return false;
+  }
+  if (typeof decompressGzipJson !== 'function' || typeof saveOsmPack !== 'function') {
+    _setOsmPackProgress(0, 'Offline storage module unavailable.');
+    return false;
+  }
+  S._osmPackBusy = true;
+  const dlBtn = typeof document !== 'undefined' ? document.getElementById('btnOsmDownload') : null;
+  if (dlBtn) dlBtn.disabled = true;
+  renderOsmPackUI();
+  _setOsmPackProgress(5, `Downloading ${manifestPack.name || packId}\u2026`);
+  try {
+    const res = await fetch(manifestPack.url);
+    if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : '?'}`);
+    let payload;
+    const headerLen = res.headers && typeof res.headers.get === 'function' ? parseInt(res.headers.get('content-length') || '0', 10) : 0;
+    const totalBytes = headerLen || Number(manifestPack.sizeBytes) || 0;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.byteLength;
+          const pct = totalBytes > 0 ? Math.min(80, Math.round((received / totalBytes) * 80)) : 40;
+          _setOsmPackProgress(pct, `Downloading ${manifestPack.name || packId}: ${_formatPackSize(received)}${totalBytes ? ' / ' + _formatPackSize(totalBytes) : ''}`);
+        }
+      }
+      const merged = new Uint8Array(received);
+      let off = 0;
+      chunks.forEach(c => { merged.set(c, off); off += c.byteLength; });
+      payload = merged;
+    } else if (typeof res.arrayBuffer === 'function') {
+      payload = await res.arrayBuffer();
+      _setOsmPackProgress(75, `Decompressing ${manifestPack.name || packId}\u2026`);
+    } else {
+      payload = res;
+    }
+
+    _setOsmPackProgress(85, `Indexing ${manifestPack.name || packId}\u2026`);
+    const packObj = await decompressGzipJson(payload);
+    if (!packObj || !packObj.id || !packObj.cells || (packObj.v != null && packObj.v !== 1)) {
+      throw new Error('Invalid OSM pack format');
+    }
+    const byteSize = (payload && payload.byteLength) || manifestPack.sizeBytes || 0;
+    await saveOsmPack(packObj, Object.assign({}, manifestPack, {
+      sizeBytes: byteSize,
+      onProgress: (done, total) => {
+        if (total > 0) _setOsmPackProgress(85 + Math.round((done / total) * 14), `Indexing ${manifestPack.name || packId} (${done}/${total} cells)\u2026`);
+      },
+    }));
+    _invalidateOsmPacksCache();
+    await _loadInstalledOsmPacks(true);
+    _setOsmPackProgress(100, `Installed ${packObj.name || packObj.id} (${_formatPackSize(byteSize)}) \u2713`);
+    if (typeof updateCacheStatus === 'function') updateCacheStatus();
+    return true;
+  } catch (err) {
+    console.warn('OSM pack download failed:', err);
+    _setOsmPackProgress(0, `Download failed: ${err && err.message ? err.message : err}`);
+    return false;
+  } finally {
+    S._osmPackBusy = false;
+    if (dlBtn) dlBtn.disabled = false;
+    renderOsmPackUI();
+  }
+}
+
+function downloadSelectedOsmPack() {
+  const sel = typeof document !== 'undefined' ? document.getElementById('osmPackSelect') : null;
+  if (!sel || !sel.value) {
+    _setOsmPackProgress(0, 'Select a US region pack to download.');
+    return Promise.resolve(false);
+  }
+  return downloadOsmPack(sel.value);
+}
+
+async function removeOsmPack(packId) {
+  if (!packId || typeof deleteOsmPack !== 'function') return false;
+  const existing = (S._osmPacks || []).find(p => p && p.id === packId);
+  try {
+    await deleteOsmPack(packId);
+    _invalidateOsmPacksCache();
+    await _loadInstalledOsmPacks(true);
+    renderOsmPackUI();
+    _setOsmPackProgress(0, `Removed ${existing && existing.name ? existing.name : packId}.`);
+    if (typeof updateCacheStatus === 'function') updateCacheStatus();
+    return true;
+  } catch (err) {
+    _setOsmPackProgress(0, `Delete failed: ${err && err.message ? err.message : err}`);
+    return false;
+  }
+}
+
+async function importOsmPackFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return false;
+  if (typeof decompressGzipJson !== 'function' || typeof saveOsmPack !== 'function') {
+    _setOsmPackProgress(0, 'Offline storage module unavailable.');
+    return false;
+  }
+  S._osmPackBusy = true;
+  renderOsmPackUI();
+  _setOsmPackProgress(30, `Importing ${file.name}\u2026`);
+  try {
+    const buf = await file.arrayBuffer();
+    _setOsmPackProgress(65, `Decompressing ${file.name}\u2026`);
+    const packObj = await decompressGzipJson(buf);
+    if (!packObj || !packObj.id || !packObj.cells || (packObj.v != null && packObj.v !== 1)) {
+      throw new Error('Invalid OSM pack file');
+    }
+    await saveOsmPack(packObj, {
+      sizeBytes: file.size || buf.byteLength,
+      onProgress: (done, total) => {
+        if (total > 0) _setOsmPackProgress(70 + Math.round((done / total) * 29), `Indexing ${packObj.name || file.name} (${done}/${total} cells)\u2026`);
+      },
+    });
+    _invalidateOsmPacksCache();
+    await _loadInstalledOsmPacks(true);
+    _setOsmPackProgress(100, `Imported ${packObj.name || packObj.id} (${_formatPackSize(file.size || buf.byteLength)}) \u2713`);
+    if (typeof updateCacheStatus === 'function') updateCacheStatus();
+    return true;
+  } catch (err) {
+    console.warn('OSM pack import failed:', err);
+    _setOsmPackProgress(0, `Import failed: ${err && err.message ? err.message : err}`);
+    return false;
+  } finally {
+    S._osmPackBusy = false;
+    if (input) input.value = '';
+    renderOsmPackUI();
+  }
+}
+
+async function initOsmPacks() {
+  const packs = await _loadInstalledOsmPacks(true);
+  renderOsmPackUI();
+  // Non-blocking background update check on startup when online and packs are installed.
+  if (packs.length > 0 && ((typeof isOnline !== 'function') || isOnline()) && typeof fetch === 'function') {
+    refreshOsmPackManifests(false).catch(() => {});
+  }
+}
+
+// ============================================================
+// API: CA UTILITY CIRCUITS — CEC transmission (FREE, no key)
 // ============================================================
 // California-only supplement to the OSM wire layers (see UTILITY_WIRE_SOURCES
 // in core.js). Ops outside every source's coverage bbox are a silent no-op —
-// the OSM Overpass fetch runs everywhere regardless, so non-PG&E territory
-// (Tahoe basin, Roseville, out of state) keeps exactly the old behavior.
+// the OSM Overpass fetch runs everywhere regardless, so out-of-state areas
+// keep OSM as the sole wire source.
 async function fetchUtilityWires(bounds) {
   const tok = _beginRequest('utilityWires');
   const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
@@ -8205,7 +9160,7 @@ function renderBuildingsLayer() {
 }
 
 function updateWireDisplay(counts, towerCount) {
-  // OSM counts + CA utility-circuit counts (PG&E GRIP feeders / CEC transmission)
+  // OSM counts + CA utility-circuit counts (CEC transmission)
   const utilityCount = Object.values(S.utilityWireCounts || {}).reduce((a, b) => a + b, 0);
   const powerCount = (counts.power_line || 0) + (counts.power_minor_line || 0) + (counts.power_cable || 0) + utilityCount;
   const telecomCount = counts.telecom_line || 0;
@@ -10315,7 +11270,10 @@ const EXPORT_DISCLAIMER = 'Advisory only \u2014 NOT a complete inventory. Wires,
   'NOTAMs from these public datasets are frequently incomplete. Verify against official FAA sources ' +
   '(B4UFLY / LAANC, current sectional, FAA TFR & NOTAM search) and a visual scan of the area before flight.';
 // Keys whose folder carries the disclaimer (wire_* handled by prefix).
-const EXPORT_DISCLAIMER_KEYS = new Set(['faa_tfr', 'tfr_imported', 'notam_imported', 'faa_obstacles', 'emergency_lz']);
+const EXPORT_DISCLAIMER_KEYS = new Set([
+  'faa_tfr', 'tfr_imported', 'notam_imported', 'faa_obstacles', 'emergency_lz',
+  'osm_poles', 'osm_substations', 'osm_aviation_sports', 'osm_sensitive_sites', 'osm_barriers',
+]);
 
 function _exportNeedsDisclaimer(key) {
   return key.indexOf('wire_') === 0 || EXPORT_DISCLAIMER_KEYS.has(key);
@@ -10343,6 +11301,9 @@ function _exportSummaryDesc(s) {
 // Map a map-layer key to one of the shared KML <Style> ids (see KML_STYLE_DEFS).
 function _exportStyleForLayer(key) {
   if (key.indexOf('wire_') === 0) return 'wire';
+  if (typeof OSM_EXTRA_LAYERS !== 'undefined' && OSM_EXTRA_LAYERS[key] && OSM_EXTRA_LAYERS[key].kmlStyle) {
+    return OSM_EXTRA_LAYERS[key].kmlStyle;
+  }
   const m = {
     faa_tfr: 'restrict', tfr_imported: 'restrict', faa_prohibited: 'restrict',
     faa_ns_restrictions: 'restrict', notam_imported: 'restrict', nws_alerts: 'restrict',
@@ -11090,6 +12051,12 @@ function switchTab(tab) {
   const btn = document.querySelector(`.tab-btn[data-tab="${tab}"]`);
   if (btn) btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
   if (tab === 'notams' && typeof renderAutoCheckStatus === 'function') renderAutoCheckStatus();
+  if (tab === 'config' && document.getElementById('osmPacksSection')) {
+    _loadInstalledOsmPacks(false).then(() => renderOsmPackUI()).catch(() => {});
+    if (!S._osmManifestLoaded && typeof fetch === 'function' && ((typeof isOnline !== 'function') || isOnline())) {
+      refreshOsmPackManifests(false).catch(() => {});
+    }
+  }
 }
 
 // Helpers for the layer-control rows added below (used by the newer overlays).
@@ -11196,11 +12163,12 @@ function buildLayerControl() {
     }
   }
 
-  // Facilities section: airports + cell towers + emergency LZs
+  // Facilities section: airports + cell towers + emergency LZs + OSM pack facilities
   const hasAirports = S.mapLayers.airports && S.mapLayers.airports.getLayers().length > 0;
   const hasTowers = S.mapLayers.cell_towers && S.mapLayers.cell_towers.getLayers().length > 0;
   const hasLZs = S.mapLayers.emergency_lz && S.mapLayers.emergency_lz.getLayers().length > 0;
-  if (hasAirports || hasTowers || hasLZs || _layerHasFeatures('hospitals') || _layerHasFeatures('buildings')) {
+  if (hasAirports || hasTowers || hasLZs || _layerHasFeatures('hospitals') || _layerHasFeatures('buildings')
+      || _layerHasFeatures('osm_aviation_sports') || _layerHasFeatures('osm_emergency_stations') || _layerHasFeatures('osm_sensitive_sites')) {
     html += _sectionOpen('facilities', 'Facilities');
     if (hasAirports) {
       const airportCount = S.mapLayers.airports.getLayers().length;
@@ -11217,6 +12185,9 @@ function buildLayerControl() {
       </div>`;
     }
     if (_layerHasFeatures('hospitals')) html += _layerRow('hospitals', '#ef4444', 'Hospitals / LZs');
+    if (_layerHasFeatures('osm_aviation_sports')) html += _layerRow('osm_aviation_sports', '#38bdf8', 'Airstrips / Paragliding / RC');
+    if (_layerHasFeatures('osm_emergency_stations')) html += _layerRow('osm_emergency_stations', '#f87171', 'Fire / Police / SAR Stations');
+    if (_layerHasFeatures('osm_sensitive_sites')) html += _layerRow('osm_sensitive_sites', '#c084fc', 'Sensitive Sites (Part 107)');
     if (_layerHasFeatures('buildings')) html += _layerRow('buildings', '#9ca3af', 'Buildings (OSM, 3D)');
     // LZ markers removed — elevation grid too coarse for reliable LZ placement.
     // Terrain tab shows suitability assessment instead.
@@ -11395,7 +12366,7 @@ function buildLayerControl() {
 
   const wireCounts = Object.assign({}, S.wireHazardCounts, S.utilityWireCounts);
   const totalWires = Object.values(wireCounts).reduce((a, b) => a + b, 0);
-  if (totalWires > 0) {
+  if (totalWires > 0 || _layerHasFeatures('osm_substations') || _layerHasFeatures('osm_poles')) {
     html += _sectionOpen('wires', 'Wire Hazards');
     Object.entries(WIRE_CATEGORIES).forEach(([k, info]) => {
       const count = wireCounts[k] || 0;
@@ -11406,10 +12377,23 @@ function buildLayerControl() {
         <div class="layer-check"></div><div class="layer-color" style="background:${info.color}"></div><span>${info.label} (${count})</span>
       </div>`;
     });
+    if (_layerHasFeatures('osm_substations')) html += _layerRow('osm_substations', '#fb923c', 'Substations &amp; Plants (OSM)');
+    if (_layerHasFeatures('osm_poles')) {
+      const pm = S._osmExtraMeta && S._osmExtraMeta.osm_poles;
+      if (pm && pm.truncated) {
+        const on = S.map.hasLayer(S.mapLayers.osm_poles);
+        html += `<div class="layer-item${on ? ' active' : ''}" data-layer="osm_poles" onclick="toggleLayer('osm_poles',this)">
+          <div class="layer-check"></div><div class="layer-color" style="background:#fde047"></div><span>Utility Poles (OSM) (${pm.shown}/${pm.total} cap)</span>
+        </div>`;
+      } else {
+        html += _layerRow('osm_poles', '#fde047', 'Utility Poles (OSM)');
+      }
+    }
     html += _sectionClose();
   }
-  // Ground Access section: forest roads/trails, MVUM, BLM routes
-  if (_layerHasFeatures('usfs_roads') || _layerHasFeatures('usfs_trails') || _layerHasFeatures('mvum_roads') || _layerHasFeatures('mvum_trails') || _layerHasFeatures('blm_gtlf') || _layerHasFeatures('trails') || _layerHasFeatures('response_route')) {
+  // Ground Access section: forest roads/trails, MVUM, BLM routes, OSM pack access layers
+  if (_layerHasFeatures('usfs_roads') || _layerHasFeatures('usfs_trails') || _layerHasFeatures('mvum_roads') || _layerHasFeatures('mvum_trails') || _layerHasFeatures('blm_gtlf') || _layerHasFeatures('trails') || _layerHasFeatures('response_route')
+      || _layerHasFeatures('osm_unnamed_tracks') || _layerHasFeatures('osm_barriers') || _layerHasFeatures('osm_staging') || _layerHasFeatures('osm_railways')) {
     html += _sectionOpen('ground_access', 'Ground Access');
     if (_layerHasFeatures('response_route')) {
       const rrOn = S.map.hasLayer(S.mapLayers.response_route);
@@ -11424,6 +12408,17 @@ function buildLayerControl() {
     if (_layerHasFeatures('mvum_trails')) html += _layerRow('mvum_trails', '#c97f3a', 'MVUM Trails');
     if (_layerHasFeatures('blm_gtlf')) html += _layerRow('blm_gtlf', '#84cc16', 'BLM Routes');
     if (_layerHasFeatures('trails')) html += _layerRow('trails', TRAILS_COLOR, 'Named Trails (OSM)');
+    if (_layerHasFeatures('osm_unnamed_tracks')) html += _layerRow('osm_unnamed_tracks', '#f9a8d4', 'Unnamed Tracks / Trails (OSM)');
+    if (_layerHasFeatures('osm_barriers')) html += _layerRow('osm_barriers', '#facc15', 'Road Gates / Fords / Passes');
+    if (_layerHasFeatures('osm_staging')) html += _layerRow('osm_staging', '#4ade80', 'Trailheads / Camps / Parking');
+    if (_layerHasFeatures('osm_railways')) html += _layerRow('osm_railways', '#94a3b8', 'Railways (OSM)');
+    html += _sectionClose();
+  }
+
+  // Landmarks & Peaks section (OSM offline pack)
+  if (_layerHasFeatures('osm_landmarks')) {
+    html += _sectionOpen('landmarks', 'Landmarks &amp; Peaks');
+    html += _layerRow('osm_landmarks', '#2dd4bf', 'Peaks &amp; Landmarks (OSM)');
     html += _sectionClose();
   }
 
@@ -11627,7 +12622,7 @@ function setLayerVisible(id, on) {
       if (S._parcelAbort) { try { S._parcelAbort.abort(); } catch (_) {} }
       _setParcelChip(null);
     }
-  } else if ((id === 'airports' || id === 'nws_alerts' || id === 'cell_towers' || id === 'fire_perimeters' || id === 'emergency_lz' || id === 'swap_radius' || id === 'dams' || id === 'wilderness' || id === 'national_parks' || id === 'adsb_aircraft' || id === 'adsb_trails' || id === 'viewshed' || id === 'observers' || id === 'public_lands' || id === 'nhd_water' || id === 'hospitals' || id === 'slope' || id === 'streets' || id === 'trails' || id === 'hms_smoke' || id === 'avalanche' || id === 'response_route' || id.startsWith('wire_') || id.startsWith('faa_') || id.startsWith('chart_') || id.startsWith('tfr_') || id.startsWith('notam_') || id.startsWith('usfs_') || id.startsWith('mvum_') || id.startsWith('blm_') || id.startsWith('cell_')) && S.mapLayers[id]) {
+  } else if ((id === 'airports' || id === 'nws_alerts' || id === 'cell_towers' || id === 'fire_perimeters' || id === 'emergency_lz' || id === 'swap_radius' || id === 'dams' || id === 'wilderness' || id === 'national_parks' || id === 'adsb_aircraft' || id === 'adsb_trails' || id === 'viewshed' || id === 'observers' || id === 'public_lands' || id === 'nhd_water' || id === 'hospitals' || id === 'slope' || id === 'streets' || id === 'trails' || id === 'hms_smoke' || id === 'avalanche' || id === 'response_route' || id.startsWith('wire_') || id.startsWith('faa_') || id.startsWith('chart_') || id.startsWith('tfr_') || id.startsWith('notam_') || id.startsWith('usfs_') || id.startsWith('mvum_') || id.startsWith('blm_') || id.startsWith('cell_') || id.startsWith('osm_')) && S.mapLayers[id]) {
     if (id === 'viewshed') {
       // Keep the zoom-cap's "wanted" flag in sync — otherwise _applyOverlayZoomCap
       // re-adds the overlay on the next zoomend after it was unchecked here.
@@ -11796,6 +12791,16 @@ const AGG_LAYER_META = {
   cell_att: { label: 'AT&T LTE', pri: 8 }, cell_tmobile: { label: 'T-Mobile LTE', pri: 8 },
   cell_verizon: { label: 'Verizon LTE', pri: 8 },
   hms_smoke: { label: 'Smoke Plume', pri: 5 }, avalanche: { label: 'Avalanche Zone', pri: 6 },
+  osm_poles: { label: 'Utility Poles (OSM)', pri: 5 },
+  osm_substations: { label: 'Substations & Plants (OSM)', pri: 5 },
+  osm_aviation_sports: { label: 'Airstrips / Paragliding / RC', pri: 3 },
+  osm_emergency_stations: { label: 'Fire / Police / SAR Stations', pri: 4 },
+  osm_sensitive_sites: { label: 'Sensitive Sites (Part 107)', pri: 3 },
+  osm_unnamed_tracks: { label: 'Unnamed Tracks / Trails (OSM)', pri: 7 },
+  osm_barriers: { label: 'Road Gates / Fords / Passes', pri: 6 },
+  osm_staging: { label: 'Trailheads / Camps / Parking', pri: 7 },
+  osm_railways: { label: 'Railways (OSM)', pri: 6 },
+  osm_landmarks: { label: 'Peaks & Landmarks (OSM)', pri: 6 },
 };
 
 function _aggMeta(key) {
@@ -12240,6 +13245,8 @@ function startApp() {
   restoreConfig();
   restoreFAACharts();
   setupTfrDropzone();
+  // Load installed offline OSM data packs and check for updates in background
+  if (typeof initOsmPacks === 'function') initOsmPacks();
   // Load bundled per-carrier cell coverage (no-op if the build hasn't been run)
   if (typeof loadCellCoverage === 'function') loadCellCoverage();
 
@@ -12819,14 +13826,24 @@ function clearAllCaches() {
     if (chartsDropped) { _saveFaaChartsState(); updateChartList(); if (S.map) buildLayerControl(); }
   }
   if (typeof clearApiCache === 'function') clearApiCache();
+  // Offline OSM data packs live in their own IndexedDB stores and are NOT wiped
+  // by clearAllCaches() — users remove individual packs via Delete.
+  const osmCount = Array.isArray(S._osmPacks) ? S._osmPacks.length : 0;
   const el = document.getElementById('cacheStatus');
-  if (el) el.textContent = 'Caches cleared' + (chartsDropped ? ` (${chartsDropped} imported chart${chartsDropped === 1 ? '' : 's'} removed — re-import to use)` : '');
+  if (el) {
+    const notes = [];
+    if (chartsDropped) notes.push(`${chartsDropped} imported chart${chartsDropped === 1 ? '' : 's'} removed — re-import to use`);
+    if (osmCount) notes.push(`${osmCount} offline OSM pack${osmCount === 1 ? '' : 's'} preserved`);
+    el.textContent = 'Caches cleared' + (notes.length ? ` (${notes.join('; ')})` : '');
+  }
+  _updateOsmPackCacheNote();
 }
 
 function updateCacheStatus() {
   if (navigator.serviceWorker?.controller) {
     navigator.serviceWorker.controller.postMessage({ type: 'GET_CACHE_SIZE' });
   }
+  _updateOsmPackCacheNote();
   // Request persistent storage (reduces eviction on mobile) + a direct estimate
   // fallback for when the Service Worker isn't controlling the page yet.
   try {
@@ -19746,5 +20763,11 @@ if (typeof module !== 'undefined' && module.exports) {
     onCanopyVegPolygon, startCanopyVegSample, _canopyVegOpts, _canopyVegRethreshold,
     setCanopyVegDirection, setCanopyVegHeight, setCanopyVegSensitivity, toggleCanopyVegSmooth,
     canopyVegApply, canopyVegCancel, _canopyVegTeardown,
+    // Offline OSM Data Packs (US) & 10 extra map layers
+    OSM_EXTRA_LAYER_IDS, OSM_POLES_MAX_POINTS, OSM_POPUP_ATTRIB,
+    _osmPackManifestUrls, _invalidateOsmPacksCache, _loadInstalledOsmPacks, _queryInstalledOsmPacks,
+    _osmDecodedCoords, _osmElevFt, _formatOsmVoltage, _renderOsmExtraLayers, fetchOsmExtraLayers,
+    renderOsmPackUI, renderOsmPackSelect, refreshOsmPackManifests, downloadOsmPack, downloadSelectedOsmPack,
+    removeOsmPack, importOsmPackFile, initOsmPacks, _updateOsmPackCacheNote,
   };
 }

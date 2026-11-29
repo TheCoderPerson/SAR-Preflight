@@ -4,7 +4,7 @@
 // ============================================================
 
 const SAR_DB_NAME = 'sar-preflight-db';
-const SAR_DB_VERSION = 3;
+const SAR_DB_VERSION = 4;
 
 // TTL per endpoint in milliseconds
 const ENDPOINT_TTL = {
@@ -35,7 +35,7 @@ const ENDPOINT_TTL = {
   trails:      30 * 24 * 60 * 60000,
   cell_coverage: 180 * 24 * 60 * 60000, // 180 days — bundled FCC LTE, refreshed ~2×/yr
   parcels:     90 * 24 * 60 * 60000, // 90 days — parcel fabric changes slowly; DWR refresh is quarterly
-  utility_wires: 30 * 24 * 60 * 60000, // 30 days — PG&E ICA maps are on a monthly update mandate
+  utility_wires: 30 * 24 * 60 * 60000, // 30 days — CA transmission lines (CEC) change slowly
   geocode:     30 * 24 * 60 * 60000, // 30 days — place names and street addresses change on a scale of years
   response_route: 7 * 24 * 60 * 60000, // 7 days — routed drive legs, used ONLY as a labelled fallback when routing fails
 };
@@ -83,6 +83,14 @@ function openDB() {
         const vs = db.createObjectStore('viewsheds', { keyPath: 'id' });
         vs.createIndex('areaKey', 'areaKey', { unique: false });
         vs.createIndex('computedAt', 'computedAt', { unique: false });
+      }
+      // Version 4 stores: offline US OSM data packs (metadata + 0.25° spatial cells).
+      if (!db.objectStoreNames.contains('osmPacks')) {
+        db.createObjectStore('osmPacks', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('osmPackCells')) {
+        const cells = db.createObjectStore('osmPackCells', { keyPath: 'id' });
+        cells.createIndex('packId', 'packId', { unique: false });
       }
     };
     req.onsuccess = e => resolve(e.target.result);
@@ -575,6 +583,228 @@ async function clearViewsheds(areaKeyFilter, opts) {
   }
 }
 
+// --- Offline OSM Data Packs CRUD (DB v4: osmPacks + osmPackCells) ---
+
+const OSM_PACK_CELL_BATCH = 200;
+
+function _deleteOsmPackCellsInStore(store, packId) {
+  const idx = store.index('packId');
+  const range = typeof IDBKeyRange !== 'undefined' ? IDBKeyRange.only(packId) : packId;
+  if (typeof idx.openKeyCursor === 'function') {
+    const cur = idx.openKeyCursor(range);
+    cur.onsuccess = e => {
+      const c = e.target.result;
+      if (c) { store.delete(c.primaryKey); c.continue(); }
+    };
+  } else {
+    const cur = idx.openCursor(range);
+    cur.onsuccess = e => {
+      const c = e.target.result;
+      if (c) { c.delete(); c.continue(); }
+    };
+  }
+}
+
+async function saveOsmPack(packObj, metaExtra) {
+  if (!packObj || !packObj.id) throw new Error('Invalid OSM pack: missing id');
+  const extra = metaExtra || {};
+  const cellsObj = (packObj.cells && typeof packObj.cells === 'object') ? packObj.cells : {};
+  const cellKeys = Object.keys(cellsObj);
+  const packId = String(packObj.id);
+  const db = await openDB();
+
+  // Clear any previously installed cells for this pack before writing fresh ones.
+  const clearTx = db.transaction('osmPackCells', 'readwrite');
+  _deleteOsmPackCellsInStore(clearTx.objectStore('osmPackCells'), packId);
+  await _txDone(clearTx);
+
+  // Write cells in batches so large states (TX, AK, CA) stay safe on mobile IDB.
+  for (let i = 0; i < cellKeys.length; i += OSM_PACK_CELL_BATCH) {
+    const slice = cellKeys.slice(i, i + OSM_PACK_CELL_BATCH);
+    const tx = db.transaction('osmPackCells', 'readwrite');
+    const store = tx.objectStore('osmPackCells');
+    for (let j = 0; j < slice.length; j++) {
+      const ck = slice[j];
+      store.put({ id: packId + ':' + ck, packId, cellKey: ck, data: cellsObj[ck] });
+    }
+    await _txDone(tx);
+    if (typeof extra.onProgress === 'function') {
+      extra.onProgress(Math.min(i + slice.length, cellKeys.length), cellKeys.length);
+    }
+  }
+
+  const meta = {
+    id: packId,
+    name: packObj.name || extra.name || packId,
+    state: packObj.state != null ? packObj.state : (extra.state != null ? extra.state : null),
+    region: packObj.region != null ? packObj.region : (extra.region != null ? extra.region : null),
+    bbox: packObj.bbox || extra.bbox || null,
+    cellDeg: packObj.cellDeg || extra.cellDeg || 0.25,
+    osmTimestamp: packObj.osmTimestamp || extra.osmTimestamp || null,
+    builtAt: packObj.builtAt || extra.builtAt || null,
+    sizeBytes: extra.sizeBytes != null ? extra.sizeBytes : (packObj.sizeBytes != null ? packObj.sizeBytes : null),
+    sha256: extra.sha256 != null ? extra.sha256 : (packObj.sha256 != null ? packObj.sha256 : null),
+    attribution: packObj.attribution || extra.attribution || '© OpenStreetMap contributors (ODbL 1.0)',
+    counts: extra.counts || packObj.counts || null,
+    airports: Array.isArray(packObj.airports) ? packObj.airports : [],
+    hospitals: Array.isArray(packObj.hospitals) ? packObj.hospitals : [],
+    cellKeys,
+    installedAt: extra.installedAt != null ? extra.installedAt : Date.now(),
+  };
+
+  // Commit metadata last so a partial/aborted cell write never appears installed.
+  const metaTx = db.transaction('osmPacks', 'readwrite');
+  metaTx.objectStore('osmPacks').put(meta);
+  await _txDone(metaTx);
+  return meta;
+}
+
+async function getOsmPacks() {
+  try {
+    const db = await openDB();
+    const tx = db.transaction('osmPacks', 'readonly');
+    const req = tx.objectStore('osmPacks').getAll();
+    return new Promise((resolve, reject) => {
+      req.onsuccess = () => {
+        const out = (req.result || []).sort((a, b) =>
+          String(a.name || a.id).localeCompare(String(b.name || b.id))
+        );
+        resolve(out);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch (e) {
+    console.warn('OSM packs getAll failed:', e);
+    return [];
+  }
+}
+
+async function getOsmPack(packId) {
+  if (!packId) return null;
+  try {
+    const db = await openDB();
+    const tx = db.transaction('osmPacks', 'readonly');
+    const req = tx.objectStore('osmPacks').get(packId);
+    return new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch (e) {
+    console.warn('OSM pack get failed:', e);
+    return null;
+  }
+}
+
+async function deleteOsmPack(packId) {
+  if (!packId) return;
+  try {
+    const db = await openDB();
+    const tx = db.transaction(['osmPacks', 'osmPackCells'], 'readwrite');
+    tx.objectStore('osmPacks').delete(packId);
+    _deleteOsmPackCellsInStore(tx.objectStore('osmPackCells'), packId);
+    return _txDone(tx);
+  } catch (e) {
+    console.warn('OSM pack delete failed:', e);
+    throw e;
+  }
+}
+
+async function getOsmPackCells(packId, cellKeys) {
+  if (!packId || !Array.isArray(cellKeys) || !cellKeys.length) return [];
+  const uniqueKeys = [...new Set(cellKeys)];
+  try {
+    const db = await openDB();
+    const tx = db.transaction('osmPackCells', 'readonly');
+    const store = tx.objectStore('osmPackCells');
+    const results = await Promise.all(uniqueKeys.map(ck => new Promise((resolve, reject) => {
+      const req = store.get(packId + ':' + ck);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    })));
+    return results.filter(Boolean);
+  } catch (e) {
+    console.warn('OSM pack cells read failed:', e);
+    return [];
+  }
+}
+
+function _decodeUtf8Bytes(bytes) {
+  let text;
+  if (typeof TextDecoder === 'function') {
+    text = new TextDecoder('utf-8').decode(bytes);
+  } else if (typeof Buffer !== 'undefined') {
+    text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
+  } else {
+    throw new Error('UTF-8 decoding not supported in this environment');
+  }
+  return text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+}
+
+async function _gunzipWithStream(bytes) {
+  const ds = new DecompressionStream('gzip');
+  const writer = ds.writable.getWriter();
+  const writeDone = (async () => {
+    await writer.write(bytes);
+    await writer.close();
+  })();
+  const readDone = (async () => {
+    const reader = ds.readable.getReader();
+    const chunks = [];
+    let totalLen = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      totalLen += value.byteLength;
+    }
+    const out = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  })();
+  const [, out] = await Promise.all([writeDone, readDone]);
+  return out;
+}
+
+async function decompressGzipJson(bufOrResp) {
+  if (typeof bufOrResp === 'string') {
+    const trimmed = bufOrResp.charCodeAt(0) === 0xFEFF ? bufOrResp.slice(1) : bufOrResp;
+    return JSON.parse(trimmed);
+  }
+  let bytes;
+  if (bufOrResp && typeof bufOrResp.arrayBuffer === 'function') {
+    bytes = new Uint8Array(await bufOrResp.arrayBuffer());
+  } else if (bufOrResp instanceof ArrayBuffer || Object.prototype.toString.call(bufOrResp) === '[object ArrayBuffer]') {
+    bytes = new Uint8Array(bufOrResp);
+  } else if (ArrayBuffer.isView(bufOrResp)) {
+    bytes = new Uint8Array(bufOrResp.buffer, bufOrResp.byteOffset, bufOrResp.byteLength);
+  } else {
+    throw new Error('Unsupported input for decompressGzipJson');
+  }
+
+  // Detect gzip magic bytes (0x1f 0x8b); otherwise treat as already-decompressed UTF-8 JSON
+  // (e.g. if CDN/server auto-decompressed Content-Encoding: gzip or user imported .json).
+  const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+  if (!isGzip) {
+    return JSON.parse(_decodeUtf8Bytes(bytes));
+  }
+
+  let outBytes;
+  if (typeof DecompressionStream === 'function') {
+    outBytes = await _gunzipWithStream(bytes);
+  } else if (typeof require === 'function') {
+    const zlib = require('zlib');
+    const buf = zlib.gunzipSync(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    outBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  } else {
+    throw new Error('Gzip decompression is not supported in this environment');
+  }
+  return JSON.parse(_decodeUtf8Bytes(outBytes));
+}
+
 // --- CJS export for Node/Vitest ---
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
@@ -590,5 +820,6 @@ if (typeof module !== 'undefined' && module.exports) {
     saveSopProfile, getSopProfile, getAllSopProfiles, deleteSopProfile,
     saveMissionLog, getMissionLogs, getMissionLog, deleteMissionLog,
     saveViewshed, getViewshed, getAllViewsheds, deleteViewshed, clearViewsheds,
+    saveOsmPack, getOsmPacks, getOsmPack, deleteOsmPack, getOsmPackCells, decompressGzipJson,
   };
 }

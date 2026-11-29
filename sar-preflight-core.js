@@ -13,7 +13,6 @@ const WIRE_CATEGORIES = {
   power_cable:      { label: 'Power Cables',        color: '#AA0000', weight: 2, src: 'osm' },
   telecom_line:     { label: 'Telecom Lines',       color: '#0088FF', weight: 2, src: 'osm' },
   aerialway:        { label: 'Aerialways',           color: '#AA00AA', weight: 3, src: 'osm' },
-  utility_distribution: { label: 'PG&E Distribution Circuits', color: '#FFD000', weight: 2, src: 'utility' },
   utility_transmission: { label: 'CA Transmission (CEC)',      color: '#FF4444', weight: 3, src: 'utility' },
 };
 
@@ -3825,6 +3824,16 @@ const KML_STYLE_DEFS = {
   generic:   { color: 'ffffffff', fill: '20ffffff', width: 2 }, // white — fallback
   sunArrow:  { color: 'ff00ccff', width: 3 },                   // gold — sun
   windArrow: { color: 'ffd4b606', width: 3 },                   // cyan — wind
+  // Extra layers from offline OSM data packs
+  pole:          { color: 'ff47e0fd', width: 2, icon: 'placemark_circle.png' }, // yellow (#fde047) — utility poles
+  substation:    { color: 'ff3c92fb', width: 2, icon: 'electronics.png' },      // orange (#fb923c) — substations & power plants
+  aviationSport: { color: 'fff8bd38', width: 2, icon: 'airports.png' },         // sky (#38bdf8) — airstrips / paragliding / RC
+  station:       { color: 'ff7171f8', width: 2, icon: 'firedept.png' },         // coral (#f87171) — fire / police / SAR stations
+  sensitive:     { color: 'fffc84c0', fill: '30fc84c0', width: 2, icon: 'caution.png' }, // purple (#c084fc) — Part 107 sensitive sites
+  barrier:       { color: 'ff15ccfa', width: 2, icon: 'caution.png' },          // yellow (#facc15) — road gates / fords / passes
+  staging:       { color: 'ff80de4a', width: 2, icon: 'campground.png' },       // green (#4ade80) — trailheads / camps / parking
+  railway:       { color: 'ffb8a394', width: 2 },                               // slate (#94a3b8) — railways
+  landmark:      { color: 'ffbfd42d', width: 2, icon: 'mountains.png' },        // teal (#2dd4bf) — peaks & landmarks
 };
 
 function kmlStyles() {
@@ -5650,42 +5659,19 @@ function parcelChipState(st) {
 // ============================================================
 // UTILITY WIRE SOURCES (California) — authoritative circuit GIS
 // ============================================================
-// California supplement to the OSM wire layers. PG&E's GRIP/ICA portal
-// publishes real primary-distribution feeder geometry (the rural pole lines
-// OSM rarely has) and the CEC maintains a fresher, richer CA transmission
-// layer than the retired HIFLD program. Both are CORS-open ArcGIS services
-// queried DIRECT (no key, no proxy) — verified live 2026-07-23.
+// California supplement to the OSM wire layers. The CEC maintains a fresher,
+// richer CA transmission layer than the retired HIFLD program. Queried DIRECT
+// as a CORS-open ArcGIS service (no key, no proxy) — verified live 2026-07-23.
 //
 // Coverage gating: each source carries an approximate coverage bbox; an op
 // area intersecting none of them (outside California) simply gets no utility
 // layers and the OSM Overpass fetch — which always runs everywhere — remains
-// the sole wire source, exactly as before this feature. The bboxes are gates,
-// not truth: PG&E's rectangle includes non-PG&E territory (Tahoe basin =
-// Liberty Utilities, Roseville = municipal) where the query just returns
-// nothing — OSM is the only wire source there too.
+// the sole wire source, exactly as before this feature.
 //
-// Known limits (surfaced in every popup): GRIP feeders have NO overhead-vs-
-// underground flag and NO secondary/service drops; CEC is transmission only.
-// Absence of utility lines must never be read as absence of wires.
+// Known limits: CEC is transmission only (no primary distribution or service
+// drops). Absence of utility lines must never be read as absence of wires.
 
 const UTILITY_WIRE_SOURCES = [
-  {
-    id: 'pge-grip-feeders', category: 'utility_distribution', label: 'PG&E Distribution (GRIP)',
-    url: 'https://services2.arcgis.com/mJaJSax0KPHoCNB6/ArcGIS/rest/services/DRPComplianceRelProd/FeatureServer/2',
-    maxRecordCount: 2000,
-    // PG&E service territory, approximate (northern/central CA)
-    bbox: { west: -124.6, south: 34.4, east: -117.6, north: 41.6 },
-    fields: {
-      featureId: 'FeederID', name: 'Feeder_Name', voltageKv: 'Nominal_Voltage',
-      substation: 'Substation', division: 'Division',
-    },
-    // Feeders carry 10k+ vertex geometries; ~3 m server-side simplification is
-    // invisible at hazard-display scale and cuts payloads dramatically.
-    simplifyDeg: 0.00003,
-    attribution: 'PG&E GRIP / ICA public data portal',
-    caveat: 'Primary distribution only — no overhead/underground distinction, service drops not included',
-    verified: '2026-07-23', verifiedLevel: 'schema_confirmed',
-  },
   {
     id: 'cec-transmission', category: 'utility_transmission', label: 'CA Transmission (CEC)',
     url: 'https://services3.arcgis.com/bWPjFyq029ChCGur/arcgis/rest/services/Transmission_Line/FeatureServer/2',
@@ -7176,6 +7162,536 @@ function nwsReflectivityRgb(dbz) {
   return _rvHexRgba(s[1]).slice(0, 3);
 }
 
+// ============================================================
+// OFFLINE OSM DATA PACKS (US state / region packs)
+// ============================================================
+const OSM_PACK_MANIFEST_URLS = [
+  'https://thecoderperson.github.io/SAR-Preflight-OSM-West/manifest.json',
+  'https://thecoderperson.github.io/SAR-Preflight-OSM-East/manifest.json',
+];
+const OSM_PACK_CELL_DEG = 0.25;
+
+// Extra map layers populated from installed offline OSM packs.
+const OSM_EXTRA_LAYERS = {
+  osm_poles:              { packKey: 'poles',              label: 'Utility Poles (OSM)',           color: '#fde047', section: 'wires',         defaultOn: false, kmlStyle: 'pole',          caveat: 'OSM utility poles are crowd-mapped and incomplete; verify wire clearances visually.' },
+  osm_substations:        { packKey: 'substations',        label: 'Substations & Plants (OSM)',    color: '#fb923c', section: 'wires',         defaultOn: true,  kmlStyle: 'substation',    caveat: 'Substations and power plants have dense overhead lines and strong EMI; maintain separation.' },
+  osm_aviation_sports:    { packKey: 'aviation_sports',    label: 'Airstrips / Paragliding / RC',  color: '#38bdf8', section: 'facilities',    defaultOn: true,  kmlStyle: 'aviationSport', caveat: 'Low-altitude manned/RC traffic hazard; monitor local launch and strip activity.' },
+  osm_emergency_stations: { packKey: 'emergency_stations', label: 'Fire / Police / SAR Stations',  color: '#f87171', section: 'facilities',    defaultOn: true,  kmlStyle: 'station' },
+  osm_sensitive_sites:    { packKey: 'sensitive_sites',    label: 'Sensitive Sites (Part 107)',    color: '#c084fc', section: 'facilities',    defaultOn: true,  kmlStyle: 'sensitive',     caveat: 'Schools, prisons, stadiums, and military sites carry Part 107 / TFR / privacy restrictions; verify before flying.' },
+  osm_unnamed_tracks:     { packKey: 'unnamed_tracks',     label: 'Unnamed Tracks / Trails (OSM)', color: '#f9a8d4', section: 'ground_access', defaultOn: false, kmlStyle: 'trail' },
+  osm_barriers:           { packKey: 'barriers',           label: 'Road Gates / Fords / Passes',   color: '#facc15', section: 'ground_access', defaultOn: true,  kmlStyle: 'barrier',       caveat: 'OSM access tags may be outdated; verify road gates and water crossings on site.' },
+  osm_staging:            { packKey: 'staging',            label: 'Trailheads / Camps / Parking',  color: '#4ade80', section: 'ground_access', defaultOn: false, kmlStyle: 'staging' },
+  osm_railways:           { packKey: 'railways',           label: 'Railways (OSM)',                color: '#94a3b8', section: 'ground_access', defaultOn: true,  kmlStyle: 'railway' },
+  osm_landmarks:          { packKey: 'landmarks',          label: 'Peaks & Landmarks (OSM)',       color: '#2dd4bf', section: 'landmarks',     defaultOn: true,  kmlStyle: 'landmark' },
+};
+
+function _normOsmBbox(bbox) {
+  if (!bbox) return null;
+  if (Array.isArray(bbox) && bbox.length >= 4) {
+    const west = +bbox[0], south = +bbox[1], east = +bbox[2], north = +bbox[3];
+    if (!Number.isFinite(west) || !Number.isFinite(south) || !Number.isFinite(east) || !Number.isFinite(north)) return null;
+    return { west, south, east, north };
+  }
+  if (typeof bbox.getSouthWest === 'function' && typeof bbox.getNorthEast === 'function') {
+    const sw = bbox.getSouthWest(), ne = bbox.getNorthEast();
+    return _normOsmBbox({ west: sw.lng, south: sw.lat, east: ne.lng, north: ne.lat });
+  }
+  const west = +(bbox.west != null ? bbox.west : bbox.minLng);
+  const south = +(bbox.south != null ? bbox.south : bbox.minLat);
+  const east = +(bbox.east != null ? bbox.east : bbox.maxLng);
+  const north = +(bbox.north != null ? bbox.north : bbox.maxLat);
+  if (!Number.isFinite(west) || !Number.isFinite(south) || !Number.isFinite(east) || !Number.isFinite(north)) return null;
+  return { west, south, east, north };
+}
+
+function _osmBboxesIntersect(a, b) {
+  return a.south <= b.north && a.north >= b.south &&
+         a.west <= b.east && a.east >= b.west;
+}
+
+function _pointInOsmBbox(lat, lng, b) {
+  return lat >= b.south && lat <= b.north && lng >= b.west && lng <= b.east;
+}
+
+function _coordsBboxIntersects(coords, b) {
+  let south = Infinity, north = -Infinity, west = Infinity, east = -Infinity;
+  for (let i = 0; i < coords.length; i++) {
+    const p = coords[i];
+    if (p[0] < south) south = p[0];
+    if (p[0] > north) north = p[0];
+    if (p[1] < west) west = p[1];
+    if (p[1] > east) east = p[1];
+  }
+  return south <= b.north && north >= b.south && west <= b.east && east >= b.west;
+}
+
+function _lineIntersectsOsmBbox(coords, b) {
+  if (!b) return true;
+  if (!coords || coords.length < 2) return false;
+  if (!_coordsBboxIntersects(coords, b)) return false;
+  for (let i = 0; i < coords.length; i++) {
+    if (_pointInOsmBbox(coords[i][0], coords[i][1], b)) return true;
+  }
+  for (let i = 0; i + 1 < coords.length; i++) {
+    const a = coords[i], c = coords[i + 1];
+    if (_clipSegment(a[1], a[0], c[1], c[0], b) !== null) return true;
+  }
+  return false;
+}
+
+function _clipLatLngLineToBbox(coords, b) {
+  if (!coords || coords.length < 2) return [];
+  if (!b) return [coords];
+  if (!_coordsBboxIntersects(coords, b)) return [];
+  const runs = [];
+  let run = null;
+  for (let i = 0; i + 1 < coords.length; i++) {
+    const a = coords[i], c = coords[i + 1];
+    const seg = _clipSegment(a[1], a[0], c[1], c[0], b);
+    if (!seg) { run = null; continue; }
+    const s = [seg[0][1], seg[0][0]];
+    const e = [seg[1][1], seg[1][0]];
+    if (s[0] === e[0] && s[1] === e[1]) continue;
+    if (run && run[run.length - 1][0] === s[0] && run[run.length - 1][1] === s[1]) {
+      run.push(e);
+    } else {
+      run = [s, e];
+      runs.push(run);
+    }
+  }
+  return runs;
+}
+
+function _osmCellData(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  return (rec.data && typeof rec.data === 'object') ? rec.data : rec;
+}
+
+function _oldestOsmTimestamp(packs) {
+  let bestStr = null, bestMs = Infinity;
+  for (const p of (packs || [])) {
+    const s = p && p.osmTimestamp;
+    if (!s) continue;
+    const ms = Date.parse(s);
+    if (Number.isFinite(ms) && ms < bestMs) { bestMs = ms; bestStr = s; }
+    else if (!bestStr) bestStr = s;
+  }
+  return bestStr;
+}
+
+function _relevantOsmPacks(packs, b) {
+  return (Array.isArray(packs) ? packs : []).filter(p => {
+    if (!p) return false;
+    const pb = _normOsmBbox(p.bbox);
+    return !pb || !b || _osmBboxesIntersect(pb, b);
+  });
+}
+
+// Decode quantized delta-encoded coordinate array [lat0i, lng0i, dLat1, dLng1, ...]
+// (scale 1e5) into [[lat, lng], ...]. Safe on null, empty, or odd-length inputs.
+function decodeOsmDeltaCoords(arr) {
+  if (!Array.isArray(arr) || arr.length < 2) return [];
+  const out = [];
+  let latI = 0, lngI = 0;
+  const len = arr.length - (arr.length % 2);
+  for (let i = 0; i < len; i += 2) {
+    const dLat = arr[i], dLng = arr[i + 1];
+    if (typeof dLat !== 'number' || typeof dLng !== 'number' || !Number.isFinite(dLat) || !Number.isFinite(dLng)) break;
+    latI += dLat;
+    lngI += dLng;
+    out.push([latI / 1e5, lngI / 1e5]);
+  }
+  return out;
+}
+
+// Cell keys ("latIdx_lngIdx") covering all cells intersecting bbox.
+function osmPackCellKeysForBbox(bbox, cellDeg) {
+  const b = _normOsmBbox(bbox);
+  const deg = (typeof cellDeg === 'number' && Number.isFinite(cellDeg) && cellDeg > 0) ? cellDeg : OSM_PACK_CELL_DEG;
+  if (!b) return [];
+  const s = Math.min(b.south, b.north), n = Math.max(b.south, b.north);
+  const w = Math.min(b.west, b.east), e = Math.max(b.west, b.east);
+  const latMin = Math.floor(s / deg);
+  const latMax = Math.floor(n / deg);
+  const lngMin = Math.floor(w / deg);
+  const lngMax = Math.floor(e / deg);
+  const keys = [];
+  for (let li = latMin; li <= latMax; li++) {
+    for (let gi = lngMin; gi <= lngMax; gi++) {
+      keys.push(`${li}_${gi}`);
+    }
+  }
+  return keys;
+}
+
+// Installed packs whose bbox intersects the target bbox.
+function osmPacksCoveringBbox(packs, bbox) {
+  const b = _normOsmBbox(bbox);
+  if (!b || !Array.isArray(packs)) return [];
+  return packs.filter(p => {
+    const pb = _normOsmBbox(p && p.bbox);
+    return !!(pb && _osmBboxesIntersect(pb, b));
+  });
+}
+
+// True iff all 4 corners + center of bbox fall inside the union of installed
+// packs' bboxes (areas straddling an uninstalled state fall back to Overpass).
+function osmPacksFullyCoverBbox(packs, bbox) {
+  const b = _normOsmBbox(bbox);
+  if (!b || !Array.isArray(packs) || !packs.length) return false;
+  const pBoxes = packs.map(p => _normOsmBbox(p && p.bbox)).filter(Boolean);
+  if (!pBoxes.length) return false;
+  const pts = [
+    [b.south, b.west],
+    [b.south, b.east],
+    [b.north, b.west],
+    [b.north, b.east],
+    [(b.south + b.north) / 2, (b.west + b.east) / 2],
+  ];
+  return pts.every(([lat, lng]) => pBoxes.some(pb => _pointInOsmBbox(lat, lng, pb)));
+}
+
+function _resolveOsmPackUrl(baseUrl, file, fallbackUrl) {
+  if (file && /^https?:\/\//i.test(file)) return file;
+  if (baseUrl && file) {
+    const base = baseUrl.endsWith('/') ? baseUrl : baseUrl + '/';
+    const rel = String(file).replace(/^\/+/, '');
+    return base + rel;
+  }
+  return fallbackUrl || file || '';
+}
+
+// Merge multiple manifest JSON documents, resolving pack URLs, deduplicating
+// by pack id (keeping newest osmTimestamp), and sorting by name.
+function mergeOsmManifests(manifests) {
+  if (!Array.isArray(manifests)) return [];
+  const byId = new Map();
+  for (const m of manifests) {
+    if (!m || !Array.isArray(m.packs)) continue;
+    const baseUrl = typeof m.baseUrl === 'string' ? m.baseUrl : '';
+    for (const raw of m.packs) {
+      if (!raw || !raw.id) continue;
+      const entry = Object.assign({}, raw, {
+        url: _resolveOsmPackUrl(baseUrl, raw.file, raw.url),
+      });
+      if (!entry.region && m.repo) entry.region = m.repo;
+      if (!entry.attribution && m.attribution) entry.attribution = m.attribution;
+      const prev = byId.get(entry.id);
+      if (!prev) {
+        byId.set(entry.id, entry);
+      } else {
+        const curTs = Date.parse(entry.osmTimestamp);
+        const prevTs = Date.parse(prev.osmTimestamp);
+        if (Number.isFinite(curTs) && (!Number.isFinite(prevTs) || curTs > prevTs)) {
+          byId.set(entry.id, entry);
+        } else if (curTs === prevTs || (!Number.isFinite(curTs) && !Number.isFinite(prevTs))) {
+          const curBuilt = Date.parse(entry.builtAt);
+          const prevBuilt = Date.parse(prev.builtAt);
+          if (Number.isFinite(curBuilt) && (!Number.isFinite(prevBuilt) || curBuilt > prevBuilt)) {
+            byId.set(entry.id, entry);
+          }
+        }
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    String(a.name || a.id).localeCompare(String(b.name || b.id))
+  );
+}
+
+// True when manifestPack is newer than installedPack (by sha256 or osmTimestamp).
+function osmPackUpdateAvailable(installedPack, manifestPack) {
+  if (!installedPack || !manifestPack) return false;
+  if (manifestPack.sha256 && installedPack.sha256 && manifestPack.sha256 !== installedPack.sha256) {
+    return true;
+  }
+  const mTs = Date.parse(manifestPack.osmTimestamp);
+  const iTs = Date.parse(installedPack.osmTimestamp);
+  if (Number.isFinite(mTs) && Number.isFinite(iTs) && mTs > iTs) {
+    return true;
+  }
+  return false;
+}
+
+// Query pack-level airports within bbox -> Overpass-compatible payload for _parseOverpassAirports.
+function queryOsmPackAirports(packs, bbox) {
+  const b = _normOsmBbox(bbox);
+  const rel = _relevantOsmPacks(packs, b);
+  const seen = new Set();
+  const elements = [];
+  for (const pack of rel) {
+    for (const a of (pack.airports || [])) {
+      if (!a || !Number.isFinite(a.lat) || !Number.isFinite(a.lng)) continue;
+      if (b && !_pointInOsmBbox(a.lat, a.lng, b)) continue;
+      const key = a.id != null ? String(a.id) : `${a.lat}_${a.lng}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const tags = { aeroway: a.t || 'aerodrome' };
+      if (a.n) tags.name = a.n;
+      if (a.icao) tags.icao = a.icao;
+      if (a.iata) tags.iata = a.iata;
+      if (a.loc) {
+        tags['faa:lid'] = a.loc;
+        tags.faa = a.loc;
+      }
+      if (a.ele != null && a.ele !== '') tags.ele = String(a.ele);
+      elements.push({ type: 'node', id: a.id, lat: a.lat, lon: a.lng, tags });
+    }
+  }
+  const ts = _oldestOsmTimestamp(rel);
+  return {
+    elements,
+    osm3s: ts ? { timestamp_osm_base: ts } : {},
+    _osmPack: true,
+    _packIds: rel.map(p => p.id).filter(Boolean),
+  };
+}
+
+// Query pack-level hospitals & helipads within bbox -> Overpass-compatible payload for _renderHospitals.
+function queryOsmPackHospitals(packs, bbox) {
+  const b = _normOsmBbox(bbox);
+  const rel = _relevantOsmPacks(packs, b);
+  const seen = new Set();
+  const elements = [];
+  for (const pack of rel) {
+    for (const h of (pack.hospitals || [])) {
+      if (!h || !Number.isFinite(h.lat) || !Number.isFinite(h.lng)) continue;
+      if (b && !_pointInOsmBbox(h.lat, h.lng, b)) continue;
+      const key = h.id != null ? String(h.id) : `${h.lat}_${h.lng}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const tags = {};
+      if (h.k === 'helipad') {
+        tags.aeroway = 'helipad';
+      } else if (h.k === 'landing_site') {
+        tags.emergency = 'landing_site';
+      } else {
+        tags.amenity = 'hospital';
+        if (h.em) tags.emergency = h.em === true ? 'yes' : String(h.em);
+      }
+      if (h.n) tags.name = h.n;
+      if (h.city) tags['addr:city'] = h.city;
+      elements.push({ type: 'node', id: h.id, lat: h.lat, lon: h.lng, tags });
+    }
+  }
+  const ts = _oldestOsmTimestamp(rel);
+  return {
+    elements,
+    osm3s: ts ? { timestamp_osm_base: ts } : {},
+    _osmPack: true,
+    _packIds: rel.map(p => p.id).filter(Boolean),
+  };
+}
+
+// Query wires + towers from cell records -> Overpass-compatible payload for _renderOsmWireElements.
+function queryOsmPackWires(cellRecords, bbox, osmTimestamp) {
+  const b = _normOsmBbox(bbox);
+  const seenWires = new Set();
+  const seenTowers = new Set();
+  const elements = [];
+  let nextSynthNodeId = -1;
+
+  for (const rec of (cellRecords || [])) {
+    const cell = _osmCellData(rec);
+    if (!cell) continue;
+
+    for (const w of (cell.wires || [])) {
+      if (!w) continue;
+      const key = w.id != null ? String(w.id) : null;
+      if (key !== null) {
+        if (seenWires.has(key)) continue;
+        seenWires.add(key);
+      }
+      const coords = decodeOsmDeltaCoords(w.g);
+      if (coords.length < 2) continue;
+      const runs = _clipLatLngLineToBbox(coords, b);
+      if (!runs.length) continue;
+
+      const tags = {};
+      if (w.c === 'power_line') tags.power = 'line';
+      else if (w.c === 'power_minor_line') tags.power = 'minor_line';
+      else if (w.c === 'power_cable') tags.power = 'cable';
+      else if (w.c === 'telecom_line') tags.telecom = 'line';
+      else if (w.c === 'aerialway') tags.aerialway = w.aw || 'yes';
+      else continue;
+
+      if (w.v != null && w.v !== '') tags.voltage = String(w.v);
+      if (w.op) tags.operator = w.op;
+      if (w.ref) tags.ref = w.ref;
+      if (w.n) tags.name = w.n;
+      if (w.loc) tags.location = w.loc;
+      if (w.aw && !tags.aerialway) tags.aerialway = w.aw;
+
+      for (const run of runs) {
+        const nodeIds = [];
+        for (let i = 0; i < run.length; i++) {
+          const nid = nextSynthNodeId--;
+          nodeIds.push(nid);
+          elements.push({ type: 'node', id: nid, lat: run[i][0], lon: run[i][1] });
+        }
+        elements.push({ type: 'way', id: w.id, nodes: nodeIds, tags });
+      }
+    }
+
+    for (const t of (cell.towers || [])) {
+      if (!t || !Number.isFinite(t.lat) || !Number.isFinite(t.lng)) continue;
+      if (b && !_pointInOsmBbox(t.lat, t.lng, b)) continue;
+      const key = t.id != null ? String(t.id) : `${t.lat}_${t.lng}`;
+      if (seenTowers.has(key)) continue;
+      seenTowers.add(key);
+
+      const tags = {};
+      const k = t.k || 'tower';
+      if (k === 'wind_turbine') {
+        tags.man_made = 'wind_turbine';
+        tags.power = 'generator';
+        tags['generator:source'] = 'wind';
+      } else if (k === 'power_tower') {
+        tags.power = 'tower';
+        tags.man_made = 'power_tower';
+      } else if (k === 'fire_lookout' || k === 'lookout') {
+        tags.man_made = 'lookout';
+        tags.building = 'fire_lookout';
+        tags['tower:type'] = 'observation';
+      } else if (k === 'observation') {
+        tags.man_made = 'lookout';
+        tags['tower:type'] = 'observation';
+      } else if (k === 'communications_tower' || k === 'communication') {
+        tags.man_made = 'communications_tower';
+        tags['tower:type'] = 'communication';
+      } else {
+        tags.man_made = k;
+      }
+      if (t.n) tags.name = t.n;
+      if (t.h != null && t.h !== '') tags.height = String(t.h);
+      if (t.op) tags.operator = t.op;
+      elements.push({ type: 'node', id: t.id, lat: t.lat, lon: t.lng, tags });
+    }
+  }
+
+  return {
+    elements,
+    osm3s: osmTimestamp ? { timestamp_osm_base: osmTimestamp } : {},
+    _osmPack: true,
+  };
+}
+
+// Query named trails from cell records -> parseOverpassTrails-compatible array.
+function queryOsmPackTrails(cellRecords, bbox) {
+  const b = _normOsmBbox(bbox);
+  const seen = new Set();
+  const out = [];
+  for (const rec of (cellRecords || [])) {
+    const cell = _osmCellData(rec);
+    if (!cell) continue;
+    for (const tr of (cell.trails || [])) {
+      if (!tr || !tr.n) continue;
+      const key = tr.id != null ? String(tr.id) : null;
+      if (key !== null) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      const coords = decodeOsmDeltaCoords(tr.g);
+      if (coords.length < 2) continue;
+      if (b && !_lineIntersectsOsmBbox(coords, b)) continue;
+      out.push({
+        id: tr.id,
+        name: tr.n,
+        type: tr.t || '',
+        surface: tr.sf || null,
+        sacScale: tr.sc || null,
+        coords,
+      });
+    }
+  }
+  return out;
+}
+
+// Query any extra layer from cell records.
+// For packKey === 'poles': returns { points: [[lat,lng], ...], total, truncated }.
+// For all other packKeys: returns { items: [...], total } with g/p decoded to [[lat,lng], ...]
+// (and aliased to coords/polygon for convenience).
+function queryOsmPackExtraLayer(cellRecords, packKey, bbox, opts) {
+  const b = _normOsmBbox(bbox);
+  const o = opts || {};
+
+  if (packKey === 'poles') {
+    const maxPoints = (typeof o.maxPoints === 'number' && Number.isFinite(o.maxPoints) && o.maxPoints >= 0)
+      ? Math.floor(o.maxPoints) : 2500;
+    const seen = new Set();
+    const points = [];
+    let total = 0;
+    for (const rec of (cellRecords || [])) {
+      const cell = _osmCellData(rec);
+      const arr = cell && cell.poles;
+      if (!Array.isArray(arr) || arr.length < 2) continue;
+      let latI = 0, lngI = 0;
+      const len = arr.length - (arr.length % 2);
+      for (let i = 0; i < len; i += 2) {
+        const dLat = arr[i], dLng = arr[i + 1];
+        if (typeof dLat !== 'number' || typeof dLng !== 'number' || !Number.isFinite(dLat) || !Number.isFinite(dLng)) break;
+        latI += dLat;
+        lngI += dLng;
+        const lat = latI / 1e5, lng = lngI / 1e5;
+        if (b && !_pointInOsmBbox(lat, lng, b)) continue;
+        const qKey = `${latI}_${lngI}`;
+        if (seen.has(qKey)) continue;
+        seen.add(qKey);
+        total++;
+        if (points.length < maxPoints) points.push([lat, lng]);
+      }
+    }
+    return { points, total, truncated: total > points.length };
+  }
+
+  const seen = new Set();
+  const items = [];
+  for (const rec of (cellRecords || [])) {
+    const cell = _osmCellData(rec);
+    const list = cell && cell[packKey];
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const key = raw.id != null ? String(raw.id) : null;
+      if (key !== null) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      const item = Object.assign({}, raw);
+      if (Array.isArray(raw.g)) {
+        const decodedG = (raw.g.length && Array.isArray(raw.g[0])) ? raw.g : decodeOsmDeltaCoords(raw.g);
+        if (decodedG.length >= 2) {
+          item.g = decodedG;
+          item.coords = decodedG;
+        } else {
+          delete item.g;
+        }
+      }
+      if (Array.isArray(raw.p)) {
+        const decodedP = (raw.p.length && Array.isArray(raw.p[0])) ? raw.p : decodeOsmDeltaCoords(raw.p);
+        if (decodedP.length >= 3) {
+          item.p = decodedP;
+          item.polygon = decodedP;
+        } else {
+          delete item.p;
+        }
+      }
+      const hasPt = Number.isFinite(item.lat) && Number.isFinite(item.lng);
+      const hasG = Array.isArray(item.g) && item.g.length >= 2;
+      const hasP = Array.isArray(item.p) && item.p.length >= 3;
+      if (!hasPt && !hasG && !hasP) continue;
+      if (b) {
+        const hitPt = hasPt && _pointInOsmBbox(item.lat, item.lng, b);
+        const hitG = hasG && _coordsBboxIntersects(item.g, b);
+        const hitP = hasP && _coordsBboxIntersects(item.p, b);
+        if (!hitPt && !hitG && !hitP) continue;
+      }
+      items.push(item);
+    }
+  }
+  return { items, total: items.length };
+}
+
 // --- CJS export for Node/Vitest ---
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
@@ -7263,5 +7779,9 @@ if (typeof module !== 'undefined' && module.exports) {
     PARCEL_REGISTRY, PARCEL_MIN_ZOOM, parcelSourcesForBounds, parcelQueryUrl, normalizeParcels, parcelChipState,
     UTILITY_WIRE_SOURCES, utilityWireSourcesForBounds, utilityWireQueryUrl, normalizeUtilityWires, geojsonLineLatLngs,
     clipLineGeometryToBbox,
+    OSM_PACK_MANIFEST_URLS, OSM_PACK_CELL_DEG, OSM_EXTRA_LAYERS,
+    decodeOsmDeltaCoords, osmPackCellKeysForBbox, osmPacksCoveringBbox, osmPacksFullyCoverBbox,
+    mergeOsmManifests, osmPackUpdateAvailable,
+    queryOsmPackAirports, queryOsmPackHospitals, queryOsmPackWires, queryOsmPackTrails, queryOsmPackExtraLayer,
   };
 }

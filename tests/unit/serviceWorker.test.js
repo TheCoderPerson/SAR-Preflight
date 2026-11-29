@@ -44,6 +44,15 @@ describe('routeStrategy(url)', () => {
     expect(routeStrategy(url)).toBe('network-only');
   });
 
+  // Offline OSM packs live in IndexedDB (not SW Cache API); manifests and
+  // .json.gz packs must always hit the network directly so updates aren't pinned.
+  it('routes OSM data pack manifests and packs to network-only', () => {
+    expect(routeStrategy('https://thecoderperson.github.io/SAR-Preflight-OSM-West/manifest.json')).toBe('network-only');
+    expect(routeStrategy('https://thecoderperson.github.io/SAR-Preflight-OSM-East/manifest.json')).toBe('network-only');
+    expect(routeStrategy('https://thecoderperson.github.io/SAR-Preflight-OSM-West/packs/california-norcal.json.gz')).toBe('network-only');
+    expect(routeStrategy('https://thecoderperson.github.io/SAR-Preflight-OSM-East/packs/delaware.json.gz')).toBe('network-only');
+  });
+
   // Deliberately network-only, NOT cache-first or network-first: the app keeps
   // its own IndexedDB cache for TFR/NOTAM with an explicit stale/expired UI. A
   // cache-first hit pins the FIRST response for the life of the deployed

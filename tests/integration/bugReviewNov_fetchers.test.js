@@ -42,7 +42,7 @@ globalThis.L = new Proxy({
 const app = require('../../sar-preflight.js');
 const { S, computeAssessment } = app;
 const { formatAge } = require('../../sar-preflight-offline.js');
-const pgeFixture = require('../fixtures/utility-pge-response.json');
+const cecFixture = require('../fixtures/utility-cec-response.json');
 
 const APP_BODY = (() => {
   const html = fs.readFileSync(path.join(__dirname, '..', '..', 'sar-preflight.html'), 'utf8');
@@ -517,29 +517,27 @@ describe('M20 — fetcher resilience', () => {
   it('utility circuits: a capped answer that cannot be completed is INCOMPLETE and not cached', async () => {
     route({
       resultOffset: resp({}, { status: 500 }),
-      'mJaJSax0KPHoCNB6': resp(pgeFixture),
-      'bWPjFyq029ChCGur': resp(fc([])),
+      'bWPjFyq029ChCGur': resp(cecFixture),
     });
     await app.fetchUtilityWires(edcBounds());
-    expect(S.mapLayers.wire_utility_distribution._layers.length).toBeGreaterThan(0);
-    expect(globalThis.cacheApiResponse.mock.calls.some(c => c[0] === 'utility_wires' && c[1].includes('pge'))).toBe(false);
-    expect(cachedEp('utility_wires')).toBe(true);   // the complete CEC answer is still cached
+    expect(S.mapLayers.wire_utility_transmission._layers.length).toBeGreaterThan(0);
+    expect(cachedEp('utility_wires')).toBe(false);
     expect(S.sectionMeta.obstacles.sources.utility.status).toBe('error');
     expect(S.sectionMeta.obstacles.sources.utility.partial).toBe(true);
     expect(S.dataSourceErrors['Utility Circuits'].message).toMatch(/incomplete/);
   });
 
   it('utility circuits: a same-area failure keeps this area\'s lines and count', async () => {
-    route({ resultOffset: resp(fc([])), 'mJaJSax0KPHoCNB6': resp(pgeFixture), 'bWPjFyq029ChCGur': resp(fc([])) });
+    route({ resultOffset: resp(fc([])), 'bWPjFyq029ChCGur': resp(cecFixture) });
     await app.fetchUtilityWires(edcBounds());
-    const n = S.mapLayers.wire_utility_distribution._layers.length;
+    const n = S.mapLayers.wire_utility_transmission._layers.length;
     expect(n).toBeGreaterThan(0);
     cacheStore = {};
     route({ arcgis: resp({}, { status: 503 }) });
     await app.fetchUtilityWires(edcBounds());
-    expect(S.mapLayers.wire_utility_distribution._layers.length).toBe(n);
-    expect(S.utilityWireCounts.utility_distribution).toBe(n);
-    expect(S.utilityWireInfo['pge-grip-feeders'].stale).toBe(true);
+    expect(S.mapLayers.wire_utility_transmission._layers.length).toBe(n);
+    expect(S.utilityWireCounts.utility_transmission).toBe(n);
+    expect(S.utilityWireInfo['cec-transmission'].stale).toBe(true);
     expect(S._activeFetches['Utility Circuits']).toBeUndefined();
   });
 

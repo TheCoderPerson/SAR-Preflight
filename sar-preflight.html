@@ -803,6 +803,25 @@ select.api-input { cursor: pointer; }
 .resp-dest-sub { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); margin-top: 2px; line-height: 1.4; }
 .resp-note { font-size: 10px; color: var(--text-muted); line-height: 1.4; }
 #respStagingBtn.active, #respStartBtn.active { border-color: var(--accent-cyan); color: var(--accent-cyan); }
+/* Offline OSM Data Packs UI + permanent peak labels */
+.osm-pack-row {
+  display: flex; align-items: center; gap: 6px; padding: 5px 8px; margin: 4px 0;
+  border: 1px solid var(--border); border-radius: 4px; background: var(--bg-tertiary);
+  font-size: 11px;
+}
+.osm-pack-meta { flex: 1; min-width: 0; }
+.osm-pack-name { font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.osm-pack-sub { font-family: var(--font-mono); font-size: 9px; color: var(--text-muted); margin-top: 1px; }
+.osm-pack-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.osm-peak-tooltip {
+  background: rgba(10, 14, 20, 0.78); border: 1px solid rgba(45, 212, 191, 0.45);
+  border-radius: 3px; color: #ccfbf1; font-family: var(--font-mono); font-size: 10px;
+  font-weight: 600; padding: 1px 5px; white-space: nowrap; box-shadow: none;
+}
+.osm-peak-tooltip::before { display: none; }
+[data-theme="light"] .osm-peak-tooltip {
+  background: rgba(255, 255, 255, 0.88); color: #0f766e; border-color: rgba(15, 118, 110, 0.45);
+}
 
 @media (max-width: 900px) {
   html, body { overflow-x: hidden; width: 100%; }
@@ -1763,9 +1782,32 @@ select.api-input { cursor: pointer; }
             <button class="btn btn-primary" id="btnCacheView" onclick="cacheCurrentView()" style="padding:5px 12px;font-size:11px;">Cache Data for Current View</button>
             <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:6px;" id="viewCacheProgress"></div>
           </div>
+          <div class="api-config" id="osmPacksSection">
+            <div class="data-label">Offline OSM Data Packs (US)</div>
+            <div id="osmPackSummary" style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);margin-top:4px;">No packs installed</div>
+            <div id="osmPackInstalledList" style="margin-top:6px;"></div>
+            <div style="display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap;">
+              <input class="api-input" id="osmPackSearch" type="text" placeholder="Filter US states / regions…" oninput="renderOsmPackSelect()" style="flex:1;min-width:120px;">
+              <button class="btn btn-ghost" id="btnOsmCheckUpdates" onclick="refreshOsmPackManifests(true)" style="padding:5px 10px;font-size:10px;">Check for Updates</button>
+            </div>
+            <div style="display:flex;gap:6px;margin-top:6px;align-items:center;">
+              <select class="api-input" id="osmPackSelect" style="flex:1;">
+                <option value="">Click "Check for Updates" to list US regions…</option>
+              </select>
+              <button class="btn btn-primary" id="btnOsmDownload" onclick="downloadSelectedOsmPack()" style="padding:5px 12px;font-size:11px;">Download</button>
+            </div>
+            <div class="risk-bar" style="margin-top:6px;"><div class="risk-fill" id="osmPackProgressBar" style="width:0;background:var(--accent-cyan);"></div></div>
+            <div id="osmPackProgressText" style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:4px;"></div>
+            <div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border);">
+              <div style="font-size:10px;color:var(--text-secondary);margin-bottom:4px;">Import local <code>.json.gz</code> pack (air-gapped field use):</div>
+              <input type="file" id="osmPackFileInput" accept=".gz,.json" style="font-size:11px;color:var(--text-secondary);" onchange="importOsmPackFile(this)">
+            </div>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:6px;line-height:1.4;">Data &copy; OpenStreetMap contributors (ODbL 1.0) &middot; Built weekly from Geofabrik extracts. When an area falls inside installed pack(s), airports, hospitals, wires/towers, trails, and 10 extra SAR layers load locally with zero Overpass calls.</div>
+          </div>
           <div class="api-config">
             <div class="data-label">Cache Status</div>
             <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);margin-top:4px;" id="cacheStatus">Checking...</div>
+            <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:3px;display:none;" id="osmPackCacheNote"></div>
             <button class="btn btn-ghost" onclick="clearAllCaches()" style="margin-top:6px;padding:4px 10px;font-size:10px;">Clear All Caches</button>
             <button class="btn btn-ghost" onclick="clearCanopyEdits()" title="Forget all saved canopy edits (deleted/painted trees) and restore original vegetation data" style="margin-top:6px;margin-left:6px;padding:4px 10px;font-size:10px;">Clear Canopy Edits</button>
           </div>

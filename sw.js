@@ -211,6 +211,12 @@ function routeStrategy(url) {
   // cache-first default below and pin the first response forever.)
   if (url.includes('nominatim.openstreetmap.org')) return 'network-only';
 
+  // Offline OSM data packs & manifests (GitHub Pages data repos) — network-only.
+  // Installed packs live in IndexedDB with explicit version/update tracking;
+  // caching manifests or .json.gz packs in the SW Cache API would pin stale
+  // manifests forever and duplicate multi-MB packs on disk.
+  if (/SAR-Preflight-OSM-/i.test(url)) return 'network-only';
+
   // FAA-derived live safety data (+ live traffic) via the data proxy —
   // network-only. The proxy base is user-configurable (localStorage, which SW
   // scope cannot read synchronously), but every proxy — built-in or custom —
