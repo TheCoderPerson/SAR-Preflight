@@ -23,6 +23,15 @@ const WIRE_CATEGORIES = {
 const CHANGELOG_URL = 'https://github.com/TheCoderPerson/SAR-Preflight/blob/master/CHANGELOG.md';
 const CHANGELOG_ENTRIES = [
   {
+    version: '2026.11.29-a',
+    date: '2026-11-29',
+    changes: [
+      'Offline US OpenStreetMap Data Packs (Config → Offline & Map Tiles): download one-time regional OSM packs for all 50 US states and DC (rebuilt weekly from Geofabrik extracts), check for updates, or import a local .json.gz pack for air-gapped field use. When installed pack(s) cover your operational area, airports, hospitals/LZs, wire hazards/towers, and named trails load immediately on-device with zero Overpass calls and show the pack\'s OSM snapshot date; areas outside installed packs continue using Overpass automatically.',
+      'Ten new toggleable OSM map layers (available when an offline OSM pack covers the area), each with click-inspection popups and KML/CalTopo GeoJSON export: Utility Poles (default off) and Substations & Plants under Wire Hazards; Airstrips / Paragliding / RC sites, Fire / Police / SAR Stations, and Part 107 Sensitive Sites (boundary polygons for schools, prisons, stadiums, and military areas) under Facilities; Unnamed Forest Tracks & Trails (default off), Road Gates / Fords / Passes, Trailheads / Campgrounds / Parking (default off), and Railways under Ground Access; plus a new Landmarks & Peaks section showing named peaks with elevations, saddles, cliffs, waterfalls, caves, and mine shafts.',
+      'Removed the PG&E GRIP/ICA primary-distribution circuit layer (and its test fixture) to avoid conflicts with PG&E\'s GRIP click-through terms; CA Transmission (CEC) and OpenStreetMap wire layers remain active.',
+    ],
+  },
+  {
     version: '2026.11.21-a',
     date: '2026-11-21',
     changes: [

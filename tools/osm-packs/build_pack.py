@@ -1325,33 +1325,37 @@ def _parse_last_modified(lm_header: str | None) -> str | None:
         return None
 
 
-def download_file(url: str, dst_path: Path, retries: int = 3) -> str | None:
-    """Download URL (following redirects, preferring IPv4 to avoid IPv6 blackholes).
+def download_file(url: str, dst_path: Path, retries: int = 6) -> str | None:
+    """Download URL with retries, exponential backoff, and IPv4/dual-stack fallback.
 
+    Alternates `-4` (odd attempts) and dual-stack (even attempts) so transient
+    IPv4-only connection refusals or IPv6 blackholes on GitHub runners recover cleanly.
     Returns Last-Modified as ISO-8601 UTC if present.
     """
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     ua = "SAR-Preflight-OSM-Packs/1.0 (+https://github.com/TheCoderPerson/SAR-Preflight)"
     curl_bin = shutil.which("curl")
     last_err: Exception | None = None
+    backoff_schedule = (10, 20, 40, 60, 90, 120)
 
     for attempt in range(1, retries + 1):
         tmp = dst_path.with_suffix(dst_path.suffix + ".part")
         hdr = dst_path.with_suffix(dst_path.suffix + ".hdr")
         try:
             if curl_bin:
-                cmd = [
-                    curl_bin,
-                    "-4",
+                cmd = [curl_bin]
+                if attempt % 2 == 1:
+                    cmd.append("-4")
+                cmd.extend([
                     "-fSL",
-                    "--connect-timeout", "20",
+                    "--connect-timeout", "25",
                     "--speed-limit", "1024",
                     "--speed-time", "60",
                     "-A", ua,
                     "-D", str(hdr),
                     "-o", str(tmp),
                     url,
-                ]
+                ])
                 subprocess.run(cmd, check=True)
                 lm_iso = None
                 if hdr.exists():
@@ -1375,7 +1379,9 @@ def download_file(url: str, dst_path: Path, retries: int = 3) -> str | None:
             hdr.unlink(missing_ok=True)
             print(f"  Download attempt {attempt}/{retries} failed: {exc}", file=sys.stderr, flush=True)
             if attempt < retries:
-                time.sleep(5 * attempt)
+                delay = backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)]
+                print(f"  Retrying in {delay}s...", file=sys.stderr, flush=True)
+                time.sleep(delay)
     raise RuntimeError(f"Failed to download {url}: {last_err}")
 
 
@@ -1502,6 +1508,8 @@ def cmd_build_repo(args: argparse.Namespace) -> int:
 
     print(f"Building {len(selected)} pack(s) for repo '{repo_key}' -> {out_dir}", flush=True)
     for idx, region in enumerate(selected, 1):
+        if idx > 1:
+            time.sleep(1.0)
         print(f"[{idx}/{len(selected)}] {region['id']} ({region['name']})", flush=True)
         pbf_path = work_dir / f"{region['id']}.osm.pbf"
         try:
