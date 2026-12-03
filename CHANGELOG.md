@@ -1,8 +1,100 @@
 # Changelog
 
-All notable changes to the SAR UAS Pre-Flight Intelligence Tool, newest first.
+All notable changes to UAS Preflight Demo, newest first.
 
 > Generated from `CHANGELOG_ENTRIES` in `sar-preflight-core.js` by `build.js` — edit there, not here.
+
+## v2026.11.29-a — 2026-11-29
+
+- Offline US OpenStreetMap Data Packs (Config → Offline & Map Tiles): download one-time regional OSM packs for all 50 US states and DC (rebuilt weekly from Geofabrik extracts), check for updates, or import a local .json.gz pack for air-gapped field use. When installed pack(s) cover your operational area, airports, hospitals/LZs, wire hazards/towers, and named trails load immediately on-device with zero Overpass calls and show the pack's OSM snapshot date; areas outside installed packs continue using Overpass automatically.
+- Ten new toggleable OSM map layers (available when an offline OSM pack covers the area), each with click-inspection popups and KML/CalTopo GeoJSON export: Utility Poles (default off) and Substations & Plants under Wire Hazards; Airstrips / Paragliding / RC sites, Fire / Police / SAR Stations, and Part 107 Sensitive Sites (boundary polygons for schools, prisons, stadiums, and military areas) under Facilities; Unnamed Forest Tracks & Trails (default off), Road Gates / Fords / Passes, Trailheads / Campgrounds / Parking (default off), and Railways under Ground Access; plus a new Landmarks & Peaks section showing named peaks with elevations, saddles, cliffs, waterfalls, caves, and mine shafts.
+- Removed the PG&E GRIP/ICA primary-distribution circuit layer (and its test fixture) to avoid conflicts with PG&E's GRIP click-through terms; CA Transmission (CEC) and OpenStreetMap wire layers remain active.
+
+## v2026.11.21-a — 2026-11-21
+
+- Observed ceiling/visibility (METAR) no longer fails with "No nearby station reported a usable ceiling/visibility observation" in mountain areas. The weather service lists fire-weather stations first, and they never report sky or visibility, so the app asked only those and never reached the airport a few miles further down the list. It now asks the 4 nearest stations, then the nearest airports (up to 4) until it has both readings.
+- Ceiling and visibility each come from the closest station that reports them, and each shows that station and its distance, for example "Unlimited (KAUN, 12 nm)". A new Observed Visibility cell sits next to Flight Category, and the banner advisories name the station(s) and distance too.
+- When the METAR check still finds nothing, the error lists each station with its distance and why it was skipped (for example "BENC1 (3.1 nm): no sky condition or visibility reported"), instead of one generic message.
+
+## v2026.11.20-f — 2026-11-20
+
+- The disclaimer comes back 30 minutes after it was last accepted: when you return to the app (switching back from another app on a phone, or to the tab or window on a desktop), or within a minute on a page left open. It needs the acknowledgment box ticked again. Accepting in another tab of the app counts.
+- The advisories now start with "Demonstration only — not for flight-safety decisions — use authorized sources". It is not counted as an advisory, and tapping it opens the full disclaimer. When the advisories are collapsed, the same line stays in the footer.
+- The app is now called UAS Preflight Demo: header, browser tab, installed-app name, briefings, KML exports and notifications. The web address is unchanged, and an app already on your home screen may keep its old name until you reinstall it.
+
+## v2026.11.20-e — 2026-11-20
+
+- The panel under the advisories is now DATA SOURCES: every source the app queries, with its status at all times. Green OK with how long ago it answered, cyan UPDATING… while a request is out, amber CACHED with the age of the copy shown, red ERROR with RETRY. Collapse it with [hide list]; the choice is remembered.
+- Errors are explained in plain words: "HTTP 503" now reads "Service unavailable", "HTTP 429" reads "Rate limited", and a request with no answer reads "Timed out". Every server code in the detail line is annotated the same way.
+- The first advisories in the banner are now "Data source errors: …" (each failed source with a short cause) and "Data sources updating: …", so a glance shows which checks have not spoken for this area. Background ADS-B and radar refreshes do not flash as updating, and the response-time estimate never feeds the banner.
+- Sources that failed without being listed before (water, trails, hospitals, ground access, land ownership, Kp, the response estimate) now show as errors with RETRY. METAR, smoke and avalanche checks now show while they are running.
+- The disclaimer now appears every time the app is opened, and Accept & Continue stays disabled until you check the box confirming you have read, understood and accepted it. The wording now says plainly that the app is a demonstration, not for flight-safety decisions, and that actual flights must use authorized sources. Briefings and the footer say the same.
+
+## v2026.11.20-d — 2026-11-20
+
+- Observed ceiling: fog, snow or smoke reported as an obscured sky (vertical visibility) is now a ceiling and can trip the cloud-clearance limit. It used to read "Unlimited / VFR". A station that does not report sky condition or visibility now reads "Not reported" / "UNKNOWN (incomplete obs)" with an advisory, never "Unlimited" or VFR, and an invalid future-dated report can no longer replace a valid one.
+- Moon phase and illumination were about 13 days off (a new moon showed as nearly full). Density altitude read 600 to 1,800 ft low at mountain elevations. Both are now correct.
+- Avalanche zones no longer raise a false "Avalanche warning in effect" in the banner and popups: the forecast service marks every zone with an empty warning field, which the app read as a warning.
+- KML and CalTopo exports now contain the GeoJSON-based layers (class airspace, SUA, TFR areas, LAANC, fire perimeters, NWS alerts, wilderness, USFS/BLM roads, water, smoke, avalanche). They exported 0 features even though the export list showed counts.
+- More honest data labels: an offline copy of wildfire perimeters is shown dated and amber, a fire list too long to load is marked INCOMPLETE, a capped NOTAM search or a malformed TFR answer is a failed check, going offline mid-check is reported as a failure, cached airspace reads "(cached)", and a failed LAANC or airport lookup reads UNKNOWN. None of these show as "none" or LIVE any more.
+- Refreshing the same area no longer blanks good values to UNKNOWN when one source fails: they stay, marked "(stale: Verify)". Cached TFRs/NOTAMs can no longer land on another area, and airspace cells no longer flash green "Class G" while loading.
+- Class E surface areas now say LAANC authorization is required. NSFR restrictions are named by facility, "DATA STALE" counts as an advisory, and an area inside a TFR that touches its border is now detected as overlapping it.
+- Land ownership now counts private inholdings inside public land; no ownership data reads "verify ownership" instead of "No private land detected". Bird-risk water reads Unknown when the data is missing.
+- ADS-B: a refusing provider no longer shows "0 aircraft · LIVE", the lists say waiting / UNKNOWN instead of an all-clear, a hung provider no longer stalls updates, and PLANS mode keeps traffic hidden.
+- Viewshed: a drone flying inside taller trees or a building is no longer shown as visible, exported polygons no longer form figure-8 rings, and "Clear all observers" no longer erases other areas' saved viewsheds or comes back on zoom.
+- PDF and email briefings: the map now includes vector overlays, canopy/viewshed/shadow rasters and markers, works in 3D, is captured fresh each time (never the previous area's map), and multi-page PDFs no longer repeat content at page breaks.
+- Offline: basemap, topo, sectional, hillshade and street tiles are now cached as you browse, pre-downloaded topo tiles match what the map asks for, and the download includes the current sectional edition and the light basemap.
+- Re-importing an FAA chart no longer leaves it blank, and imported charts are placed more accurately. Threshold notifications now fire once on entering limits. The default 10-minute auto-refresh now runs on first launch, and the ADS-B on/off setting survives a reload.
+- Response Time Estimate: an aborted or failed refresh no longer erases chain controls and closures from the estimate on screen, a destination whose route failed reads UNKNOWN, condition checks give up after 25 s instead of hanging, active chain controls are never shown green, and missing elevation samples no longer add phantom climb.
+- Sun shadow no longer darkens sunlit ridge crests, the map wind arrow points downwind like the KML export, opacity sliders can be set to 0 %, the 3D view no longer leaks GPU memory on every refresh, and text from outside feeds is escaped everywhere it is displayed.
+
+## v2026.11.20-c — 2026-11-20
+
+- The red DATA SOURCE ERRORS list under the banner now updates as each source answers. It used to wait until every check for the area had finished, so a failed weather check could show UNKNOWN on the Weather tab for minutes before the list named it, while the slowest source (often an overloaded OpenStreetMap server) was still trying. An opened [details] list now stays open while the list updates.
+- Fields now read UPDATING… while their source is still being checked, including while it works through backup servers or a second source, and switch to UNKNOWN: NEEDS UPDATE only once the last one has failed. A newly drawn area used to show "--", and UPDATE or RETRY left the red UNKNOWN on screen until the answer came back. Fields that already show this area's values keep them while a refresh runs.
+- Wire hazards and the nearest airport no longer read "None mapped" or "None found" while their OpenStreetMap lookup is still running, or after it failed. Those fields were redrawn whenever another source answered first (the utility circuits, FAA airspace) and showed "none" before their own lookup had replied.
+
+## v2026.11.20-b — 2026-11-20
+
+- Weather radar in the US now comes from the National Weather Service: NOAA's MRMS radar mosaic, the data behind radar.weather.gov. A new image arrives about every 2 minutes (RainViewer: every 10), and rain vs. snow now comes from NOAA's own precipitation-type analysis. The animation still steps through the last 2 hours, 10 minutes apart, and the radar checks for a newer image every 5 minutes while you are on the latest frame.
+- RainViewer remains the radar outside NWS coverage (the lower 48, Alaska, Hawaii, Puerto Rico/Caribbean and Guam) and takes over automatically when NWS radar can't be reached, is more than 30 minutes old, or its images stop loading. A tag next to the radar time says which source is showing. It turns amber when RainViewer is standing in for NWS, and its tooltip says why.
+- New Config → Weather radar source setting: Auto (the default) or RainViewer only. The "RainViewer Universal Blue" colors option is now "As served by the radar source", which shows NWS's or RainViewer's own colors.
+
+## v2026.11.20-a — 2026-11-20
+
+- Weather radar now shows light rain in green and snow in blue, so the rain/snow line stands out. Since January 2026 RainViewer has served its radar in a single color scheme ("Universal Blue") that draws light rain and snow in near-identical blues. The traditional color scale set up in June never took effect, because RainViewer ignored the request. The app now repaints each radar tile on your device: rain green → yellow → orange → red → magenta, snow light → dark blue. This works in both the 2D and 3D views.
+- New Config → Weather radar colors setting: Classic (green rain, blue snow, the default) or RainViewer Universal Blue as served.
+- A small RAIN / SNOW color key now sits under the radar playback buttons. The rain/snow split is RainViewer's estimate and can be off near the snow line; sleet and freezing rain are not shown separately.
+
+## v2026.11.19-a — 2026-11-19
+
+- A newly drawn area now starts completely clean. Everything fetched for the previous area is dropped as soon as a different area is drawn: weather alerts, FAA airspace, airports, obstacles, protected areas, wildfire data, smoke, avalanche danger, land ownership, wire hazards, the observed ceiling, live TFRs and NOTAMs, and live traffic. Before, each of these stayed until its own check for the new area answered, so a slow check left the previous area's warnings in the banner and its layers on the map.
+- The banner reads LOADING until the weather for the new area has answered, then lists every check that has not answered yet ("Still loading, not yet checked for this area: ..."). It updates as each check arrives instead of waiting for the slowest one.
+- The weather-alert and wildfire cards say they are checking while that check is on its way. They no longer show "no active alerts" or "no fire perimeters" before the answer.
+- Weather and terrain requests now give up after 20 and 15 seconds. A stalled connection used to leave "Fetching" on screen for good; it now ends as a failed check, and terrain falls back to its second source.
+- Resizing an area around the same centre reloads it like a new area, because half the sources are queried by the area's bounds.
+- Live traffic for a new area starts as soon as its terrain elevation arrives.
+
+## v2026.11.18-c — 2026-11-18
+
+- Weather: forecast visibility and the freezing level were shown about 3.3 times too high. The forecast service answers both in feet and the app read them as metres, so a freezing level of 6,200 ft showed as 20,344 ft and 0.2 mi of visibility showed as 0.6 mi. Both are now correct on the Weather tab, for every hour on the time bar, and in the assessment. Before this fix the freezing-level advisory and the visibility limit could be missed.
+- A newly drawn area no longer shows the previous area's weather or terrain while its own data loads. Every value on the panel used to stay as it was for the previous area until its own answer arrived, under only a small "Fetching" label, so a slow connection could show a foothill temperature and elevation for a mountain area while the banner kept listing the previous area's limits. A new area now starts with empty values and a LOADING banner, and the previous area's weather and terrain are dropped as soon as the new request starts.
+- Ops tab and banner: battery and service-ceiling figures update as soon as the terrain elevation arrives. They could read "Elevation missing, assuming 9,000 ft" for minutes after the Terrain tab had the elevation, until the slowest lookup for the area finished.
+- Mission log: visibility saved from this version on is in metres. Entries saved earlier hold the number in feet.
+- Response Time Estimate: new Set Start Point button. Tap it, then tap the map, to start the drive from that point instead of this device's location or the saved base. It applies to the current area only and does not move the operational area, so weather and terrain stay with the area you drew. Clear Start Point goes back to the device location or the saved base.
+- Response Time Estimate: starting a draw tool now cancels a staging-point or start-point tap that was still armed. Before, the first click of the new shape also set that point.
+
+## v2026.11.18-b — 2026-11-18
+
+- Response Time Estimate: where two numbered highways share one road (US 50 and Highway 89 near Meyers), the drive is no longer treated as being on the second highway for its whole length. A chain control on that highway could be listed as "may apply" for a drive that never reaches it.
+
+## v2026.11.18-a — 2026-11-18
+
+- New Response Time Estimate at the top of the Ops tab: how long it takes to reach each observer, shown as equipment loading + road drive + forest-road drive + chain-control delay + hike-in, with an ETA. It routes from this device's location (or a base location saved in Config) to every observer placed for the area, or to the road nearest the area centre when none is placed. Nothing is sent until you press "Estimate Response Time" once: the start point and the destinations go to a public routing service (FOSSGIS Valhalla, built on OpenStreetMap).
+- Drive times follow the weather along the route at the hour you would reach each part of it: rain cuts speed by 25 %, falling snow caps it at 15 mph everywhere, and snow on the ground caps forest and minor roads at 15 mph. Unpaved roads and tracks are driven at 15 mph; paved Forest Service roads keep their normal speed. A Caltrans chain control on the route adds 45 minutes, a control that only may apply is shown beside the total instead of in it, and a full closure reads "CLOSED — verify" with the time as "if open". Equipment loading adds 30 minutes. Every one of these numbers is a setting in Config → Response Time, with hiking speeds and a drive-time adjustment for calibrating against a drive you know. Scrub the time bar to see the estimate for a later departure.
+- Where an observer is away from the road, a hike-in leg is added from the road end: along trails, then off trail, plus 30 minutes for every 1,000 ft climbed. "Set Staging Point" lets you choose where the vehicle parks; the drive then goes there and each observer gets a hike leg from it.
+- The section also lists NWS weather warnings in force along the route, flags forest roads that need high clearance or are closed for the season (USFS Motor Vehicle Use Map), draws the route on the map (Map Layers → Ground Access → Response Route) and is added to the copied briefing. The route can be included in the KML / GeoJSON export with its own checkbox, which is off by default because the line shows your start location.
+- When a source fails the section says so instead of guessing: "Chain controls UNVERIFIED", "route weather UNKNOWN — drive time not adjusted", warnings "INCOMPLETE", or UNKNOWN when routing itself fails. Chain controls and closures come from Caltrans QuickMap through the data proxy; self-hosted proxies need the updated Worker code (new /caltrans/ route). The estimate assumes free-flowing traffic and does not cover construction or county-road closures, and it never changes the advisories banner.
 
 ## v2026.10.09-c — 2026-10-09
 

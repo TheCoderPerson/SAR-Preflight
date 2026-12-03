@@ -11,7 +11,7 @@ const S = {
   areaCenter: null, areaBounds: null, areaType: null, areaCoords: [],
   drawHandler: null, panelOpen: true, activeTab: 'wx',
   mapLayers: {}, wireHazardCounts: {}, faaCharts: {},
-  utilityWireCounts: {}, utilityWireInfo: {}, // CA utility circuits (PG&E GRIP / CEC), keyed by category / source id
+  utilityWireCounts: {}, utilityWireInfo: {}, // CA utility circuits (CEC transmission), keyed by category / source id
   // Cached live data
   wx: {}, wind: {}, elev: {}, astro: {}, notams: [],
   metar: null,              // observed aviation weather (ceiling / vis / flight category)
@@ -85,6 +85,20 @@ const S = {
   // Per-section data freshness, keyed by SECTION_DEFS key:
   // { status:'never'|'live'|'cached'|'error', updatedAt, cachedAt, error, errorAt, loading, sources? }
   sectionMeta: {},
+  // Response Time Estimate (see fetchResponseEstimate)
+  response: null,           // { areaKey, sig, start, staging, dests[], drives{}, wx, caltrans, alerts, mvum, computedAt }
+  _responseStaging: null,   // { areaKey, lat, lng } — where the vehicle parks, set by one map tap
+  _responseStart: null,     // { areaKey, lat, lng } — start set by one map tap; used instead of GPS / saved base for this area
+  _responsePicking: false,  // false | 'staging' | 'start' — armed: the next map tap sets that point
+  _responseTimer: null,     // debounce for observer changes
+  _responseMemo: null,      // Map<routeKey, leg> — session-scoped, bounded
+  // Offline OSM Data Packs (US) — cached installed list + remote manifest catalog
+  _osmPacks: null,          // Array of installed pack metadata records (null = not loaded yet)
+  _osmManifestPacks: [],    // Merged available packs from OSM_PACK_MANIFEST_URLS
+  _osmManifestLoaded: false,
+  _osmManifestUrls: null,   // Optional override array of manifest URLs (for tests / custom mirrors)
+  _osmPackBusy: false,
+  _osmExtraMeta: {},        // Per-layer counts/truncation info (e.g. osm_poles { total, shown, truncated })
 };
 
 // ============================================================
@@ -439,14 +453,20 @@ function _localTZ() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) { return 'America/New_York'; }
 }
 
+// A COUNT per source: area A's late `finally` must not clear area B's
+// still-running fetch of the same source (the header dot turned green early).
 function trackFetchStart(source) {
-  S._activeFetches[source] = true;
+  S._activeFetches[source] = (Number(S._activeFetches[source]) || 0) + 1;
   _updateFetchActivity();
+  _queueDataSourceStatus();
 }
 
 function trackFetchEnd(source) {
-  delete S._activeFetches[source];
+  const n = (Number(S._activeFetches[source]) || 0) - 1;
+  if (n > 0) S._activeFetches[source] = n;
+  else delete S._activeFetches[source];
   _updateFetchActivity();
+  _queueDataSourceStatus();
 }
 
 function _updateFetchActivity() {
@@ -634,9 +654,20 @@ async function _completeArcgisGeoJson(url, json, label, init, fromSw) {
 // ============================================================
 // DOM HELPERS
 // ============================================================
-function setText(id, val) { const el = document.getElementById(id); if (el) el.textContent = val; }
+function setText(id, val) {
+  const el = document.getElementById(id); if (!el) return;
+  el.textContent = val;
+  // A real value written over UNKNOWN (markCellsUnknown) drops its red: a
+  // renderer that only sets text must not leave a recovered value styled as
+  // a failure. A renderer that colors the cell calls setColor right after.
+  if (el.dataset && el.dataset.unknown && val !== UNKNOWN_CELL_TEXT) {
+    delete el.dataset.unknown;
+    if (el.classList) el.classList.remove('red');
+  }
+}
 function setColor(id, level) {
   const el = document.getElementById(id); if (!el) return;
+  if (el.dataset && el.dataset.unknown) delete el.dataset.unknown; // the cell's color is the caller's now
   el.classList.remove('green','amber','red','cyan'); if (level) el.classList.add(level);
 }
 function setStatus(id, type, text) {
@@ -687,6 +718,8 @@ async function resolveSectionalEdition() {
   try {
     const res = await fetch(VFR_SECTIONAL_BASE + '?f=json', { cache: 'no-cache' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
+    // A SW offline-fallback body is an OLD edition check — never label it "current".
+    if (_swCacheStamp(res)) throw new Error('offline fallback');
     const meta = await res.json();
     // The edition stamp lives in documentInfo.subject for this service
     // (e.g. "Updated with the latest charts on 07-09-2026."; older builds of
@@ -836,8 +869,8 @@ function initMap() {
   // service, so each basemap is a base+labels pair in one layer group; native
   // z16 in North America, upscaled past that (like the sectional).
   const esriCanvasPair = kind => L.layerGroup([
-    L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_${kind}_Gray_Base/MapServer/tile/{z}/{y}/{x}`, { maxNativeZoom: 16, maxZoom: 19, attribution: 'Esri, HERE, Garmin, OpenStreetMap contributors' }),
-    L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_${kind}_Gray_Reference/MapServer/tile/{z}/{y}/{x}`, { maxNativeZoom: 16, maxZoom: 19 }),
+    L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_${kind}_Gray_Base/MapServer/tile/{z}/{y}/{x}`, { maxNativeZoom: 16, maxZoom: 19, crossOrigin: 'anonymous', attribution: 'Esri, HERE, Garmin, OpenStreetMap contributors' }),
+    L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_${kind}_Gray_Reference/MapServer/tile/{z}/{y}/{x}`, { maxNativeZoom: 16, maxZoom: 19, crossOrigin: 'anonymous' }),
   ]);
   S.mapLayers.basemap_dark = esriCanvasPair('Dark');
   S.mapLayers.basemap_light = esriCanvasPair('Light');
@@ -846,12 +879,14 @@ function initMap() {
   // them CORS-mode means the tiles Leaflet has already displayed land in the SW
   // tile cache as readable (non-opaque) responses, so classification reuses them
   // — no second download, and it works offline for anything already viewed.
-  // Only this layer needs it; the others are never sampled.
+  // The other tile layers set it too (every host verified to send
+  // Access-Control-Allow-Origin, Nov 2026): a no-cors tile is OPAQUE (status 0),
+  // which the SW never caches, so without it those layers had no offline copy.
   S.mapLayers.satellite = L.tileLayer(SAT_TILE_TEMPLATE, { maxZoom: 19, crossOrigin: 'anonymous' });
-  S.mapLayers.topo = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17 });
-  S.mapLayers.sectional = L.tileLayer(sectionalTileUrl(getStoredSectionalEdition()), { maxNativeZoom: 12, maxZoom: 18, opacity: 1.0, attribution: 'FAA Aeronautical Information Services' });
+  S.mapLayers.topo = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17, crossOrigin: 'anonymous' });
+  S.mapLayers.sectional = L.tileLayer(sectionalTileUrl(getStoredSectionalEdition()), { maxNativeZoom: 12, maxZoom: 18, opacity: 1.0, crossOrigin: 'anonymous', attribution: 'FAA Aeronautical Information Services' });
   // Terrain hillshade (steepness) — Esri World Hillshade XYZ tiles (free, CORS-OK).
-  S.mapLayers.slope = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, opacity: 0.6, attribution: 'USGS 3DEP / Esri' });
+  S.mapLayers.slope = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, opacity: 0.6, crossOrigin: 'anonymous', attribution: 'USGS 3DEP / Esri' });
   // Assessor parcels — live vector layer (El Dorado County GIS where available,
   // CA statewide DWR/LightBox fallback). View-driven, zoom-gated; filled by
   // loadParcelsForView(). Replaced the ReGrid boundary-only tile layer.
@@ -864,8 +899,8 @@ function initMap() {
   // labels only (it assumes the imagery shows the road), so upscale the z15
   // tiles instead — road geometry stays visible at close zoom.
   S.mapLayers.streets = L.layerGroup([
-    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', { maxNativeZoom: 15, maxZoom: 19, zIndex: 250, attribution: 'Esri' }),
-    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', { maxNativeZoom: 15, maxZoom: 19, zIndex: 250 }),
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', { maxNativeZoom: 15, maxZoom: 19, zIndex: 250, crossOrigin: 'anonymous', attribution: 'Esri' }),
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', { maxNativeZoom: 15, maxZoom: 19, zIndex: 250, crossOrigin: 'anonymous' }),
   ]);
   S.drawnItems = new L.FeatureGroup();
   S.map.addLayer(S.drawnItems);
@@ -925,6 +960,7 @@ function initMap() {
   // land between features but still inside a polygon.
   S.map.on('click', e => {
     if (S._canopyEditing) return; // no aggregate popups while editing canopy
+    if (S._responsePicking) { onResponseMapPick(e.latlng); return; }
     if (S._viewshedPicking) { onViewshedMapClick(e.latlng); return; }
     openAggregatePopup(e.latlng, e);
   });
@@ -982,6 +1018,9 @@ function startDraw(type) {
   if (S._canopyEditing) return; // ops-area drawing is disabled in canopy edit mode
   if (S.is3D && typeof _exit3D === 'function') _exit3D(); // drawing happens on the 2D map
   if (typeof cancelViewshedPick === 'function') cancelViewshedPick(); // draw + viewshed-pick are mutually exclusive
+  // …and so is an armed response-time pick: left armed, the first click of the
+  // new shape would also have set the staging / start point.
+  if (typeof cancelResponsePick === 'function') cancelResponsePick();
   if (S.drawHandler) { S.drawHandler.disable(); S.drawHandler = null; }
   clearDrawBtns();
   const opts = { shapeOptions: { color: '#3d8bfd', weight: 2, fillOpacity: 0.08, dashArray: '6,4' } };
@@ -994,12 +1033,19 @@ function clearDrawBtns() { document.querySelectorAll('.draw-btn').forEach(b => b
 function clearArea() {
   invalidateAreaRequests(); // pending area requests must not repopulate a cleared area
   stopAdsbPolling();
-  S.drawnItems.clearLayers(); S.currentArea = null; S.areaCenter = null;
-  Object.keys(WIRE_CATEGORIES).forEach(k => { if (S.mapLayers['wire_' + k]) S.mapLayers['wire_' + k].clearLayers(); });
-  if (S.mapLayers.airports) S.mapLayers.airports.clearLayers();
-  if (S.mapLayers.nws_alerts) S.mapLayers.nws_alerts.clearLayers();
-  if (S.mapLayers.cell_towers) S.mapLayers.cell_towers.clearLayers();
-  if (S.mapLayers.fire_perimeters) S.mapLayers.fire_perimeters.clearLayers();
+  S.drawnItems.clearLayers(); S.currentArea = null; S.areaCenter = null; S.areaBounds = null;
+  S._processedAreaKey = null; // the next area drawn is a new one, even at the same spot
+  S._areaAwaiting = null;
+  // State, map layers and cards fetched for the area (shared with processArea,
+  // which does the same when a different area replaces this one).
+  _resetAreaSectionMeta();
+  _dropAreaData();
+  _resetPanelForNewArea(); // no cleared area's values left in the (hidden) cells
+  // Nothing is loading after a clear: blanked cells read "--", not UPDATING….
+  if (typeof document !== 'undefined') {
+    AREA_BLANK_SECTIONS.forEach(k => sectionCellsFor(k).forEach(id => { setText(id, '--'); setColor(id, null); }));
+  }
+  renderAllSectionMeta();
   // Clear radar layers and stop animation
   if (S.radarAnim) {
     if (S.radarAnim.interval) clearInterval(S.radarAnim.interval);
@@ -1009,18 +1055,6 @@ function clearArea() {
   const radarControls = document.getElementById('radarControls');
   if (radarControls) radarControls.style.display = 'none';
   hideTimeBar();
-  if (S.mapLayers.emergency_lz) S.mapLayers.emergency_lz.clearLayers();
-  if (S.mapLayers.swap_radius) S.mapLayers.swap_radius.clearLayers();
-  if (S.mapLayers.faa_class_airspace) S.mapLayers.faa_class_airspace.clearLayers();
-  if (S.mapLayers.faa_sua) S.mapLayers.faa_sua.clearLayers();
-  if (S.mapLayers.faa_tfr) S.mapLayers.faa_tfr.clearLayers();
-  if (S.mapLayers.faa_laanc) S.mapLayers.faa_laanc.clearLayers();
-  if (S.mapLayers.faa_ns_restrictions) S.mapLayers.faa_ns_restrictions.clearLayers();
-  if (S.mapLayers.faa_prohibited) S.mapLayers.faa_prohibited.clearLayers();
-  if (S.mapLayers.faa_obstacles) S.mapLayers.faa_obstacles.clearLayers();
-  if (S.mapLayers.dams) S.mapLayers.dams.clearLayers();
-  if (S.mapLayers.wilderness) S.mapLayers.wilderness.clearLayers();
-  if (S.mapLayers.national_parks) S.mapLayers.national_parks.clearLayers();
   // Vegetation overlay + viewsheds (analysis overlays) — teardown without rebuilding
   // the layer control (clearArea intentionally leaves that to the next processArea).
   // Saved viewsheds stay in IndexedDB; restoreViewsheds re-hydrates them per area.
@@ -1032,6 +1066,10 @@ function clearArea() {
     Diag.note('area.clear', { vsFreedKb: Math.round(freed / 1024) });
   } catch (_) {}
   S.viewsheds = []; S.activeViewshedId = null;
+  if (typeof _resetResponse === 'function') _resetResponse(); // routes + staging point belong to the cleared area
+  // The observer it stood at is gone: leave the 3D eye view, drop stale list rows.
+  if (S.observerView && typeof exitObserverView === 'function') exitObserverView();
+  if (S.mapLayers.observers && typeof renderObserverList === 'function') renderObserverList();
   if (S.mapLayers.viewshed && S.map && S.map.hasLayer(S.mapLayers.viewshed)) S.map.removeLayer(S.mapLayers.viewshed);
   if (S.mapLayers.canopy && S.map && S.map.hasLayer(S.mapLayers.canopy)) S.map.removeLayer(S.mapLayers.canopy);
   // Shadow too: leaving it draped while clearing _overlayWanted.shadow stranded
@@ -1039,18 +1077,10 @@ function clearArea() {
   if (S.mapLayers.shadow && S.map && S.map.hasLayer(S.mapLayers.shadow)) S.map.removeLayer(S.mapLayers.shadow);
   S._overlayWanted = { canopy: false, viewshed: false, shadow: false };
   const _vsRes = document.getElementById('vsResult'); if (_vsRes) _vsRes.textContent = '';
-  S.faaAirspace = null;
-  S.faaObstacles = null;
-  S.protectedAreas = null;
-  S.lzs = [];
-  S.wireHazardCounts = {};
-  S.utilityWireCounts = {}; S.utilityWireInfo = {};
-  S.towerCount = 0;
-  S.nwsAlerts = []; S.nwsAlertsUnverified = false; S.nwsAlertsSource = null; S.nwsAlertsAt = null;
-  S.metar = null; S.metarUnverified = false; S.metarUnverifiedReason = null; _setDataArea('metar', null);
-  S.activeFires = []; S.fireDanger = null; S.fireDataUnverified = false;
-  _setDataArea('nwsAlerts', null); _setDataArea('fireDanger', null); // nothing held now
+  S.nwsAlertsSource = null; // no area: nothing is being checked
   S.dataSourceErrors = {};
+  S.dataSourceOkAt = {};
+  S._dsAdvisorySig = '';
   const dsWarn = document.getElementById('dataSourceWarning');
   if (dsWarn) dsWarn.remove();
   document.getElementById('noAreaOverlay').style.display = '';
@@ -1169,7 +1199,16 @@ function onCoordSearchKey(e) {
     _highlightGeocodeRow();
     return;
   }
-  if (e.key !== 'Enter') return;
+  if (e.key !== 'Enter') {
+    // Editing the text drops the highlighted row: otherwise Enter on a NEW
+    // query would jump to a result of the old one instead of searching.
+    // (Only clears the selection — never searches on a keystroke.)
+    if ((e.key && e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete') && S._geocodeSel >= 0) {
+      S._geocodeSel = -1;
+      _highlightGeocodeRow();
+    }
+    return;
+  }
   e.preventDefault();
   // A highlighted row means "go there"; otherwise Enter runs the search.
   if (S._geocodeSel >= 0 && S._geocodeSel < n) { pickGeocodeResult(S._geocodeSel); return; }
@@ -1439,16 +1478,187 @@ function locateMe() {
 // ============================================================
 // PROCESS AREA — Triggers all API fetches
 // ============================================================
+function _areaKeyOf(lat, lng) {
+  return typeof areaKey === 'function' ? areaKey(lat, lng) : `${lat.toFixed(3)}_${lng.toFixed(3)}`;
+}
+
+// Sections whose cells are written by a fetch that processArea starts. (Kp is
+// global, ADS-B and the response estimate run their own lifecycle.)
+const AREA_BLANK_SECTIONS = ['weather', 'airQuality', 'airspace', 'elevation', 'obstacles', 'solar', 'fireDanger',
+  'groundAccess', 'publicLands', 'water', 'hospitals', 'trails'];
+
+// Cells of sections whose fetch is about to start for a different area: they
+// read UPDATING… until that fetch answers (values), or its last source fails
+// (UNKNOWN: NEEDS UPDATE). Never the previous area's numbers.
+function _blankSectionCells(keys) {
+  if (typeof document === 'undefined') return;
+  keys.forEach(k => sectionCellsFor(k).forEach(id => { setText(id, UPDATING_CELL_TEXT); setColor(id, 'cyan'); }));
+}
+
+// Derived cells (Ops tab) — computed from the weather and the terrain, so they
+// are blanked with them.
+const AREA_DERIVED_CELLS = ['opsTempFactor', 'opsAltFactor', 'opsWindFactor', 'opsFlightTime', 'opsCapacity',
+  'opsBirdRisk', 'opsBirds', 'opsBirdSeason', 'opsBirdTime', 'opsBirdWater', 'opsBirdAlt',
+  'opsSwapTime', 'opsSwapRadius', 'opsSwapLZ'];
+// Observed ceiling / flight category (METAR): blanked for a new area, but not
+// in SECTION_CELLS.weather — a failed forecast must not blank a valid observation.
+const AREA_METAR_CELLS = ['wxCeiling', 'wxFlightCat', 'wxObsVis'];
+
+function _renderAssessmentLoading() {
+  if (typeof document === 'undefined') return;
+  S.assessment = null;
+  const badge = document.getElementById('assessBadge');
+  if (badge) { badge.textContent = 'LOADING'; badge.className = 'assessment-badge'; }
+  const textEl = document.getElementById('assessText');
+  if (textEl) { textEl.textContent = 'Loading data for this area…'; textEl.title = ''; }
+}
+
+// A NEW area starts from an empty panel. Drawing an area does not clear the
+// previous one's state, and each cell used to keep the previous area's value
+// until its own fetch answered, under nothing but a small "Fetching…" pill.
+// A slow request therefore showed another place's numbers for this area —
+// 46 °F and 1,234 ft (a foothill area) for an area at 6,400 ft in snow — and
+// the banner went on listing the previous area's limits. Cells are blanked and
+// the banner says it is loading; the STATE behind them is dropped by
+// _dropAreaData (and, for weather and terrain, again by their fetchers when a
+// request for another area begins).
+function _resetPanelForNewArea() {
+  if (typeof document === 'undefined') return;
+  _blankSectionCells(AREA_BLANK_SECTIONS);
+  AREA_DERIVED_CELLS.forEach(id => { setText(id, '--'); setColor(id, null); });
+  AREA_METAR_CELLS.forEach(id => { setText(id, '--'); setColor(id, null); });
+  _renderAssessmentLoading();
+}
+
+// Every map layer one area's fetches fill.
+const OSM_EXTRA_LAYER_IDS = [
+  'osm_poles', 'osm_substations', 'osm_aviation_sports', 'osm_emergency_stations',
+  'osm_sensitive_sites', 'osm_unnamed_tracks', 'osm_barriers', 'osm_staging',
+  'osm_railways', 'osm_landmarks',
+];
+const AREA_DATA_LAYERS = ['airports', 'nws_alerts', 'cell_towers', 'fire_perimeters', 'emergency_lz', 'swap_radius',
+  'faa_class_airspace', 'faa_sua', 'faa_tfr', 'faa_laanc', 'faa_ns_restrictions', 'faa_prohibited', 'faa_obstacles',
+  'dams', 'wilderness', 'national_parks', 'hms_smoke', 'avalanche', 'hospitals', 'trails',
+  'usfs_roads', 'usfs_trails', 'mvum_roads', 'mvum_trails', 'blm_gtlf', 'public_lands', 'nhd_water',
+  'buildings', ...OSM_EXTRA_LAYER_IDS];
+
+// Forget everything that was fetched FOR AN AREA: state, map layers, cards.
+// One list, used when the area is cleared and when a different area replaces
+// it — a source added here is covered in both. Until v2026.11.19-a a new area
+// kept all of this from the previous one until each fetch answered, so a slow
+// check left the old area's warnings, airspace, fires and obstacles in the
+// banner and on the map. The neutral values below mean "nothing held", never
+// "checked and clear": the banner names every check still on its way
+// (S._areaAwaiting), and the alert / fire cards say they are checking.
+function _dropAreaData() {
+  // Weather, air quality, terrain
+  if (S.wxAreaKey != null || (S.wx && Object.keys(S.wx).length)) _dropWeatherState();
+  S.aqi = null; S.aqiAreaKey = null;
+  S.elev = {}; S.cellStatus = null; S.lzs = [];
+  // Observed ceiling / visibility
+  S.metar = null; S.metarUnverified = false; S.metarUnverifiedReason = null;
+  // NWS alerts — 'checking' keeps the card from reading "no active alerts"
+  S.nwsAlerts = []; S.nwsAlertsUnverified = false; S.nwsAlertsSource = 'checking'; S.nwsAlertsAt = null;
+  // Wildfire
+  S.activeFires = []; S.fireDanger = null; S.fireDataUnverified = false;
+  // Airspace, obstacles, protected areas, wires
+  S.faaAirspace = null; S.nearbyAirports = [];
+  S.faaObstacles = null; S.protectedAreas = null;
+  S.wireHazardCounts = {}; S.utilityWireCounts = {}; S.utilityWireInfo = {}; S.towerCount = 0;
+  S._osmExtraMeta = {};
+  // Smoke, avalanche, land ownership, sun times
+  S.hmsSmoke = null; S.avalanche = null;
+  S.publicLands = null; S.landStatus = null;
+  S.astro = null;
+  // OSM buildings (3D view) were fetched for the previous area's bbox; the
+  // next 3D entry refetches. An in-flight fetch was aborted with the area.
+  S.buildings = null; S._buildingsFetching = false;
+  // The live TFR / NOTAM sets were fetched for the previous area's bounds
+  // (manual imports stay), and its check result says nothing about this one.
+  S.tfrs = (S.tfrs || []).filter(t => !t._live);
+  S.importedNotams = (S.importedNotams || []).filter(n => !n._live);
+  S.autoCheck = null;
+  // Their stamps go with them (a manual import's meta stays with the import).
+  if (S.tfrImportMeta && S.tfrImportMeta.fileName === 'live') S.tfrImportMeta = null;
+  S.notamFetchMeta = null; S.restrictionCacheExpired = null;
+  // No source holds data for any area now.
+  S._dataArea = {};
+
+  if (S.mapLayers) {
+    Object.keys(WIRE_CATEGORIES).forEach(k => { const l = S.mapLayers['wire_' + k]; if (l && l.clearLayers) l.clearLayers(); });
+    AREA_DATA_LAYERS.forEach(id => { const l = S.mapLayers[id]; if (l && l.clearLayers) l.clearLayers(); });
+  }
+  if (typeof document === 'undefined') return;
+  const run = fn => { try { fn(); } catch (e) { console.warn('area reset:', e); } };
+  run(() => renderNWSAlertCards());
+  run(() => renderImportedTfrLayer());
+  run(() => renderImportedNotamLayer());
+  run(() => renderTfrCards());
+  run(() => renderNotamCards());
+  const fireDiv = document.getElementById('fireDangerCards');
+  if (fireDiv) {
+    fireDiv.innerHTML = `<div class="notam-card" style="border-left:3px solid var(--border);">
+      <div class="notam-header"><span class="notam-id">CHECKING WILDFIRE DATA</span></div>
+      <div class="notam-body">Fire perimeters and fire danger for this area have not been checked yet.</div></div>`;
+  }
+}
+
+// Freshness lines belong to an area, except global (Kp) and map-view (canopy)
+// sources; a new area's failed fetch must not count the old area's data as
+// "prior data for this area". Area-bound source errors go with it.
+const AREA_GLOBAL_SECTIONS = ['spaceWx'];
+const VIEW_ERROR_SOURCES = /^(Canopy|Sun shadow|Viewshed|DEM \(3DEP\))/;
+function _resetAreaSectionMeta() {
+  Object.keys(SECTION_DEFS).forEach(k => {
+    if (!SECTION_DEFS[k].viewBased && AREA_GLOBAL_SECTIONS.indexOf(k) < 0) delete S.sectionMeta[k];
+  });
+  Object.keys(S.dataSourceErrors || {}).forEach(src => { if (!VIEW_ERROR_SOURCES.test(src)) delete S.dataSourceErrors[src]; });
+  // Answer times too: "OK · 2m ago" spoke for the previous area (Kp is global).
+  Object.keys(S.dataSourceOkAt || {}).forEach(src => {
+    if (!VIEW_ERROR_SOURCES.test(src) && src !== 'Kp Index') delete S.dataSourceOkAt[src];
+  });
+}
+
+// --- Checks a NEW area is still waiting for ---
+// Until a check has answered once for this area, its absence from the banner
+// is not a finding. processArea lists them here and each is removed when its
+// fetch settles (any outcome: an answer, a cached copy, or a failure that sets
+// that source's own UNVERIFIED flag). A refresh of the same area does not
+// re-list them — that area's earlier data is still on screen.
+const AREA_AWAIT_LABELS = {
+  weather: 'weather', metar: 'observed ceiling/visibility', elevation: 'terrain elevation',
+  restrictions: 'TFRs and NOTAMs', alerts: 'NWS alerts', airspace: 'FAA airspace',
+  obstacles: 'FAA obstacles', protectedAreas: 'protected areas', fire: 'wildfire data',
+  smoke: 'smoke', avalanche: 'avalanche danger', publicLands: 'land ownership',
+};
+// The list belongs to ONE area (its layer object): it is ignored the moment
+// another area — or none — is current, so it can never outlive its area.
+function _areaAwaitSet() {
+  const a = S._areaAwaiting;
+  return (a && a.area && a.area === S.currentArea) ? a.names : null;
+}
+function _areaAwaits(name) { const set = _areaAwaitSet(); return !!(set && set.has(name)); }
+function _areaAwaitingLabels() {
+  const set = _areaAwaitSet();
+  return set ? Object.keys(AREA_AWAIT_LABELS).filter(k => set.has(k)).map(k => AREA_AWAIT_LABELS[k]) : [];
+}
+// The check answered: the banner is recomputed at once, so its findings show
+// and the "still loading" list shrinks as each one arrives (it used to wait
+// for the slowest lookup of the area).
+function _areaAnswered(name) {
+  if (!_areaAwaits(name)) return;
+  _areaAwaitSet().delete(name);
+  if (typeof document === 'undefined' || !document.getElementById('assessBadge')) return;
+  if (name === 'weather') computeOpsData();
+  computeAssessment();
+}
+
 async function processArea(layer, type) {
   try { Diag.note('area.process', { type: type, dom: Diag._domSnapshot() }); } catch (_) {}
   // Every request still in flight for the previous area (or an earlier load
   // of this one) loses ownership: its late answer must not land here.
   invalidateAreaRequests();
   const areaGen = S._areaGen;
-  // Freshness is per area: without this reset a failed fetch on a NEW area
-  // would count the previous area's last update as "prior data" and keep its
-  // values on screen. View-based sections (canopy) are not tied to the area.
-  Object.keys(SECTION_DEFS).forEach(k => { if (!SECTION_DEFS[k].viewBased) delete S.sectionMeta[k]; });
   document.getElementById('noAreaOverlay').style.display = 'none';
   document.getElementById('assessmentBanner').style.display = 'flex';
   document.getElementById('areaInfoBar').style.display = 'flex';
@@ -1499,10 +1709,43 @@ async function processArea(layer, type) {
     }
   }
   S.areaCenter = center; S.areaBounds = bounds; S.currentArea = layer;
+  // A different area (another centre, or the same centre with other bounds —
+  // half the sources are queried by bounding box) starts from nothing: the
+  // previous area's data is dropped, the panel is blanked, and the banner
+  // lists every check until it has answered for THIS area. A refresh of the
+  // same area keeps its values on screen and waits for nothing new.
+  const _newAreaKey = _areaKeyOf(center.lat, center.lng) + '|' + _bboxCacheKey(bounds);
+  const isNewArea = S._processedAreaKey !== _newAreaKey;
+  let adsbRestarted = false;
+  if (isNewArea) {
+    // Freshness is per area: without this reset a failed fetch on a NEW area
+    // would count the previous area's last update as "prior data" and keep its
+    // values on screen. A refresh of the SAME area keeps it, so a failed
+    // update there flags its values stale instead of blanking them.
+    _resetAreaSectionMeta();
+    stopAdsbPolling(); // the previous area's traffic, distances and search radius
+    _dropAreaData();
+    _resetPanelForNewArea();
+    S._areaAwaiting = { area: layer, names: new Set(Object.keys(AREA_AWAIT_LABELS)) };
+    if (typeof buildLayerControl === 'function' && document.getElementById('layerList')) buildLayerControl();
+  }
+  S._processedAreaKey = _newAreaKey;
+  // A refresh of the same area: cells left "--" or UNKNOWN by an earlier
+  // failure say UPDATING… while their fetch runs (a new area's were reset above).
+  if (!isNewArea) AREA_BLANK_SECTIONS.forEach(k => markCellsUpdating(sectionCellsFor(k)));
+  // Each awaited check reports in as it settles (unless a newer area took over).
+  const answered = (name, p) => Promise.resolve(p).then(() => {}, () => {})
+    .then(() => { if (S._areaGen === areaGen) _areaAnswered(name); });
   document.getElementById('areaCenter').textContent = `${center.lat.toFixed(4)}, ${center.lng.toFixed(4)}`;
   document.getElementById('areaType').textContent = S.areaType;
   // Re-hydrate this area's saved observer viewsheds (markers + active overlay) from IndexedDB.
-  if (typeof restoreViewsheds === 'function') restoreViewsheds();
+  const _vsRestored = (typeof restoreViewsheds === 'function') ? restoreViewsheds() : null;
+  // The response-time estimate routes to the observers, so it starts only once
+  // they are restored — and outside the Promise.allSettled below, so routing
+  // never delays the assessment.
+  Promise.resolve(_vsRestored).catch(() => {}).then(() => {
+    if (S._areaGen === areaGen && typeof autoResponseEstimate === 'function') return autoResponseEstimate();
+  }).catch(e => console.error('Response estimate error:', e));
 
   document.getElementById('areaPerimeter').textContent = `${perimKm.toFixed(2)} km`;
   document.getElementById('areaMaxDim').textContent = `${maxDimKm.toFixed(2)} km`;
@@ -1512,36 +1755,43 @@ async function processArea(layer, type) {
 
   // Fetch all data in parallel (airports are now dynamic via Overpass)
   await Promise.allSettled([
-    fetchWeather(center.lat, center.lng),
-    fetchAviationWeather(center, bounds),
-    fetchElevation(center, bounds),
+    answered('weather', fetchWeather(center.lat, center.lng)),
+    answered('metar', fetchAviationWeather(center, bounds)),
+    answered('elevation', fetchElevation(center, bounds)).then(() => {
+      // Traffic for a new area starts as soon as its terrain is in (AGL needs
+      // it), not after the slowest lookup of the area.
+      if (isNewArea && S._areaGen === areaGen && !S._adsbPolling) { startAdsbPolling(); adsbRestarted = true; }
+    }),
     fetchSunMoon(center.lat, center.lng),
     renderNotamsTab(center.lat, center.lng),
-    fetchLiveRestrictions(center, bounds),
+    answered('restrictions', fetchLiveRestrictions(center, bounds)),
     fetchWireHazards(bounds),
     fetchUtilityWires(bounds),
-    fetchNWSAlerts(center.lat, center.lng),
+    answered('alerts', fetchNWSAlerts(center.lat, center.lng)),
     fetchRadar(),
-    fetchFAAairspace(bounds),
-    fetchFaaObstacles(bounds),
+    answered('airspace', fetchFAAairspace(bounds)),
+    answered('obstacles', fetchFaaObstacles(bounds)),
     fetchNearbyAirports(center, bounds),
-    fetchProtectedAreas(bounds),
-    fetchFireDanger(center.lat, center.lng, bounds),
-    fetchHMSSmoke(bounds),
-    fetchAvalanche(bounds),
+    answered('protectedAreas', fetchProtectedAreas(bounds)),
+    answered('fire', fetchFireDanger(center.lat, center.lng, bounds)),
+    answered('smoke', fetchHMSSmoke(bounds)),
+    answered('avalanche', fetchAvalanche(bounds)),
     fetchGroundAccess(bounds),
-    fetchPublicLands(bounds),
+    answered('publicLands', fetchPublicLands(bounds)),
     fetchWaterFeatures(bounds),
     fetchHospitals(bounds),
     fetchTrails(bounds),
+    fetchOsmExtraLayers(bounds),
   ]);
   // A newer area (or a clear) took over while these were loading: its own
   // processArea computes the derived data — don't overwrite it with ours.
   if (S._areaGen !== areaGen) return;
+  // Every fetch has settled: nothing may still claim to be updating.
+  AREA_BLANK_SECTIONS.forEach(_settleSectionUpdating);
 
-  // Start ADS-B polling (needs elevation data for AGL)
-  stopAdsbPolling();
-  startAdsbPolling();
+  // Start ADS-B polling (needs elevation data for AGL). A new area already
+  // restarted it when its elevation answered.
+  if (!adsbRestarted) { stopAdsbPolling(); startAdsbPolling(); }
 
   // Compute derived data after fetches complete
   computeOpsData();
@@ -1559,10 +1809,110 @@ function recordDataSourceError(source, error) {
     timestamp: Date.now(),
     status: error?.status || null,
   };
+  _queueDataSourceStatus();
 }
 
+// A source answered: its error (if any) goes, and the answer time is kept for
+// the DATA SOURCES list ("OK · 2m ago") — sources with a section freshness
+// record use that record instead, since it knows live from cached.
 function clearDataSourceError(source) {
-  delete S.dataSourceErrors[source];
+  (S.dataSourceOkAt || (S.dataSourceOkAt = {}))[source] = Date.now();
+  if (source in S.dataSourceErrors) delete S.dataSourceErrors[source];
+  _queueDataSourceStatus();
+}
+
+// Every source the app queries, in display order. `name` is the label used by
+// trackFetchStart / recordDataSourceError / clearDataSourceError; `meta` (+
+// `sub`) its S.sectionMeta record; `poll` = refreshes itself in the background;
+// `onDemand` = listed only once used (map-view / tool sources); `banner:false`
+// = never feeds the advisories (the response-time estimate is logistics only);
+// `activeWith` = fetched inside another source's request.
+const DATA_SOURCE_LIST = [
+  { name: 'Weather', meta: 'weather' },
+  { name: 'Air Quality', meta: 'airQuality', activeWith: 'Weather' },
+  { name: 'Aviation Wx', label: 'Aviation Wx (METAR)' },
+  { name: 'NWS Alerts', meta: 'alerts' },
+  { name: 'Kp Index', meta: 'spaceWx' },
+  { name: 'Radar', poll: true },
+  { name: 'Elevation', meta: 'elevation' },
+  { name: 'Sun/Moon', meta: 'solar' },
+  { name: 'TFR', meta: 'tfr' },
+  { name: 'NOTAM', meta: 'notam' },
+  { name: 'FAA Airspace', meta: 'airspace', sub: 'faa' },
+  { name: 'Airports', meta: 'airspace', sub: 'airports' },
+  { name: 'FAA Obstacles', meta: 'obstacles', sub: 'dof' },
+  { name: 'Wire Hazards', meta: 'obstacles', sub: 'wire' },
+  { name: 'Utility Circuits', meta: 'obstacles', sub: 'utility' },
+  { name: 'Protected Areas', meta: 'obstacles', sub: 'protected' },
+  { name: 'Fire Danger', meta: 'fireDanger' },
+  { name: 'Smoke' },
+  { name: 'Avalanche' },
+  { name: 'Public Lands', meta: 'publicLands' },
+  { name: 'Ground Access', meta: 'groundAccess' },
+  { name: 'Water (NHD)', meta: 'water' },
+  { name: 'Hospitals', meta: 'hospitals' },
+  { name: 'Trails', meta: 'trails' },
+  { name: 'ADS-B', meta: 'adsb', poll: true },
+  { name: 'Canopy', meta: 'canopy', onDemand: true },
+  { name: 'Canopy (NAIP-CHM)', onDemand: true },
+  { name: 'DEM (3DEP)', onDemand: true },
+  { name: 'Sun shadow', onDemand: true },
+  { name: 'Viewshed', onDemand: true },
+  { name: 'Response Time', meta: 'response', onDemand: true, banner: false },
+];
+
+function _dataSourceMeta(src) {
+  const m = src.meta && S.sectionMeta ? S.sectionMeta[src.meta] : null;
+  if (!m) return null;
+  return src.sub ? ((m.sources && m.sources[src.sub]) || null) : m;
+}
+
+// One row per source: { name, label, state, at, message, status, banner }.
+function dataSourceRows() {
+  const active = S._activeFetches || {};
+  const okAt = S.dataSourceOkAt || {};
+  const errs = S.dataSourceErrors || {};
+  const rows = [];
+  DATA_SOURCE_LIST.forEach(src => {
+    const meta = _dataSourceMeta(src);
+    const isActive = !!(active[src.name] || (src.activeWith && active[src.activeWith])
+      || (meta && meta.loading));
+    const st = dataSourceRowState({ active: isActive, error: errs[src.name], meta, okAt: okAt[src.name], poll: src.poll });
+    if (src.onDemand && st.state === 'waiting') return; // not used yet
+    if (!S.areaCenter && !src.onDemand && st.state === 'waiting') return;
+    rows.push(Object.assign({ name: src.name, label: src.label || src.name, banner: src.banner !== false }, st));
+  });
+  // Anything that reported an error under a name not in the list still shows.
+  Object.keys(errs).forEach(name => {
+    if (DATA_SOURCE_LIST.some(s => s.name === name)) return;
+    rows.push({ name, label: name, banner: true, state: 'error', at: errs[name].timestamp || null, message: errs[name].message, status: errs[name].status || null });
+  });
+  return rows;
+}
+
+// The DATA SOURCES list follows every source as it starts, answers or fails.
+// It used to be redrawn only once every fetch for the area had settled, so a
+// source that failed in seconds stayed off it for as long as the slowest
+// source took to give up. One redraw per tick however many sources change
+// together; none while no area is drawn (the panel sits beside the hidden
+// assessment banner). When the errors / updating set the banner lists has
+// changed, the assessment is recomputed so its first advisories follow.
+let _dsStatusQueued = false;
+function _queueDataSourceStatus() {
+  if (_dsStatusQueued || typeof document === 'undefined') return;
+  _dsStatusQueued = true;
+  Promise.resolve().then(() => {
+    _dsStatusQueued = false;
+    if (!S.areaCenter) return;
+    showDataSourceStatus();
+    const sig = dataSourceAdvisories(dataSourceRows()).join('|');
+    // Only once this area's banner has been computed (before that it reads
+    // LOADING and the weather commit computes it).
+    if (sig !== (S._dsAdvisorySig || '') && S.currentArea && S.assessment && !_areaAwaits('weather')
+        && document.getElementById('assessBadge') && document.getElementById('assessText')) {
+      try { computeAssessment(); } catch (e) { console.warn('assessment refresh:', e); }
+    }
+  });
 }
 
 async function retryFailedSource(source) {
@@ -1593,52 +1943,156 @@ async function retryFailedSource(source) {
     'NOTAM': () => fetchLiveRestrictions(S.areaCenter, S.areaBounds),
   };
   const fn = retryMap[source];
-  if (fn) {
+  if (!fn) {
+    // Sources without their own retry: their section's UPDATE, or the tool
+    // that loads them.
+    const src = DATA_SOURCE_LIST.find(s => s.name === source);
+    if (src && src.meta && SECTION_DEFS[src.meta]) { await updateSection(src.meta); return; }
+    if (source === 'Canopy (NAIP-CHM)') { await updateSection('canopy'); return; }
+    if (source === 'Sun shadow' && typeof loadShadowForView === 'function') { await loadShadowForView(); return; }
+    if ((source === 'Viewshed' || source === 'DEM (3DEP)') && S.activeViewshedId && typeof recomputeViewshed === 'function') {
+      await recomputeViewshed(S.activeViewshedId); return;
+    }
+    return;
+  }
+  {
+    const cells = DATA_SOURCE_SECTION[source];
+    if (cells) markCellsUpdating(sectionCellsFor(cells[0], cells[1]));
+    const gen = S._areaGen;
     await fn();
+    if (S._areaGen !== gen) return; // area changed or cleared meanwhile: its own load computes and settles
+    if (cells) _settleSectionUpdating(cells[0]);
     computeOpsData();
     computeAssessment();
     showDataSourceStatus();
   }
 }
 
+// Which panel cells (section, optional sub-source) each DATA SOURCE ERRORS
+// entry fills — so its RETRY shows UPDATING… there while it runs.
+const DATA_SOURCE_SECTION = {
+  'Weather': ['weather'], 'Air Quality': ['airQuality'], 'Elevation': ['elevation'], 'Sun/Moon': ['solar'],
+  'Wire Hazards': ['obstacles', 'wire'], 'Utility Circuits': ['obstacles', 'utility'],
+  'FAA Obstacles': ['obstacles', 'dof'], 'Protected Areas': ['obstacles', 'protected'],
+  'FAA Airspace': ['airspace', 'faa'], 'Airports': ['airspace', 'airports'],
+  'Fire Danger': ['fireDanger'], 'ADS-B': ['adsb'],
+};
+
 async function retryAllFailed() {
-  const sources = Object.keys(S.dataSourceErrors);
+  const sources = dataSourceRows().filter(r => r.state === 'error').map(r => r.name);
   for (const src of sources) {
     await retryFailedSource(src);
   }
 }
 
+// Collapsed to its summary line? Per viewer, remembered.
+const DS_LIST_COLLAPSED_KEY = 'sar_ds_list_collapsed';
+function _dsListCollapsed() {
+  if (S._dsListCollapsed == null) {
+    let v = false;
+    try { v = localStorage.getItem(DS_LIST_COLLAPSED_KEY) === '1'; } catch (_) {}
+    S._dsListCollapsed = v;
+  }
+  return S._dsListCollapsed;
+}
+function toggleDataSourceList() {
+  S._dsListCollapsed = !_dsListCollapsed();
+  try { localStorage.setItem(DS_LIST_COLLAPSED_KEY, S._dsListCollapsed ? '1' : '0'); } catch (_) {}
+  showDataSourceStatus();
+}
+
+// DATA SOURCES \u2014 every source the app queries, under the advisories:
+//   red    ERROR    + what went wrong in plain words, the server's answer, RETRY
+//   cyan   UPDATING (a request is in flight)
+//   green  OK / LIVE + how long ago it answered
+//   amber  CACHED   + the age of the copy shown
+//   grey   NOT CHECKED YET (this area's request has not started)
+const DS_STATE_STYLE = {
+  error: { color: 'var(--accent-red)', word: 'ERROR' },
+  updating: { color: 'var(--accent-cyan)', word: 'UPDATING' },
+  ok: { color: 'var(--accent-green)', word: 'OK' },
+  cached: { color: 'var(--accent-amber)', word: 'CACHED' },
+  waiting: { color: 'var(--text-muted)', word: 'NOT CHECKED YET' },
+};
 function showDataSourceStatus() {
   const banner = document.getElementById('assessmentBanner');
   if (!banner) return;
   const existing = document.getElementById('dataSourceWarning');
   if (existing) existing.remove();
 
-  const errors = Object.entries(S.dataSourceErrors);
-  if (errors.length === 0) return;
+  const rows = dataSourceRows();
+  if (!rows.length || (!S.areaCenter && !rows.some(r => r.state === 'error'))) return;
+  const now = Date.now();
+  const n = s => rows.filter(r => r.state === s).length;
+  const nErr = n('error'), nUpd = n('updating');
+  const collapsed = _dsListCollapsed();
 
   const div = document.createElement('div');
   div.id = 'dataSourceWarning';
-  div.style.cssText = 'padding:8px 16px;background:rgba(239,68,68,0.1);border-bottom:1px solid var(--border);font-family:var(--font-mono);font-size:10px;color:var(--accent-red);';
+  div.className = 'ds-panel' + (nErr ? ' has-errors' : '');
+  div.style.cssText = 'padding:6px 16px;border-bottom:1px solid var(--border);font-family:var(--font-mono);font-size:10px;color:var(--text-secondary);'
+    + (nErr ? 'background:rgba(239,68,68,0.08);' : 'background:var(--bg-secondary, transparent);');
 
   const summary = document.createElement('div');
-  summary.style.cssText = 'display:flex;align-items:center;gap:8px;';
-  summary.innerHTML = `<span>\u26A0 DATA SOURCE ERRORS: ${errors.map(e => e[0]).join(', ')}</span>`
-    + `<button class="btn btn-ghost" style="padding:2px 8px;font-size:9px;color:var(--accent-red);border-color:var(--accent-red);" onclick="retryAllFailed()">RETRY ALL</button>`
-    + `<span style="color:var(--text-muted);cursor:pointer;font-size:9px;" onclick="this.parentElement.nextElementSibling.style.display=this.parentElement.nextElementSibling.style.display==='none'?'block':'none'">[details]</span>`;
+  summary.className = 'ds-summary';
+  summary.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
+  const counts = [
+    nErr ? `<span style="color:var(--accent-red);">${nErr} ERROR${nErr > 1 ? 'S' : ''}</span>` : '',
+    nUpd ? `<span style="color:var(--accent-cyan);">${nUpd} UPDATING</span>` : '',
+    n('ok') ? `<span style="color:var(--accent-green);">${n('ok')} OK</span>` : '',
+    n('cached') ? `<span style="color:var(--accent-amber);">${n('cached')} CACHED</span>` : '',
+    n('waiting') ? `<span style="color:var(--text-muted);">${n('waiting')} NOT CHECKED</span>` : '',
+  ].filter(Boolean).join(' \u00B7 ');
+  summary.innerHTML = `<span style="font-weight:600;color:${nErr ? 'var(--accent-red)' : 'var(--text-primary)'};">${nErr ? '\u26A0 ' : ''}DATA SOURCES</span>`
+    + `<span class="ds-counts">${counts}</span>`
+    + (nErr ? `<button type="button" class="btn btn-ghost ds-retry-all" style="padding:2px 8px;font-size:9px;color:var(--accent-red);border-color:var(--accent-red);">RETRY ALL</button>` : '')
+    + `<button type="button" class="ds-toggle" style="margin-left:auto;background:none;border:none;color:var(--text-muted);cursor:pointer;font-family:inherit;font-size:9px;" aria-expanded="${!collapsed}">${collapsed ? '[show list]' : '[hide list]'}</button>`;
   div.appendChild(summary);
+  const retryAll = summary.querySelector('.ds-retry-all');
+  if (retryAll) retryAll.addEventListener('click', () => retryAllFailed());
+  summary.querySelector('.ds-toggle').addEventListener('click', toggleDataSourceList);
 
   const details = document.createElement('div');
-  details.style.cssText = 'display:none;margin-top:6px;padding-top:6px;border-top:1px solid var(--border);';
-  errors.forEach(([name, err]) => {
+  details.className = 'ds-details';
+  details.style.cssText = `display:${collapsed ? 'none' : 'block'};margin-top:5px;padding-top:5px;border-top:1px solid var(--border);`;
+  // Errors first (full width, with the explanation and RETRY), then updating,
+  // then everything else in a compact grid.
+  const order = { error: 0, updating: 1, cached: 2, ok: 3, waiting: 4 };
+  const sorted = rows.slice().sort((a, b) => order[a.state] - order[b.state]);
+  const grid = document.createElement('div');
+  grid.className = 'ds-grid';
+  grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:1px 12px;';
+  sorted.forEach(r => {
+    const sty = DS_STATE_STYLE[r.state] || DS_STATE_STYLE.waiting;
     const row = document.createElement('div');
-    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:3px 0;';
-    const age = err.timestamp ? formatAge(Date.now() - err.timestamp) : '';
-    row.innerHTML = `<span style="min-width:90px;"><b>${name}</b></span>`
-      + `<span style="color:var(--text-muted);flex:1;">${err.message}${err.status ? ' (HTTP ' + err.status + ')' : ''}${age ? ' \u2014 ' + age + ' ago' : ''}</span>`
-      + `<button class="btn btn-ghost" style="padding:1px 6px;font-size:9px;color:var(--accent-cyan);" onclick="retryFailedSource('${name}')">RETRY</button>`;
-    details.appendChild(row);
+    row.className = 'ds-row ds-' + r.state;
+    row.dataset.source = r.name;
+    if (r.state === 'error') {
+      const d = describeSourceError(r.message, r.status);
+      const age = r.at ? formatAge(now - r.at) : '';
+      row.style.cssText = 'display:flex;align-items:flex-start;gap:8px;padding:3px 0;';
+      row.innerHTML = `<span style="color:${sty.color};">\u25CF</span>`
+        + `<span style="min-width:96px;color:${sty.color};"><b>${_esc(r.label)}</b></span>`
+        + `<span style="flex:1;"><span style="color:${sty.color};font-weight:600;">ERROR \u2014 ${_esc(d.headline)}</span>`
+        + `<span style="display:block;color:var(--text-muted);">${_esc(d.detail)}${d.codes.length && !/HTTP\s*\d{3}/i.test(r.message || '') ? ' (HTTP ' + _esc(d.codes[0]) + ')' : ''}${age ? ' \u00B7 ' + age + ' ago' : ''}</span></span>`
+        + `<button type="button" class="btn btn-ghost ds-retry" style="padding:1px 6px;font-size:9px;color:var(--accent-cyan);">RETRY</button>`;
+      // Listener, not an inline onclick: the source name must never be spliced into JS.
+      row.querySelector('button').addEventListener('click', () => retryFailedSource(r.name));
+      details.appendChild(row);
+      return;
+    }
+    let tail = '';
+    if (r.state === 'ok' || r.state === 'cached') {
+      tail = r.at != null ? ' \u00B7 ' + formatAge(Math.max(0, now - r.at)) + (r.state === 'cached' ? ' old' : ' ago') : (r.state === 'cached' ? ' \u00B7 age unknown' : '');
+    }
+    const word = r.state === 'updating' ? 'UPDATING\u2026' : sty.word;
+    row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:1px 0;white-space:nowrap;overflow:hidden;';
+    row.innerHTML = `<span style="color:${sty.color};">\u25CF</span>`
+      + `<span style="overflow:hidden;text-overflow:ellipsis;"><b>${_esc(r.label)}</b></span>`
+      + `<span style="margin-left:auto;color:${sty.color};">${word}${_esc(tail)}</span>`;
+    grid.appendChild(row);
   });
+  if (grid.children.length) details.appendChild(grid);
   div.appendChild(details);
 
   banner.parentElement.insertBefore(div, banner.nextSibling);
@@ -1671,7 +2125,7 @@ function refreshData() {
 const UNKNOWN_CELL_TEXT = 'UNKNOWN: NEEDS UPDATE';
 const SECTION_CELLS = {
   weather: ['wxTemp', 'wxFeels', 'wxDew', 'wxHumidity', 'wxPressure', 'wxDensity', 'wxVis', 'wxCloud', 'wxConditions',
-            'wxPrecip', 'wxUV', 'wxIcing', 'wxFreezing',
+            'wxPrecip', 'wxUV', 'wxIcing', 'wxFreezing', 'wxLightning', 'wxFire', // wxFire is RH-derived (renderWeather)
             'windMax', 'windGustMax', 'windDir', 'windImpact', 'windGustFactor', 'windShear', 'windTurbulence'],
   airQuality: ['wxAQI', 'wxPM25', 'wxPM10', 'wxOzone'],
   spaceWx: ['wxKp', 'satKp', 'satAccuracy', 'satAssessment'],
@@ -1684,12 +2138,15 @@ const SECTION_CELLS = {
   solar: ['astSunrise', 'astSunset', 'astTwilightAM', 'astTwilightPM', 'astNauticalAM', 'astNauticalPM', 'astSolarNoon',
           'astSunAz', 'astSunEl', 'astMoonPhase', 'astMoonIllum', 'astDayWindow', 'astNightOps', 'astShadow'], // astMagDec: computed locally (WMM), not from this fetch
   adsb: ['adsbCount', 'adsbRadius', 'adsbNearest', 'adsbNearestAlt', 'adsbLowCount', 'adsbSource'],
-  fireDanger: ['wxFire'],
+  fireDanger: [], // the fetch renders its own card (renderFireDangerUnknown / renderFireDangerStale)
   groundAccess: ['terrGroundAccess'],
   publicLands: ['terrLandOwnership'],
   water: ['terrWater'],
   hospitals: ['terrHospitals'],
   trails: ['terrTrails'],
+  // Static cells only (they show the selected destination); the per-destination
+  // rows are dynamic and render their own UNKNOWN. respLoad is a setting.
+  response: ['respTotal', 'respStart', 'respRoad', 'respForest', 'respHike', 'respChains', 'respWx', 'respAccess'],
 };
 
 function sectionCellsFor(key, source) {
@@ -1700,7 +2157,73 @@ function sectionCellsFor(key, source) {
 }
 
 function markCellsUnknown(ids) {
-  (ids || []).forEach(id => { setText(id, UNKNOWN_CELL_TEXT); setColor(id, 'red'); });
+  (ids || []).forEach(id => {
+    setText(id, UNKNOWN_CELL_TEXT); setColor(id, 'red');
+    const el = document.getElementById(id);
+    if (el && el.dataset) el.dataset.unknown = '1'; // see setText: cleared by the next real value
+  });
+}
+
+// While a source is still being fetched — including every mirror or fallback
+// it tries — its cells that have nothing current to show say so, instead of
+// "--" or a red UNKNOWN left from an earlier failure. Only the last source
+// failing turns them UNKNOWN (markSection). Cells holding this area's values
+// (fresh, or flagged stale) keep them during a refresh.
+const UPDATING_CELL_TEXT = 'UPDATING…';
+function _cellHasNoValue(t) {
+  t = (t || '').trim();
+  return !t || t === '--' || t === UPDATING_CELL_TEXT || t.startsWith(UNKNOWN_CELL_TEXT);
+}
+function markCellsUpdating(ids) {
+  if (typeof document === 'undefined') return;
+  (ids || []).forEach(id => {
+    const el = document.getElementById(id); if (!el) return;
+    if (!_cellHasNoValue(el.textContent)) return;
+    setText(id, UPDATING_CELL_TEXT); setColor(id, 'cyan');
+  });
+}
+
+// A source has answered: any of its cells still reading UPDATING… (ones the
+// render had nothing for) become UNKNOWN if it failed, "--" otherwise.
+function _settleUpdatingCells(ids, failed) {
+  if (typeof document === 'undefined') return;
+  (ids || []).forEach(id => {
+    const el = document.getElementById(id);
+    if (!el || el.textContent !== UPDATING_CELL_TEXT) return;
+    if (failed) { setText(id, UNKNOWN_CELL_TEXT); setColor(id, 'red'); }
+    else { setText(id, '--'); setColor(id, null); }
+  });
+}
+
+// Has THIS area's own lookup `name` answered yet? Some cells are redrawn when a
+// different source answers (the wire summary when the utility circuits arrive,
+// the nearest airport when FAA airspace does), from whatever is held at that
+// moment. Without this they read "None mapped" / "None found" — a finding —
+// while their own lookup was still on its way, or after it had failed.
+// Returns null (not yet, for the current area) or { ok }.
+function _sourceAnswered(name) {
+  const st = S._srcAnswer && S._srcAnswer[name];
+  return st && st.area === S.currentArea ? st : null;
+}
+function _noteSourceAnswer(name, ok) {
+  (S._srcAnswer || (S._srcAnswer = {}))[name] = { area: S.currentArea, ok: !!ok };
+}
+// The text a "nothing found" cell may show for lookup `name`: UPDATING… while
+// it is on its way, UNKNOWN after it failed with nothing held, else `none`.
+function _noneCell(id, name, none, color) {
+  const st = S.currentArea ? _sourceAnswered(name) : { ok: true };
+  if (!st) { setText(id, UPDATING_CELL_TEXT); setColor(id, 'cyan'); }
+  else if (!st.ok) { setText(id, UNKNOWN_CELL_TEXT); setColor(id, 'red'); }
+  else { setText(id, none); setColor(id, color || null); }
+}
+
+// Settle a whole section (each sub-source of a rollup by its own outcome).
+function _settleSectionUpdating(key) {
+  const c = SECTION_CELLS[key]; if (!c) return;
+  const meta = S.sectionMeta[key];
+  const failed = m => !!(m && m.status === 'error');
+  if (Array.isArray(c)) _settleUpdatingCells(c, failed(meta));
+  else Object.keys(c).forEach(src => _settleUpdatingCells(c[src], failed(meta && meta.sources ? meta.sources[src] : meta)));
 }
 
 // An UPDATE that fails while this area's earlier data is still on screen: the
@@ -1711,6 +2234,7 @@ function markCellsStale(ids) {
   (ids || []).forEach(id => {
     const el = document.getElementById(id); if (!el) return;
     const t = el.textContent || '';
+    if (t === UPDATING_CELL_TEXT) { setText(id, UNKNOWN_CELL_TEXT); setColor(id, 'red'); return; } // never filled
     if (!t || t === '--' || t === UNKNOWN_CELL_TEXT) return;   // nothing real to flag
     if (!t.endsWith(STALE_CELL_SUFFIX)) el.textContent = t + STALE_CELL_SUFFIX;
     setColor(id, 'amber');
@@ -1743,7 +2267,8 @@ function _sectionHasPriorData(meta) {
 const SECTION_DEFS = {
   weather: {
     label: 'Weather', computes: 'both',
-    fetch: (c, b) => fetchWeather(c.lat, c.lng),
+    // The observed ceiling / visibility (METAR) is shown in this section too.
+    fetch: (c, b) => Promise.allSettled([fetchWeather(c.lat, c.lng), fetchAviationWeather(c, b)]),
     lines: [{ id: 'meta_wx', button: true }, { id: 'meta_vis' }, { id: 'meta_precip' },
             { id: 'meta_forecast' }, { id: 'meta_wind', button: true }],
   },
@@ -1773,7 +2298,7 @@ const SECTION_DEFS = {
     lines: [{ id: 'meta_elev', button: true }],
   },
   obstacles: {
-    label: 'Obstacles & Hazards', computes: 'ops',
+    label: 'Obstacles & Hazards', computes: 'both', // protected areas / obstacles feed the banner
     fetch: (c, b) => Promise.allSettled([fetchWireHazards(b), fetchUtilityWires(b), fetchFaaObstacles(b), fetchProtectedAreas(b)]),
     lines: [{ id: 'meta_obstacles', button: true }],
   },
@@ -1822,6 +2347,13 @@ const SECTION_DEFS = {
     fetch: (c, b) => fetchTrails(b),
     lines: [{ id: 'meta_trails', button: true }],
   },
+  // Logistics only — never feeds the assessment. UPDATE is a user gesture, so
+  // it may ask for the device location and always re-resolves the start.
+  response: {
+    label: 'Response Time', computes: null,
+    fetch: () => fetchResponseEstimate({ userGesture: true }),
+    lines: [{ id: 'meta_response', button: true }],
+  },
   // The combined live check is the unit of truth for both: refreshing one
   // source alone would leave S.autoCheck lying about the other, so both
   // UPDATE buttons re-run the pair.
@@ -1858,16 +2390,23 @@ function markSection(key, patch) {
   if (patch.status === 'error' && patch.errorAt == null) patch.errorAt = Date.now();
   // A cachedLabel describes only the status that set it; any new status clears it.
   if (patch.status && !('cachedLabel' in patch)) patch.cachedLabel = undefined;
+  // Likewise `partial` (the fetcher handles its own cells) describes only the
+  // outcome that set it — a later success or plain failure must not inherit it.
+  if (patch.status && !('partial' in patch)) patch.partial = undefined;
+  // A cached copy now on screen supersedes an earlier live stamp ("showing
+  // HH:MM data" must name the copy shown), and a live answer supersedes a copy.
+  if (patch.status === 'cached' && patch.cachedAt != null && !('updatedAt' in patch)) patch.updatedAt = null;
+  if (patch.status === 'live' && !('cachedAt' in patch)) patch.cachedAt = null;
   const cur = S.sectionMeta[key] || { status: 'never', updatedAt: null, cachedAt: null, error: null, errorAt: null };
   let prior;
   if (patch.source) {
     const src = patch.source;
     const sub = Object.assign({}, patch); delete sub.source;
     cur.sources = cur.sources || {};
-    prior = cur.sources[src];
+    prior = cur.sources[src] ? Object.assign({}, cur.sources[src]) : undefined; // state BEFORE this patch
     cur.sources[src] = Object.assign(cur.sources[src] || {}, sub);
   } else {
-    prior = cur;
+    prior = Object.assign({}, cur); // state BEFORE this patch, not an alias of it
     Object.assign(cur, patch);
   }
   S.sectionMeta[key] = cur;
@@ -1878,6 +2417,8 @@ function markSection(key, patch) {
     if (patch.status === 'error' && !patch.partial) {
       if (_sectionHasPriorData(prior)) markCellsStale(sectionCellsFor(key, patch.source));
       else markCellsUnknown(sectionCellsFor(key, patch.source));
+    } else if (patch.status === 'live' || patch.status === 'cached') {
+      _settleUpdatingCells(sectionCellsFor(key, patch.source), false);
     }
     renderSectionMeta(key);
   }
@@ -1929,14 +2470,21 @@ async function updateSection(key) {
   if (meta.loading) return; // re-entrancy guard
   meta.loading = true;
   renderSectionMeta(key);
+  markCellsUpdating(sectionCellsFor(key));
+  const gen = S._areaGen;
   try {
     await def.fetch(S.areaCenter, S.areaBounds); // fetch's own branches mark live/cached/error
+    if (!def.viewBased && S._areaGen !== gen) return; // the area changed or was cleared meanwhile
     if (def.computes === 'ops' || def.computes === 'both') { if (typeof computeOpsData === 'function') computeOpsData(); }
     if (def.computes === 'assessment' || def.computes === 'both') { if (typeof computeAssessment === 'function') computeAssessment(); }
   } catch (e) {
-    markSection(key, { status: 'error', error: e && e.message ? e.message : String(e) });
+    if (def.viewBased || S._areaGen === gen) markSection(key, { status: 'error', error: e && e.message ? e.message : String(e) });
   } finally {
     if (S.sectionMeta[key]) S.sectionMeta[key].loading = false;
+    meta.loading = false; // the record may have been replaced by a new area's
+    // A new area manages (and settles) its own cells: settling here would
+    // judge them by the previous area's outcome.
+    if (def.viewBased || S._areaGen === gen) _settleSectionUpdating(key);
     renderSectionMeta(key);
     if (typeof showDataSourceStatus === 'function') showDataSourceStatus();
   }
@@ -1959,6 +2507,14 @@ function snapshotAtIdx(idx) {
 // Render the Weather tab from a snapshot (defaults to the selected hour).
 function renderWeather(snap) {
   snap = snap || snapshotAtIdx(S.timeIdx || 0);
+  // A forecast hour with no value reads '--', never the last-rendered hour's value.
+  if (snap._isNow === false) {
+    [['temperature_2m', 'wxTemp'], ['apparent_temperature', 'wxFeels'], ['dew_point_2m', 'wxDew'],
+     ['relative_humidity_2m', 'wxHumidity'], ['surface_pressure', 'wxPressure'], ['visibility', 'wxVis'],
+     ['cloud_cover', 'wxCloud'], ['weather_code', 'wxConditions'], ['freezing_level_height', 'wxFreezing']]
+      .forEach(([f, id]) => { if (snap[f] == null) { setText(id, '--'); setColor(id, null); } });
+    if (snap.temperature_2m == null || snap.surface_pressure == null) { setText('wxDensity', '--'); setColor('wxDensity', null); }
+  }
   if (snap.temperature_2m != null) setText('wxTemp', `${Math.round(snap.temperature_2m)}°F`);
   if (snap.apparent_temperature != null) setText('wxFeels', `${Math.round(snap.apparent_temperature)}°F`);
   if (snap.dew_point_2m != null) setText('wxDew', `${Math.round(snap.dew_point_2m)}°F`);
@@ -2113,6 +2669,8 @@ function refreshPanelForHour() {
     const kp = kpAtTime(S.kpForecast, new Date(snap._time).getTime());
     if (kp != null) { S.kp = kp; renderKp(kp); }
   }
+  // Response time: departure follows the selected hour (stored route data, no request).
+  if (typeof recomputeResponseForHour === 'function') recomputeResponseForHour();
   reapplyStaleCells();
   if (S.currentArea) { computeOpsData(snap); computeAssessment(snap); }
   updateTimeContextBanner();
@@ -2159,7 +2717,15 @@ async function _readOpenMeteo(res, label) {
 // Commit a validated forecast to state + panel. `src` is { live: true } for a
 // network answer, else { cachedAt, badge, label, error } for an offline copy.
 function _commitWeather(wx, k, src, keepHourly) {
+  // Lengths to METRES first: the API answers visibility and freezing level in
+  // feet for this request's unit settings, and everything downstream reads
+  // metres. Works on a copy, so the raw body stays as it arrived for the cache.
+  wx = normalizeOpenMeteoLengths(wx);
   S.wx = wx.current;
+  // An offline copy is current conditions only. Copies cached by earlier
+  // versions carry that fetch's hourly arrays inside `current` (the body was
+  // modified before it was stored), still in the API's units — drop them.
+  if (!keepHourly) delete S.wx.hourly;
   S.wxAreaKey = k;
   // The mission area's own zone (Open-Meteo timezone=auto) — briefings state
   // forecast times in it, since the device may be in another zone.
@@ -2228,8 +2794,10 @@ function _commitAqi(aqi, k, src) {
   const c = aqi.current;
   S.aqi = c.us_aqi;  // expose for the risk assessment (AQI gate)
   S.aqiAreaKey = k;
-  setText('wxAQI', `${c.us_aqi}`);
-  setColor('wxAQI', c.us_aqi < 50 ? 'green' : c.us_aqi < 100 ? 'amber' : 'red');
+  // A null AQI is "not reported", not a green "null".
+  const aqiKnown = c.us_aqi != null && Number.isFinite(Number(c.us_aqi));
+  setText('wxAQI', aqiKnown ? `${c.us_aqi}` : 'Not reported');
+  setColor('wxAQI', !aqiKnown ? null : c.us_aqi < 50 ? 'green' : c.us_aqi < 100 ? 'amber' : 'red');
   if (c.pm2_5 != null) setText('wxPM25', `${c.pm2_5.toFixed(1)} µg/m³`);
   setText('wxPM10', `${c.pm10?.toFixed(1) ?? '--'} µg/m³`);
   setText('wxOzone', `${c.ozone?.toFixed(1) ?? '--'} µg/m³`);
@@ -2242,7 +2810,7 @@ function _commitAqi(aqi, k, src) {
 function _idbCachedSrc(rec, errMsg) {
   return {
     cachedAt: rec.timestamp,
-    badge: rec.status === 'stale' ? 'cached' : 'expired',
+    badge: rec.status === 'expired' ? 'expired' : 'cached',
     label: typeof formatAge === 'function' ? 'CACHED ' + formatAge(Date.now() - rec.timestamp) : 'CACHED',
     error: errMsg,
   };
@@ -2266,11 +2834,7 @@ async function _weatherFailed(err, k, tok) {
     _commitWeather(rec.data, k, _idbCachedSrc(rec, msg), false);
     return;
   }
-  if (S.wxAreaKey !== k) {
-    S.wx = {}; S.wind = {}; S.wxAreaKey = null;
-    renderForecastChart(null);
-    if (typeof hideTimeBar === 'function') hideTimeBar();
-  }
+  if (S.wxAreaKey !== k) _dropWeatherState();
   markSection('weather', { status: 'error', error: msg });
   setStatus('wxStatus', 'error', 'ERROR');
   setStatus('windStatus', 'error', 'ERROR');
@@ -2293,9 +2857,60 @@ async function _aqiFailed(err, k, tok) {
   markSection('airQuality', { status: 'error', error: msg });
 }
 
+// fetch() that gives up. A request that never answers must end in its
+// fetcher's failure path (cached copy, fallback source or UNKNOWN) — the
+// weather and terrain requests had no limit at all, so a stalled connection
+// left "Fetching…" on screen for good. A caller's own signal still cancels it
+// (AbortError); running out of time is an ordinary Error.
+const WX_TIMEOUT_MS = 20000;
+const ELEV_TIMEOUT_MS = 15000;
+function _fetchTimed(url, ms, opts) {
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const outer = opts && opts.signal;
+  if (ctl && outer) {
+    if (outer.aborted) ctl.abort();
+    else if (outer.addEventListener) outer.addEventListener('abort', () => ctl.abort(), { once: true });
+  }
+  const init = Object.assign({}, opts || {});
+  if (ctl) init.signal = ctl.signal;
+  const args = Object.keys(init).length ? [url, init] : [url];
+  const late = () => new Error('no answer within ' + Math.round(ms / 1000) + ' s');
+  return new Promise((resolve, reject) => {
+    let timedOut = false;
+    // The limit settles the promise itself: it does not rely on the request
+    // rejecting once aborted.
+    const timer = setTimeout(() => { timedOut = true; if (ctl) ctl.abort(); reject(late()); }, ms);
+    // Called at once (not from a later microtask): the request is on its way
+    // before this function returns, exactly as a bare fetch() would be.
+    let p;
+    try { p = fetch(...args); } catch (e) { p = Promise.reject(e); }
+    Promise.resolve(p).then(
+      res => { clearTimeout(timer); resolve(res); },
+      err => { clearTimeout(timer); reject(timedOut ? late() : err); });
+  });
+}
+
+// Forget the weather in state (it belongs to another area, or nothing usable
+// arrived): no values, no forecast chart, no time bar.
+function _dropWeatherState() {
+  S.wx = {}; S.wind = {}; S.wxAreaKey = null; S.timeIdx = 0;
+  renderForecastChart(null);
+  if (typeof hideTimeBar === 'function') hideTimeBar();
+  if (typeof document !== 'undefined') {
+    const tb = document.getElementById('windTableBody');
+    if (tb) tb.innerHTML = '';
+    if (typeof updateTimeContextBanner === 'function') updateTimeContextBanner();
+  }
+}
+
 async function fetchWeather(lat, lng) {
   const tok = _beginRequest('weather');
   const k = typeof areaKey === 'function' ? areaKey(lat, lng) : `${lat.toFixed(3)}_${lng.toFixed(3)}`;
+  // Another area's weather goes the moment a request for THIS area begins —
+  // not only if that request fails. While the answer is on its way, neither
+  // the panel nor the assessment may show or judge this area by it.
+  if (S.wxAreaKey != null && S.wxAreaKey !== k) { _dropWeatherState(); _blankSectionCells(['weather']); }
+  if (S.aqiAreaKey != null && S.aqiAreaKey !== k) { S.aqi = null; S.aqiAreaKey = null; _blankSectionCells(['airQuality']); }
   trackFetchStart('Weather');
   setStatus('wxStatus', 'loading', 'Fetching...');
   setStatus('windStatus', 'loading', 'Fetching...');
@@ -2317,14 +2932,17 @@ async function fetchWeather(lat, lng) {
 
     // Weather and AQI succeed or fail independently: one bad answer must not
     // discard the other's valid result.
-    const settle = (url, label) => fetch(url).then(r => _readOpenMeteo(r, label))
+    const settle = (url, label) => _fetchTimed(url, WX_TIMEOUT_MS).then(r => _readOpenMeteo(r, label))
       .then(v => ({ ok: true, ...v }), err => ({ ok: false, err }));
     const [wxOut, aqiOut] = await Promise.all([settle(wxUrl, 'Weather'), settle(aqiUrl, 'Air quality')]);
     if (!_requestCurrent(tok)) return; // a newer request / area owns the panel
 
     if (wxOut.ok) {
       const sw = wxOut.sw;
-      _commitWeather(wxOut.json, k, sw ? { cachedAt: sw.cachedAt, label: _swCachedLabel(sw) } : { live: true }, true);
+      // A SW offline-fallback body is an old copy: current conditions only,
+      // like the IndexedDB fallback — its hourly arrays would put a stale
+      // forecast on the time bar with its first hour labeled NOW.
+      _commitWeather(wxOut.json, k, sw ? { cachedAt: sw.cachedAt, label: _swCachedLabel(sw) } : { live: true }, !sw);
       clearDataSourceError('Weather');
       // Only a genuine network answer is cached / stamped: re-caching the SW's
       // offline copy would give an old body a fresh acquisition time.
@@ -2334,6 +2952,9 @@ async function fetchWeather(lat, lng) {
       await _weatherFailed(wxOut.err, k, tok);
       if (!_requestCurrent(tok)) return;
     }
+    // The weather has answered for this area (the Kp request below can take
+    // seconds more): the banner need not wait for the rest of this function.
+    _areaAnswered('weather');
 
     if (aqiOut.ok) {
       const sw = aqiOut.sw;
@@ -2397,6 +3018,17 @@ function metarAgeState(m, now) {
   if (age <= METAR_CURRENT_MAX_MS) return 'current';
   return age <= METAR_RETAIN_MAX_MS ? 'retained' : 'expired';
 }
+// Is observation `a` a better one to hold than `b`? A usable age beats an
+// unusable one (current > retained > expired > unknown — a future-dated or
+// undated report must never displace a valid one), then the newer wins.
+const _METAR_AGE_RANK = { current: 3, retained: 2, expired: 1, unknown: 0 };
+function _metarBetter(a, b) {
+  if (!a) return false;
+  if (!b) return true;
+  const ra = _METAR_AGE_RANK[metarAgeState(a)] || 0, rb = _METAR_AGE_RANK[metarAgeState(b)] || 0;
+  if (ra !== rb) return ra > rb;
+  return (a.obsTime || 0) > (b.obsTime || 0);
+}
 function _fmtAgeShort(ms) {
   const h = ms / 3600e3;
   return h >= 1 ? `${h >= 10 ? Math.round(h) : h.toFixed(1)} h` : `${Math.max(1, Math.round(ms / 60e3))} min`;
@@ -2405,6 +3037,10 @@ async function fetchAviationWeather(center, bounds) {
   const c = center || S.areaCenter;
   if (!c) return;
   const tok = _beginRequest('metar');
+  trackFetchStart('Aviation Wx');
+  try { return await _fetchAviationWeatherInner(c, tok); } finally { trackFetchEnd('Aviation Wx'); }
+}
+async function _fetchAviationWeatherInner(c, tok) {
   const k = typeof areaKey === 'function' ? areaKey(c.lat, c.lng) : `${c.lat.toFixed(3)}_${c.lng.toFixed(3)}`;
   if (!_dataIsForArea('metar', k)) { S.metar = null; S.metarUnverified = false; S.metarUnverifiedReason = null; }
   const commit = (metar, unverified, reason) => {
@@ -2424,26 +3060,45 @@ async function fetchAviationWeather(center, bounds) {
     const sr = await fetch(stationsUrl, { signal: tok.signal });
     if (!sr.ok) throw new Error('NWS stations HTTP ' + sr.status);
     const sj = await sr.json();
-    // Stations arrive nearest-first, but the closest are often AUTO sites reporting
-    // no ceiling/visibility (e.g. 'KBQP ... PWINO') — walk the list until one is usable.
-    // Only a CURRENT observation ends the walk; an old one is remembered and
-    // the next station is tried.
-    let metar = null;
-    for (const st of (sj.features || []).slice(0, 4)) {
-      if (!_requestCurrent(tok)) return;
-      const m = await _fetchStationObservation(st, c.lat, c.lng, tok.signal);
-      if (!m) continue;
-      if (metarAgeState(m) === 'current') { metar = m; break; }
-      if (!staleCandidate || (m.obsTime || 0) > (staleCandidate.obsTime || 0)) staleCandidate = m;
-    }
+    // Stations arrive nearest-first, but in the mountains the nearest are RAWS
+    // fire-weather / mesonet sites (BENC1, PLTC1 …) that never report sky
+    // condition or visibility, and the airport a few miles further down the
+    // list used to be never asked. Now: the NEAREST stations first (any kind,
+    // asked together), then airport stations nearest-first until both readings
+    // are in. Ceiling and visibility each come from the CLOSEST station with a
+    // current report of it (combineMetarReadings), with its distance. An old
+    // report is remembered; every skipped station's reason is kept.
+    const plan = metarStationPlan(sj.features || []);
+    let ceil = null, ceilPartial = null, vis = null;
+    const why = [];
+    const consider = m => {
+      if (!m) return;
+      if (metarAgeState(m) !== 'current') { if (_metarBetter(m, staleCandidate)) staleCandidate = m; return; }
+      if (!m.ceilingUnknown) { if (!ceil) ceil = m; }
+      else if (m.ceilingFt != null && !ceilPartial) ceilPartial = m; // "N ft or lower"
+      if (m.visSm != null && !vis) vis = m;
+    };
+    const near = await Promise.all(plan.nearest.map(st => _fetchStationObservation(st, c.lat, c.lng, tok.signal, why)));
     if (!_requestCurrent(tok)) return;
+    near.forEach(consider);
+    for (const st of plan.airports) {
+      if (ceil && vis) break;
+      consider(await _fetchStationObservation(st, c.lat, c.lng, tok.signal, why));
+      if (!_requestCurrent(tok)) return;
+    }
+    let metar = combineMetarReadings(ceil || ceilPartial, vis);
+    if (metar) metar.stationsChecked = plan.nearest.length + plan.airports.length;
     if (!metar && staleCandidate) {
       const age = metarObsAgeMs(staleCandidate);
-      throw new Error(age == null
+      throw new Error((age == null || metarAgeState(staleCandidate) === 'unknown')
         ? `Latest ${staleCandidate.station} observation has no valid time`
         : `Latest ${staleCandidate.station} observation is ${_fmtAgeShort(Math.max(0, age))} old — no current METAR`);
     }
-    if (!metar) throw new Error('No nearby station reported a usable ceiling/visibility observation');
+    if (!metar) {
+      throw new Error((sj.features || []).length
+        ? 'No nearby station reported a usable ceiling/visibility observation' + (why.length ? ' (' + why.join('; ') + ')' : '')
+        : 'NWS lists no observation stations for this point');
+    }
     // A SW offline-fallback body is a snapshot, not a current check.
     const fromSw = metar.swCachedAt !== undefined;
     commit(metar, fromSw, fromSw ? 'observation served from offline cache' : null);
@@ -2455,13 +3110,13 @@ async function fetchAviationWeather(center, bounds) {
     let held = _dataIsForArea('metar', k) ? S.metar : null;
     // An old observation from this pass counts like a held one: it may still
     // gate (within the retention window) but never as a current check.
-    if (staleCandidate && (!held || (staleCandidate.obsTime || 0) > (held.obsTime || 0))) held = staleCandidate;
+    if (_metarBetter(staleCandidate, held)) held = staleCandidate;
     if (typeof getCachedApiResponse === 'function') {
       try {
         const cached = await getCachedApiResponse('metar', k);
         if (!_requestCurrent(tok)) return;
         const cm = cached && cached.data;
-        if (cm && cm.ok && (!held || (cm.obsTime || 0) > (held.obsTime || 0))) held = Object.assign({}, cm, { cachedAt: cached.timestamp });
+        if (cm && cm.ok && _metarBetter(cm, held)) held = Object.assign({}, cm, { cachedAt: cached.timestamp });
       } catch (_) { if (!_requestCurrent(tok)) return; }
     }
     const st = held ? metarAgeState(held) : null;
@@ -2469,41 +3124,130 @@ async function fetchAviationWeather(center, bounds) {
   }
 }
 
+// One METAR check asks the METAR_NEAREST_STATIONS nearest stations (any
+// kind), then up to METAR_MAX_AIRPORTS airport stations beyond them.
+const METAR_NEAREST_STATIONS = 4;
+const METAR_MAX_AIRPORTS = 4;
+// US airport (ICAO) identifiers: 4 characters starting K (CONUS), P (Alaska /
+// Pacific) or T (Caribbean). RAWS and mesonet sites use 5 (BENC1, C1234).
+const METAR_ICAO_RE = /^[KPT][A-Z0-9]{3}$/;
+// { nearest: the first N stations as listed (nearest-first), airports: the
+// airport-style stations after them, nearest-first }.
+function metarStationPlan(features) {
+  const id = f => String((f && f.properties && f.properties.stationIdentifier) || '');
+  const list = (features || []).filter(f => id(f));
+  const nearest = list.slice(0, METAR_NEAREST_STATIONS);
+  const airports = list.slice(METAR_NEAREST_STATIONS).filter(f => METAR_ICAO_RE.test(id(f))).slice(0, METAR_MAX_AIRPORTS);
+  return { nearest, airports };
+}
+
+// Distance text for a station reading: "12 nm", "4.3 nm", "<1 nm".
+function _metarDistText(nm) {
+  if (nm == null || !Number.isFinite(nm)) return null;
+  return nm < 1 ? '<1 nm' : nm < 10 ? nm.toFixed(1) + ' nm' : Math.round(nm) + ' nm';
+}
+// "KAUN, 12 nm" for one reading's source.
+function metarSourceLabel(src) {
+  if (!src || !src.station) return '';
+  const d = _metarDistText(src.distNm);
+  return src.station + (d ? ', ' + d : '');
+}
+// Where the observation's readings come from: "KAUN, 12 nm" when one station
+// gave both, "ceiling KPVF, 3.2 nm; visibility KAUN, 12 nm" when two did.
+// Observations stored before per-reading sources fall back to the station.
+function metarSourcesText(m) {
+  if (!m) return '';
+  const c = m.ceilingSrc, v = m.visSrc;
+  if (c && v && c.station !== v.station) return 'ceiling ' + metarSourceLabel(c) + '; visibility ' + metarSourceLabel(v);
+  return metarSourceLabel(c || v || { station: m.station, distNm: m.distNm });
+}
+
+// One observation from the closest station reporting each reading. `ceil` is
+// the closest current report with a known sky condition (or, failing that, a
+// partial one — "N ft or lower"), `vis` the closest with a visibility. The
+// age is the OLDER of the two, so neither reading is ever passed off as newer.
+function combineMetarReadings(ceil, vis) {
+  if (!ceil && !vis) return null;
+  const src = m => m ? { station: m.station, name: m.name || '', distNm: m.distNm, obsTime: m.obsTime } : null;
+  const parts = [ceil, vis].filter(Boolean);
+  const times = parts.map(m => m.obsTime);
+  const obsTime = times.every(Number.isFinite) ? Math.min.apply(null, times) : null;
+  const ceilingUnknown = !ceil || !!ceil.ceilingUnknown;
+  const ceilingFt = ceil ? ceil.ceilingFt : null;
+  const visSm = vis ? vis.visSm : null;
+  const two = ceil && vis && ceil.station !== vis.station;
+  const primary = ceil || vis;
+  const sw = parts.filter(m => m.swCachedAt !== undefined);
+  const raws = [...new Set(parts.map(m => m.raw).filter(Boolean))];
+  return {
+    ok: true,
+    station: two ? ceil.station + '/' + vis.station : primary.station,
+    name: two ? '' : (primary.name || ''),
+    distNm: Math.max.apply(null, parts.map(m => (m.distNm == null ? -1 : m.distNm))) >= 0
+      ? Math.max.apply(null, parts.map(m => m.distNm || 0)) : null,
+    ceilingFt,
+    ...(ceilingUnknown ? { ceilingUnknown: true } : {}),
+    visSm,
+    fltCat: flightCategory(ceilingFt, visSm, ceilingUnknown),
+    obsTime,
+    raw: raws.join(' | '),
+    lat: primary.lat, lon: primary.lon,
+    ceilingSrc: ceil ? src(ceil) : null,
+    visSrc: vis ? src(vis) : null,
+    ...(sw.length ? { swCachedAt: sw.some(m => m.swCachedAt == null) ? null : Math.min.apply(null, sw.map(m => m.swCachedAt)) } : {}),
+  };
+}
+
 // Fetch one station's latest observation and normalize it to the S.metar shape.
-// Returns null when the station has nothing usable (offline, or no cloud/visibility
-// data at all), so the caller can try the next-nearest station.
-async function _fetchStationObservation(st, lat, lng, signal) {
+// Returns null when the station has nothing usable (offline, or neither a sky
+// condition nor a visibility), so the caller can try the next station; the
+// reason, with the station's distance, is appended to `why` (when given).
+async function _fetchStationObservation(st, lat, lng, signal, why) {
+  const id = st && st.properties && st.properties.stationIdentifier;
+  const co = st && st.geometry && st.geometry.coordinates; // [lon, lat]
+  const dKm = co ? haversine(lat, lng, co[1], co[0]) : null;
+  const dTxt = dKm != null ? _metarDistText(dKm * 0.539957) : null;
+  const skip = reason => { if (why && id) why.push(id + (dTxt ? ' (' + dTxt + ')' : '') + ': ' + reason); return null; };
   try {
-    const id = st && st.properties && st.properties.stationIdentifier;
     if (!id) return null;
     const r = await fetch(`https://api.weather.gov/stations/${id}/observations/latest`, signal ? { signal } : undefined);
-    if (!r.ok) return null;
+    if (!r.ok) return skip('HTTP ' + r.status);
     const sw = _swCacheStamp(r);
     const p = (await r.json()).properties || {};
-    const clouds = (p.cloudLayers || [])
-      .filter(cl => cl && cl.base && cl.base.value != null)
+    const layers = Array.isArray(p.cloudLayers) ? p.cloudLayers.filter(Boolean) : [];
+    const clouds = layers
+      .filter(cl => cl.base && cl.base.value != null)
       .map(cl => ({ cover: cl.amount, base: Math.round(cl.base.value * 3.28084) })); // m \u2192 ft
     const visSm = (p.visibility && p.visibility.value != null)
       ? p.visibility.value / 1609.344 : null; // m \u2192 statute miles
-    if (!clouds.length && visSm == null) return null; // nothing usable \u2014 try next station
+    // Clear sky arrives as a CLR/SKC layer; NO layer at all means the station
+    // reported no sky condition (no ceilometer) \u2014 not "Unlimited". A ceiling
+    // layer with no base (e.g. VV///) leaves the ceiling unknown too.
+    const ceilingUnknown = !layers.length || layers.some(cl =>
+      /^(BKN|OVC|OVX|VV)$/i.test(String(cl.amount || '')) && !(cl.base && cl.base.value != null));
     const ceilingFt = metarCeilingFt(clouds);
-    const co = st.geometry && st.geometry.coordinates; // [lon, lat]
-    const dKm = co ? haversine(lat, lng, co[1], co[0]) : null;
+    // Neither reading (a known sky condition \u2014 clear counts \u2014 or a partial
+    // ceiling, or a visibility): try the next station.
+    if (ceilingUnknown && ceilingFt == null && visSm == null) return skip('no sky condition or visibility reported');
     return {
       ok: true,
       station: id,
       name: (st.properties && st.properties.name) || '',
       distNm: dKm != null ? dKm * 0.539957 : null,
       ceilingFt,
+      ...(ceilingUnknown ? { ceilingUnknown: true } : {}),
       visSm,
-      fltCat: flightCategory(ceilingFt, visSm),
+      fltCat: flightCategory(ceilingFt, visSm, ceilingUnknown),
       obsTime: p.timestamp ? Date.parse(p.timestamp) : null,
       raw: p.rawMessage || '',
       lat: co ? co[1] : null, lon: co ? co[0] : null,
       // Served from the SW offline fallback: when it was stored (null = unknown).
       ...(sw ? { swCachedAt: sw.cachedAt } : {}),
     };
-  } catch (e) { return null; }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return null; // superseded: nobody reads this pass
+    return skip('request failed (' + ((e && e.message) || String(e)) + ')');
+  }
 }
 
 // Cloud ceiling — the observed METAR at NOW (authoritative), else a coarse estimate
@@ -2520,17 +3264,52 @@ function renderObservedCeiling(snap) {
       : '';
     const cf = m.ceilingFt;
     const tone = c => (stale && c === 'green') ? 'amber' : c;
-    setText('wxCeiling', (cf == null ? 'Unlimited' : `${cf.toLocaleString()} ft`) + ` (${m.station})` + stale);
-    setColor('wxCeiling', tone((cf == null || cf >= 3000) ? 'green' : cf >= 1000 ? 'amber' : 'red'));
-    const fc = m.fltCat || flightCategory(cf, m.visSm);
-    setText('wxFlightCat', fc + stale);
-    setColor('wxFlightCat', tone(fc === 'VFR' ? 'green' : fc === 'MVFR' ? 'amber' : 'red'));
+    // Each reading names the station it came from and its distance (they can
+    // be two different stations: the closest reporting each one).
+    const legacy = !m.ceilingSrc && !m.visSrc ? { station: m.station, distNm: m.distNm } : null;
+    const cSrc = m.ceilingSrc || legacy, vSrc = m.visSrc || legacy;
+    const at = s => s ? ` (${metarSourceLabel(s)})` : '';
+    if (m.ceilingUnknown) {
+      // No sky condition reported: never "Unlimited".
+      setText('wxCeiling', (cf == null ? 'Not reported by nearby stations' : `${cf.toLocaleString()} ft or lower` + at(cSrc)) + stale);
+      setColor('wxCeiling', (cf != null && cf < 1000) ? 'red' : 'amber');
+    } else {
+      setText('wxCeiling', (cf == null ? 'Unlimited' : `${cf.toLocaleString()} ft`) + at(cSrc) + stale);
+      setColor('wxCeiling', tone((cf == null || cf >= 3000) ? 'green' : cf >= 1000 ? 'amber' : 'red'));
+    }
+    if (m.visSm == null) {
+      setText('wxObsVis', 'Not reported by nearby stations' + stale);
+      setColor('wxObsVis', 'amber');
+    } else {
+      const v = m.visSm >= 9.95 ? '10+' : (Math.round(m.visSm * 10) / 10).toString(); // METAR tops out at 10SM = "10 or more"
+      setText('wxObsVis', `${v} SM` + at(vSrc) + stale);
+      setColor('wxObsVis', tone(m.visSm >= 5 ? 'green' : m.visSm >= 3 ? 'amber' : 'red'));
+    }
+    const fc = m.fltCat !== undefined ? m.fltCat : flightCategory(cf, m.visSm, m.ceilingUnknown);
+    if (fc == null) {
+      setText('wxFlightCat', 'UNKNOWN (incomplete obs)' + stale);
+      setColor('wxFlightCat', 'amber');
+    } else {
+      setText('wxFlightCat', fc + stale);
+      setColor('wxFlightCat', tone(fc === 'VFR' ? 'green' : fc === 'MVFR' ? 'amber' : 'red'));
+    }
   } else {
+    // At NOW with the METAR check failed (nothing held), the model estimate is
+    // all there is: shown, but never green, and UNKNOWN without it.
+    const metarFailed = !!(snap._isNow && S.metarUnverified);
     if (snap.cloud_cover != null) {
       const cc = snap.cloud_cover;
-      setText('wxCeiling', cc < 10 ? 'CLR (est)' : cc < 30 ? '15,000+ ft (est)' : cc < 70 ? '5,000-15,000 ft (est)' : '< 5,000 ft (est)');
-      setColor('wxCeiling', cc < 70 ? 'green' : 'amber');
+      setText('wxCeiling', (cc < 10 ? 'CLR (est)' : cc < 30 ? '15,000+ ft (est)' : cc < 70 ? '5,000-15,000 ft (est)' : '< 5,000 ft (est)')
+        + (metarFailed ? ' · no METAR' : ''));
+      setColor('wxCeiling', (cc < 70 && !metarFailed) ? 'green' : 'amber');
+    } else if (metarFailed) {
+      setText('wxCeiling', UNKNOWN_CELL_TEXT); setColor('wxCeiling', 'red');
+    } else {
+      setText('wxCeiling', '--'); setColor('wxCeiling', null);
     }
+    // Observed visibility exists only at NOW, from a METAR.
+    if (metarFailed) { setText('wxObsVis', UNKNOWN_CELL_TEXT); setColor('wxObsVis', 'red'); }
+    else { setText('wxObsVis', snap._isNow ? '--' : '— (obs)'); setColor('wxObsVis', null); }
     if (snap._isNow && S.metarUnverified) {
       setText('wxFlightCat', UNKNOWN_CELL_TEXT); setColor('wxFlightCat', 'red');
     } else {
@@ -2884,7 +3663,7 @@ async function _fetch3depElevations(points, signal) {
   const geometry = JSON.stringify({ points: points.map(p => [p.longitude, p.latitude]), spatialReference: { wkid: 4326 } });
   const url = ELEV_3DEP_SAMPLES_URL + '?geometry=' + encodeURIComponent(geometry)
     + '&geometryType=esriGeometryMultipoint&returnFirstValueOnly=true&f=json';
-  const res = await fetch(url, { signal });
+  const res = await _fetchTimed(url, ELEV_TIMEOUT_MS, { signal });
   if (!res.ok) throw new Error('3DEP HTTP ' + res.status);
   let j;
   try { j = await res.json(); } catch (_) { throw new Error('3DEP response is not valid JSON'); }
@@ -2897,7 +3676,7 @@ async function _fetch3depElevations(points, signal) {
 async function _fetchOpenMeteoElevations(points, signal) {
   const url = ELEV_OPEN_METEO_URL + '?latitude=' + points.map(p => p.latitude.toFixed(5)).join(',')
     + '&longitude=' + points.map(p => p.longitude.toFixed(5)).join(',');
-  const res = await fetch(url, { signal });
+  const res = await _fetchTimed(url, ELEV_TIMEOUT_MS, { signal });
   if (!res.ok) throw new Error('Open-Meteo elevation HTTP ' + res.status);
   let j;
   try { j = await res.json(); } catch (_) { throw new Error('Open-Meteo elevation response is not valid JSON'); }
@@ -2986,9 +3765,31 @@ function _commitElevationSamples(elevationsFt, centerIdx, gridSize, positions, c
   _refreshGpsMaskingForTerrain();
 }
 
+// Terrain arrived after this area's weather: everything derived from both
+// (battery derating, the service-ceiling limit, the freezing-level check,
+// terrain turbulence) was computed without it, and used to stay that way until
+// the LAST fetch of the area finished — minutes when an Overpass mirror hangs —
+// reading "Elevation missing, assuming 9,000 ft" beside a known elevation.
+// With no weather for this area yet there is nothing to redo: its commit
+// computes everything.
+function _refreshDerivedForTerrain(k) {
+  if (typeof document === 'undefined' || !S.currentArea || S.wxAreaKey !== k) return;
+  if (S.wx && S.wx.hourly) { refreshPanelForHour(); return; }
+  renderWeather(); renderWind(); reapplyStaleCells();
+  computeOpsData(); computeAssessment();
+}
+
 async function fetchElevation(center, bounds) {
   const tok = _beginRequest('elevation');
   const k = typeof areaKey === 'function' ? areaKey(center.lat, center.lng) : `${center.lat.toFixed(3)}_${center.lng.toFixed(3)}`;
+  // Another area's terrain goes the moment a request for THIS area begins (as
+  // with weather): launch elevation feeds the service-ceiling limit, battery
+  // derating, cell coverage and the landing zones.
+  if (S.elev && S.elev.center != null && !_dataIsForArea('elevation', k)) {
+    S.elev = {}; S.cellStatus = null; S.lzs = [];
+    if (typeof renderLZMarkers === 'function') renderLZMarkers(S.lzs);
+    _blankSectionCells(['elevation']);
+  }
   trackFetchStart('Elevation');
   setStatus('elevStatus', 'loading', 'Fetching...');
   const ne = bounds.getNorthEast(), sw = bounds.getSouthWest();
@@ -3035,6 +3836,7 @@ async function fetchElevation(center, bounds) {
     _commitElevationSamples(data.results.map(r => Math.round(r.elevation * 3.28084)), centerIdx, gridSize,
       data.points, center);
     _setDataArea('elevation', k);
+    _refreshDerivedForTerrain(k);
 
     // Cache elevation data — only a genuine network answer (see _freshPatch).
     if (!swHit) {
@@ -3081,8 +3883,9 @@ async function fetchElevation(center, bounds) {
           // area — a cached copy used to leave the previous area's in place.
           _commitElevationSamples(elevations, cIdx, cgrid * cgrid === cres.length ? cgrid : 0, posOk ? cpts : null, center);
           _setDataArea('elevation', k);
+          _refreshDerivedForTerrain(k);
           const age = Date.now() - cached.timestamp;
-          const badge = cached.status === 'stale' ? 'cached' : 'expired';
+          const badge = cached.status === 'expired' ? 'expired' : 'cached';
           const label = typeof formatAge === 'function' ? 'CACHED ' + formatAge(age) : 'CACHED';
           setStatus('elevStatus', badge, label);
           markSection('elevation', { status: 'cached', cachedAt: cached.timestamp, error: _elevErrMsg });
@@ -3127,6 +3930,32 @@ function renderMagDeclination(lat, lng) {
   setText('astMagDec', formatDeclination(f.declination) + (f.outOfRange ? ' (WMM2025 expired — verify)' : ' (WMM2025)'));
   if (f.outOfRange) setColor('astMagDec', 'amber'); else setColor('astMagDec', null);
 }
+// Sun position, shadow length and moon phase are computed locally — they are
+// shown whether the sun-times request succeeded, fell back to a cached copy,
+// or failed. Returns the moon phase for S.astro.
+function _renderLocalAstro(lat, lng) {
+  const sunPos = calcSunPosition(lat, lng);
+  setText('astSunAz', `${sunPos.azimuth.toFixed(1)}°`);
+  setText('astSunEl', `${sunPos.elevation.toFixed(1)}°`);
+
+  if (sunPos.elevation > 5) {
+    const shadowMult = (1 / Math.tan(sunPos.elevation * Math.PI / 180)).toFixed(1);
+    setText('astShadow', `${shadowMult}x object height`);
+  } else {
+    setText('astShadow', 'Sun low — long shadows');
+  }
+
+  const moonPhase = calcMoonPhase();
+  setText('astMoonPhase', moonPhase.name);
+  setText('astMoonIllum', `${moonPhase.illumination}%`);
+
+  const nightAssess = moonPhase.illumination > 50 ? 'Good lunar illumination for night ops' :
+                      moonPhase.illumination > 20 ? 'Moderate lunar light — supplement with anti-collision' :
+                      'Low illumination — ensure adequate anti-collision lighting';
+  setText('astNightOps', nightAssess);
+  return moonPhase;
+}
+
 async function fetchSunMoon(lat, lng) {
   renderMagDeclination(lat, lng);
   const tok = _beginRequest('sunMoon');
@@ -3166,26 +3995,7 @@ async function fetchSunMoon(lat, lng) {
     // Clear an earlier "other day" (cached) highlight.
     ['astSunrise', 'astSunset', 'astTwilightAM', 'astTwilightPM', 'astDayWindow'].forEach(id => setColor(id, null));
 
-    const sunPos = calcSunPosition(lat, lng);
-    setText('astSunAz', `${sunPos.azimuth.toFixed(1)}°`);
-    setText('astSunEl', `${sunPos.elevation.toFixed(1)}°`);
-
-    if (sunPos.elevation > 5) {
-      const shadowMult = (1 / Math.tan(sunPos.elevation * Math.PI / 180)).toFixed(1);
-      setText('astShadow', `${shadowMult}x object height`);
-    } else {
-      setText('astShadow', 'Sun low — long shadows');
-    }
-
-    const moonPhase = calcMoonPhase();
-    setText('astMoonPhase', moonPhase.name);
-    setText('astMoonIllum', `${moonPhase.illumination}%`);
-
-    const nightAssess = moonPhase.illumination > 50 ? 'Good lunar illumination for night ops' :
-                        moonPhase.illumination > 20 ? 'Moderate lunar light — supplement with anti-collision' :
-                        'Low illumination — ensure adequate anti-collision lighting';
-    setText('astNightOps', nightAssess);
-
+    const moonPhase = _renderLocalAstro(lat, lng);
 
     S.astro = { sunrise: r.sunrise, sunset: r.sunset, twAM: r.civil_twilight_begin, twPM: r.civil_twilight_end, moonPhase, date: today };
 
@@ -3205,6 +4015,7 @@ async function fetchSunMoon(lat, lng) {
     recordDataSourceError('Sun/Moon', err);
     const _astroErrMsg = err && err.message ? err.message : String(err);
     markSection('solar', { status: 'error', error: _astroErrMsg });
+    const localMoon = _renderLocalAstro(lat, lng); // local computations stand on their own
     // Try cached sunrise data
     if (typeof getCachedApiResponse === 'function') {
       try {
@@ -3224,13 +4035,16 @@ async function fetchSunMoon(lat, lng) {
           setText('astSunset', fmt(r.sunset));
           setText('astTwilightAM', fmt(r.civil_twilight_begin));
           setText('astTwilightPM', fmt(r.civil_twilight_end));
+          setText('astNauticalAM', fmt(r.nautical_twilight_begin));
+          setText('astNauticalPM', fmt(r.nautical_twilight_end));
+          setText('astSolarNoon', fmt(r.solar_noon));
           const dFmt = iso => new Date(iso).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', timeZone: tz });
           setText('astDayWindow', `${dFmt(r.civil_twilight_begin)} — ${dFmt(r.civil_twilight_end)} ${tzAbbr} · ${cDate ? _sunDateLabel(cDate) : 'unknown day'}`
             + (otherDay ? ' — NOT TODAY: verify' : ''));
           if (otherDay) ['astSunrise', 'astSunset', 'astTwilightAM', 'astTwilightPM', 'astDayWindow'].forEach(id => setColor(id, 'amber'));
-          S.astro = { sunrise: r.sunrise, sunset: r.sunset, twAM: r.civil_twilight_begin, twPM: r.civil_twilight_end, date: cDate };
+          S.astro = { sunrise: r.sunrise, sunset: r.sunset, twAM: r.civil_twilight_begin, twPM: r.civil_twilight_end, moonPhase: localMoon, date: cDate };
           const age = Date.now() - cached.timestamp;
-          const badge = (cached.status === 'stale' && !otherDay) ? 'cached' : 'expired';
+          const badge = (cached.status !== 'expired' && !otherDay) ? 'cached' : 'expired';
           const label = (typeof formatAge === 'function' ? 'CACHED ' + formatAge(age) : 'CACHED')
             + (otherDay ? ' · ' + (cDate ? _sunDateLabel(cDate) : 'UNKNOWN DAY') : '');
           setStatus('astroStatus', badge, label);
@@ -3276,10 +4090,19 @@ function tfrGeoJsonUrlForBounds(bounds) {
 // Live TFR retrieval through the data proxy (Cloudflare Worker, /tfr/ route).
 // No-op when no proxy is configured — the manual download/import flow in the
 // NOTAMs tab still applies. Reuses the same parse/merge/render pipeline as import.
+// Offline: the leg did not check anything — record that as its failure, so the
+// combined check (which reads S.dataSourceErrors) can never call it CHECKED.
+function _restrictionLegOffline(kind, tok) {
+  if (!_requestCurrent(tok)) return;
+  const err = new Error('Offline — live check not run');
+  recordDataSourceError(kind === 'tfr' ? 'TFR' : 'NOTAM', err);
+  markSection(kind, { status: 'error', error: err.message });
+}
+
 async function fetchLiveTFRs(bounds, tok) {
   const base = (typeof getCanopyProxyBase === 'function') ? getCanopyProxyBase() : null;
   if (!base || !bounds) return;
-  if (typeof isOnline === 'function' && !isOnline()) return;
+  if (typeof isOnline === 'function' && !isOnline()) { _restrictionLegOffline('tfr', tok); return; }
   trackFetchStart('TFR');
   setStatus('notamStatus', 'loading', 'TFR…');
   try {
@@ -3290,6 +4113,9 @@ async function fetchLiveTFRs(bounds, tok) {
     if (!res.ok) throw new Error('TFR HTTP ' + res.status);
     const gj = await res.json();
     const parsed = (typeof parseTfrGeoJson === 'function') ? parseTfrGeoJson(gj) : { tfrs: [] };
+    // A 200 whose body is not a TFR feature collection (or whose features did
+    // not parse) is a failed check, never "NO TFR (LIVE)".
+    if (parsed.errors && parsed.errors.length) throw new Error('TFR response malformed: ' + parsed.errors[0]);
     const tfrs = (parsed.tfrs || []).map(t => Object.assign({}, t, { _live: true }));
     // Enrich each live TFR with altitude band + effective/expire times from its
     // detail XML (the GeoServer WFS feed carries geometry + id + title only).
@@ -3365,7 +4191,7 @@ function _buildNotamAoi(lat, lng, searchRadiusNm) {
 async function fetchNotams(lat, lng, radiusNm, tok) {
   const base = (typeof getCanopyProxyBase === 'function') ? getCanopyProxyBase() : null;
   if (!base || lat == null || lng == null) return;
-  if (typeof isOnline === 'function' && !isOnline()) return;
+  if (typeof isOnline === 'function' && !isOnline()) { _restrictionLegOffline('notam', tok); return; }
   trackFetchStart('NOTAM');
   try {
     const r = Math.max(5, Math.min(100, Math.round(radiusNm || 20)));
@@ -3394,6 +4220,16 @@ async function fetchNotams(lat, lng, radiusNm, tok) {
     renderNotamCards();
     if (S.currentArea) computeAssessment();
     S.notamFetchMeta = { fetchedAtMs: Date.now(), source: 'live' };
+    if (data.truncated) {
+      // The search stopped at its page cap: the NOTAMs listed are real, but
+      // more may exist. An incomplete list is not a complete LIVE check, and
+      // it is not written to IndexedDB as one.
+      S.notamFetchMeta.truncated = true;
+      const err = new Error('NOTAM search incomplete — stopped after ' + notams.length + ' results, more may exist');
+      recordDataSourceError('NOTAM', err);
+      markSection('notam', { status: 'error', partial: true, error: err.message });
+      return;
+    }
     markSection('notam', { status: 'live', updatedAt: S.notamFetchMeta.fetchedAtMs, error: null });
     if (typeof setLastDataTimestamp === 'function') setLastDataTimestamp(Date.now());
     // NOTAMs persist on their own success: afterFaaImport runs inside
@@ -3436,8 +4272,14 @@ async function fetchLiveRestrictions(center, bounds) {
   const proxySet = typeof getCanopyProxyBase === 'function' && !!getCanopyProxyBase();
   if (!proxySet) { S.autoCheck = { state: 'idle', ms: 0, tfrCount: 0, notamCount: 0 }; renderAutoCheckStatus(); reassess(); return; }
   if (typeof isOnline === 'function' && !isOnline()) {
+    // Neither leg ran: both are failures (freshness lines, the red manual-
+    // update notice and the empty-state lines all read the section status).
+    _restrictionLegOffline('tfr', tok); _restrictionLegOffline('notam', tok);
     S.autoCheck = { state: 'error', ms: Date.now(), tfrCount: 0, notamCount: 0, tfrOk: false, notamOk: false };
     renderAutoCheckStatus();
+    renderTfrCards(); renderNotamCards();
+    showDataSourceStatus();
+    setStatus('notamStatus', 'error', 'CHECK FAILED');
     reassess();
     return;
   }
@@ -3605,26 +4447,37 @@ function currentAreaPolygon() {
 async function renderNotamsTab(lat, lng) {
   if ((!S.tfrs || !S.tfrs.length) && (!S.importedNotams || !S.importedNotams.length) &&
       typeof getCachedApiResponse === 'function' && S.areaCenter) {
+    const gen = S._areaGen;
     try {
       const rec = await getCachedApiResponse('tfr_import', areaKey(S.areaCenter.lat, S.areaCenter.lng));
+      // Another area (or a clear) took over during the read: this copy is not
+      // for it, and that area's own processArea renders its tab.
+      if (S._areaGen !== gen) return;
       // Re-check emptiness AFTER the await — fetchLiveRestrictions runs
       // concurrently from processArea, and a late IDB read must never
-      // clobber a live result that landed in the meantime.
+      // clobber a live result that landed in the meantime. A live check that
+      // found NOTHING is a result too: that leg keeps its empty answer.
       const stillEmpty = (!S.tfrs || !S.tfrs.length) && (!S.importedNotams || !S.importedNotams.length);
-      if (rec && rec.data && stillEmpty) {
+      const liveLeg = k => !!(S.sectionMeta && S.sectionMeta[k] && S.sectionMeta[k].status === 'live');
+      const tfrLive = liveLeg('tfr'), notamLive = liveLeg('notam');
+      if (rec && rec.data && stillEmpty && !(tfrLive && notamLive)) {
         if (rec.status === 'expired') {
           // >4x the 1 h TTL — refuse to show it. Restrictions this old are
           // more dangerous rendered than absent.
           S.restrictionCacheExpired = { atMs: (rec.data.meta && rec.data.meta.importedAtMs) || rec.timestamp };
           setStatus('notamStatus', 'expired', 'CACHE EXPIRED');
         } else { // 'fresh' or 'stale' — show, loudly labeled as cached
-          S.tfrs = rec.data.tfrs || [];
-          S.importedNotams = rec.data.notams || [];
-          S.tfrImportMeta = rec.data.meta || null;
-          if (S.tfrImportMeta) S.tfrImportMeta.cached = true;
-          S.notamFetchMeta = rec.data.notamMeta ? Object.assign({}, rec.data.notamMeta, { cached: true }) : null;
-          if (S.tfrs.length) markSection('tfr', { status: 'cached', cachedAt: rec.timestamp });
-          if (S.importedNotams.length) markSection('notam', { status: 'cached', cachedAt: rec.timestamp });
+          if (!tfrLive) {
+            S.tfrs = rec.data.tfrs || [];
+            S.tfrImportMeta = rec.data.meta || null;
+            if (S.tfrImportMeta) S.tfrImportMeta.cached = true;
+            if (S.tfrs.length) markSection('tfr', { status: 'cached', cachedAt: rec.timestamp });
+          }
+          if (!notamLive) {
+            S.importedNotams = rec.data.notams || [];
+            S.notamFetchMeta = rec.data.notamMeta ? Object.assign({}, rec.data.notamMeta, { cached: true }) : null;
+            if (S.importedNotams.length) markSection('notam', { status: 'cached', cachedAt: rec.timestamp });
+          }
           renderImportedTfrLayer();
           renderImportedNotamLayer();
         }
@@ -3642,7 +4495,9 @@ async function renderNotamsTab(lat, lng) {
       (S.tfrs && S.tfrs.length) ? `${S.tfrs.length} TFR${S.tfrs.length > 1 ? 'S' : ''}` : 'IMPORT');
   }
   renderAutoCheckStatus();
-  computeAirspace(lat, lng);
+  // No computeAirspace here: it reads only the FAA airspace and airport data,
+  // whose own fetches render it — run now, it repainted a new area's blanked
+  // cells green ("Class G", "None found") while those were still loading.
 }
 
 function renderDeepLinks(lat, lng) {
@@ -4032,6 +4887,9 @@ function clearImportedNotams() {
   if (ta) ta.value = '';
   renderImportedNotamLayer();
   renderNotamCards();
+  // The banner and the per-area restriction cache must not keep the cleared NOTAMs.
+  _persistRestrictionCache();
+  if (S.currentArea) computeAssessment();
 }
 
 // Fire danger renders into #fireDangerCards (a static element in the NOTAMs tab).
@@ -4087,9 +4945,13 @@ async function _fetchNationalNFDRS(lat, lng) {
 // Approximate a value's climatological percentile from FEMS threshold values at the
 // 50/70/90/97th levels (piecewise-linear, clamped to 1-99). Null when unavailable.
 function _nfdrsPercentile(value, thresholds) {
-  if (value == null || !thresholds) return null;
-  const pts = [[Number(thresholds['50th']), 50], [Number(thresholds['70th']), 70],
-               [Number(thresholds['90th']), 90], [Number(thresholds['97th']), 97]]
+  // null / '' are MISSING, not 0 (Number(null) === 0 made every threshold 0,
+  // so any value read as the 99th percentile = EXTREME).
+  const num = v => (v == null || v === '') ? NaN : Number(v);
+  if (!thresholds || !Number.isFinite(num(value))) return null;
+  value = num(value);
+  const pts = [[num(thresholds['50th']), 50], [num(thresholds['70th']), 70],
+               [num(thresholds['90th']), 90], [num(thresholds['97th']), 97]]
     .filter(p => Number.isFinite(p[0]));
   if (!pts.length) return null;
   if (value <= pts[0][0]) return Math.max(1, Math.round(50 * value / (pts[0][0] || 1)));
@@ -4118,21 +4980,20 @@ async function fetchFireDanger(lat, lng, bounds) {
 
     // Fetch active fire perimeters (US-wide) and NFDRS fire danger (CA only) in parallel
     const isCA = lat >= 32.5 && lat <= 42.0 && lng >= -124.5 && lng <= -114.0;
-    const fetches = [
-      // NIFC's Current_WildlandFire_Perimeters service went token-gated
-      // (499 "Token Required", Sept 2026); WFIGS_Interagency_Perimeters_Current
-      // on the same org is the public replacement (same poly_* fields,
-      // containment is attr_PercentContained).
-      fetch(`https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters_Current/FeatureServer/0/query`
-        + `?where=1=1&geometry=${geom}&geometryType=esriGeometryEnvelope&inSR=4326`
-        + `&outFields=poly_IncidentName,poly_GISAcres,attr_PercentContained,poly_CreateDate`
-        + `&outSR=4326&f=geojson&resultRecordCount=50`, { signal: tok.signal }),
-    ];
+    // NIFC's Current_WildlandFire_Perimeters service went token-gated
+    // (499 "Token Required", Sept 2026); WFIGS_Interagency_Perimeters_Current
+    // on the same org is the public replacement (same poly_* fields,
+    // containment is attr_PercentContained).
+    const firesUrl = `https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters_Current/FeatureServer/0/query`
+      + `?where=1=1&geometry=${geom}&geometryType=esriGeometryEnvelope&inSR=4326`
+      + `&outFields=poly_IncidentName,poly_GISAcres,attr_PercentContained,poly_CreateDate`
+      + `&outSR=4326&f=geojson&resultRecordCount=50`;
+    const fetches = [fetch(firesUrl, { signal: tok.signal })];
     if (isCA) {
       fetches.push(fetch(`https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/CA_NFDRS/FeatureServer/1/query`
         + `?where=1=1&geometry=${lng},${lat}&geometryType=esriGeometryPoint&inSR=4326`
         + `&outFields=PSAName,Avg_BI,Avg_BI_Pct,Avg_ERC,Avg_ERC_Pct,Avg_FM100Hr,Avg_FM1000Hr`
-        + `&outSR=4326&f=geojson&resultRecordCount=1`));
+        + `&outSR=4326&f=geojson&resultRecordCount=1`, { signal: tok.signal }));
     }
     // Outside California, resolve NFDRS from the nearest RAWS station via FEMS (national).
     const nationalNfdrs = isCA ? null : _fetchNationalNFDRS(lat, lng).catch(() => null);
@@ -4146,13 +5007,18 @@ async function fetchFireDanger(lat, lng, bounds) {
     // Process active fires. A failed perimeter request is an ERROR, not "no
     // fires": it must not clear the map and report LIVE.
     if (firesRes.status !== 'fulfilled') throw (firesRes.reason instanceof Error) ? firesRes.reason : new Error('Fire perimeters: ' + firesRes.reason);
-    if (!firesRes.value.ok) throw new Error('Fire perimeters HTTP ' + firesRes.value.status);
-    const firesSw = _swCacheStamp(firesRes.value);
+    // HTTP status, an ArcGIS error body and a body with no features ARRAY all
+    // fail here — a malformed 200 must never read as "no fires".
+    const firesFirst = await _readArcgisGeoJson(firesRes.value, 'Fire perimeters');
+    // More than one page of perimeters (active season) is paged to completion;
+    // one that cannot be completed is kept but labeled INCOMPLETE, never LIVE.
+    const firesData = await _completeArcgisGeoJson(firesUrl, firesFirst.json, 'Fire perimeters', { signal: tok.signal }, !!firesFirst.sw);
+    const firesSw = _mergeSwStamps(firesFirst.sw, firesData._pageSw);
+    const firesTruncated = !!firesData._truncated;
     let fires = [];
     {
-      const data = await firesRes.value.json();
-      if (data && data.error) throw new Error('Fire perimeters: ' + (data.error.message || 'ArcGIS error'));
-      fires = (data.features || []).map(f => {
+      const data = firesData;
+      fires = data.features.map(f => {
         const p = f.properties || {};
         // Distance to the FOOTPRINT (0 inside it), not to a vertex: the first
         // vertex of a large perimeter put a launch inside the fire 38 nm away.
@@ -4174,8 +5040,11 @@ async function fetchFireDanger(lat, lng, bounds) {
     // Process NFDRS fire danger
     let fireDanger = null;
     if (nfdrsRes && nfdrsRes.status === 'fulfilled' && nfdrsRes.value.ok) {
-      const data = await nfdrsRes.value.json();
-      const f = data.features?.[0]?.properties;
+      // The rating is optional: a malformed NFDRS body must not discard the
+      // perimeters that were already read.
+      let data = null;
+      try { data = await nfdrsRes.value.json(); } catch (_) { data = null; }
+      const f = data && data.features?.[0]?.properties;
       if (f) {
         fireDanger = {
           psa: f.PSAName || 'Unknown',
@@ -4186,26 +5055,37 @@ async function fetchFireDanger(lat, lng, bounds) {
       }
     }
 
+    // The isCA box also covers western Nevada / Arizona (Reno, Tahoe NV, Las
+    // Vegas), where CA_NFDRS has no PSA — fall back to the national RAWS path.
+    if (!fireDanger && isCA) fireDanger = await _fetchNationalNFDRS(lat, lng).catch(() => null);
     if (!fireDanger && nationalNfdrs) fireDanger = await nationalNfdrs;
     if (!_requestCurrent(tok)) return;
 
     S.fireDanger = fireDanger;
     S.activeFires = fires;
-    S.fireDataUnverified = false;
+    // A Service-Worker offline copy or an incomplete (truncated) list is not a
+    // verified fire check: the banner keeps the UNVERIFIED advisory.
+    S.fireDataUnverified = !!firesSw || firesTruncated;
     _setDataArea('fireDanger', _fireAreaKey);
 
     // Render fire perimeters on map
     renderFirePerimeters(fires);
 
     // Render fire info in NOTAMs tab
-    renderFireDangerCard(fires, fireDanger, lat, lng);
+    renderFireDangerCard(fires, fireDanger, lat, lng, { sw: firesSw, truncated: firesTruncated });
 
-    clearDataSourceError('Fire Danger');
-    if (firesSw) {
+    if (firesTruncated) {
+      const why = firesData._truncatedError || 'result truncated';
+      recordDataSourceError('Fire Danger', new Error('Fire perimeters incomplete — ' + why));
+      markSection('fireDanger', { status: 'error', partial: true, error: why,
+        updatedAt: firesSw ? null : Date.now(), cachedAt: firesSw ? firesSw.cachedAt : null });
+    } else if (firesSw) {
+      clearDataSourceError('Fire Danger');
       // Perimeters came from the Service Worker's offline fallback, not NIFC —
       // label them by their stored time instead of stamping "now".
-      markSection('fireDanger', { status: 'cached', cachedAt: firesSw.cachedAt, error: null });
+      markSection('fireDanger', { status: 'cached', cachedAt: firesSw.cachedAt, updatedAt: null, error: null });
     } else {
+      clearDataSourceError('Fire Danger');
       markSection('fireDanger', { status: 'live', updatedAt: Date.now(), error: null });
     }
   } catch (err) {
@@ -4274,7 +5154,7 @@ function renderFirePerimeters(fires) {
         style: { color: '#ef4444', fillColor: '#f97316', fillOpacity: 0.25, weight: 2 },
       });
       layer.bindPopup(
-        `<b style="color:#ef4444">${fire.name}</b><br>` +
+        `<b style="color:#ef4444">${_esc(fire.name)}</b><br>` +
         `${fire.acres.toLocaleString()} acres<br>` +
         (fire.contained != null ? `${fire.contained}% contained<br>` : '') +
         `${fireDistLabel(fire)} from area`
@@ -4285,26 +5165,32 @@ function renderFirePerimeters(fires) {
   buildLayerControl();
 }
 
-function renderFireDangerCard(fires, danger, lat, lng) {
+function renderFireDangerCard(fires, danger, lat, lng, opts) {
   const notamDiv = document.getElementById('notamList');
   if (!notamDiv) return;
+  opts = opts || {};
+  // Offline SW copy: dated + amber, never "Live" / a green all-clear.
+  const cachedTag = opts.sw ? (opts.sw.cachedAt ? 'CACHED ' + new Date(opts.sw.cachedAt).toLocaleString() : 'CACHED (age unknown)') : null;
 
   // Find the existing wildfire card or append after the TFR card
   let html = '';
 
   // Fire danger rating card
   if (danger) {
-    const biLevel = danger.biPct >= 90 ? 'red' : danger.biPct >= 70 ? 'amber' : 'green';
-    const ercLevel = danger.ercPct >= 90 ? 'red' : danger.ercPct >= 70 ? 'amber' : 'green';
-    const biColor = biLevel === 'red' ? '#ef4444' : biLevel === 'amber' ? '#f59e0b' : '#22c55e';
-    const ercColor = ercLevel === 'red' ? '#ef4444' : ercLevel === 'amber' ? '#f59e0b' : '#22c55e';
-    const adjective = danger.ercPct >= 97 ? 'EXTREME' : danger.ercPct >= 90 ? 'VERY HIGH' : danger.ercPct >= 70 ? 'HIGH' : danger.ercPct >= 50 ? 'MODERATE' : 'LOW';
+    // A missing percentile is UNKNOWN (neutral), never a green LOW.
+    const pctLevel = p => (p == null || !Number.isFinite(Number(p))) ? null : p >= 90 ? 'red' : p >= 70 ? 'amber' : 'green';
+    const biLevel = pctLevel(danger.biPct);
+    const ercLevel = pctLevel(danger.ercPct);
+    const lvlColor = l => l === 'red' ? '#ef4444' : l === 'amber' ? '#f59e0b' : l === 'green' ? '#22c55e' : 'var(--text-muted)';
+    const biColor = lvlColor(biLevel);
+    const ercColor = lvlColor(ercLevel);
+    const adjective = ercLevel == null ? 'UNKNOWN' : danger.ercPct >= 97 ? 'EXTREME' : danger.ercPct >= 90 ? 'VERY HIGH' : danger.ercPct >= 70 ? 'HIGH' : danger.ercPct >= 50 ? 'MODERATE' : 'LOW';
     const cardClass = danger.ercPct >= 90 ? 'tfr' : danger.ercPct >= 70 ? 'notam-style' : '';
 
     html += `<div class="notam-card ${cardClass}">
       <div class="notam-header">
         <span class="notam-id">FIRE DANGER: ${adjective}</span>
-        <span class="notam-type ${danger.ercPct >= 90 ? 'tfr-type' : 'notam-type-tag'}">${danger.psa}</span>
+        <span class="notam-type ${danger.ercPct >= 90 ? 'tfr-type' : 'notam-type-tag'}">${_esc(danger.psa)}</span>
       </div>
       <div class="notam-body" style="font-family:var(--font-mono);font-size:11px;">
         <div style="display:flex;gap:16px;flex-wrap:wrap;">
@@ -4321,17 +5207,27 @@ function renderFireDangerCard(fires, danger, lat, lng) {
   if (fires.length > 0) {
     html += `<div class="notam-card tfr">
       <div class="notam-header">
-        <span class="notam-id">ACTIVE FIRES: ${fires.length}</span>
-        <span class="notam-type tfr-type">Live</span>
+        <span class="notam-id">ACTIVE FIRES: ${fires.length}${opts.truncated ? '+' : ''}</span>
+        <span class="notam-type tfr-type">${opts.truncated ? 'INCOMPLETE' : cachedTag ? _esc(cachedTag) : 'Live'}</span>
       </div>
       <div class="notam-body" style="font-family:var(--font-mono);font-size:11px;">
+        ${opts.truncated ? `<div style="color:var(--accent-amber);">List incomplete (server record limit) — more fires may exist. Check InciWeb / CAL FIRE.</div>` : ''}
+        ${cachedTag ? `<div style="color:var(--accent-amber);">Offline copy — perimeters may have changed since it was stored.</div>` : ''}
         ${fires.slice(0, 10).map(f =>
-          `<div style="padding:2px 0;">${f.name} &mdash; ${f.acres.toLocaleString()} ac, ${fireDistLabel(f)}` +
+          `<div style="padding:2px 0;">${_esc(f.name)} &mdash; ${f.acres.toLocaleString()} ac, ${fireDistLabel(f)}` +
           (f.contained != null ? ` (${f.contained}% cont.)` : '') + `</div>`
         ).join('')}
         ${fires.length > 10 ? `<div style="color:var(--text-muted);">+ ${fires.length - 10} more</div>` : ''}
       </div>
       <div class="notam-meta">Wildfire TFRs activate with &lt;30 min notice &bull; NIFC perimeter data</div>
+    </div>`;
+  } else if (cachedTag) {
+    html += `<div class="notam-card" style="border-color:var(--accent-amber);">
+      <div class="notam-header">
+        <span class="notam-id" style="color:var(--accent-amber);">NO FIRES IN OFFLINE COPY</span>
+        <span class="notam-type" style="background:rgba(245,158,11,0.15);color:var(--accent-amber);">${_esc(cachedTag)}</span>
+      </div>
+      <div class="notam-body">No wildland fire perimeters within ~30 nm in the stored copy. It is not a current check — verify on InciWeb / CAL FIRE before flight.</div>
     </div>`;
   } else {
     html += `<div class="notam-card" style="border-color:var(--accent-green);">
@@ -4354,6 +5250,23 @@ function renderFireDangerCard(fires, danger, lat, lng) {
   }
 }
 
+// The Part-Time National Security UAS restriction layer has no NAME field: a
+// site is named by its Facility (or Base).
+function nsRestrictionName(f, fallback) {
+  const p = (f && f.properties) || {};
+  return p.NAME || p.Facility || p.Base || fallback;
+}
+
+// Class E SURFACE area (E2, and the E3/E4 extensions — floor at the surface):
+// Part 107 §107.41 needs authorization there, like B/C/D. Class E5 (700 /
+// 1,200 ft floor, LOWER_VAL > 0) leaves the surface Class G.
+function isClassESurfaceArea(p) {
+  p = p || {};
+  const lt = String(p.LOCAL_TYPE || '').toUpperCase();
+  if (lt) return /^CLASS_E[234]$/.test(lt);
+  return p.LOWER_VAL != null && p.LOWER_VAL !== '' && Number(p.LOWER_VAL) === 0;
+}
+
 function computeAirspace(lat, lng) {
   // Compute nearest airport from dynamically fetched data
   const nearby = filterAirportsByDistance(S.nearbyAirports || [], lat, lng, 100);
@@ -4361,19 +5274,32 @@ function computeAirspace(lat, lng) {
   const nearDist = nearest ? nearest.distKm : Infinity;
   const nearNm = (nearDist * 0.539957).toFixed(1);
 
-  setText('airNearAirport', nearest ? `${nearest.icao} \u2014 ${nearest.name}` : 'None found');
-  setText('airNearDist', nearest ? `${nearNm} nm` : '--');
-  setColor('airNearDist', nearDist < 9.26 ? 'red' : nearDist < 18.52 ? 'amber' : 'green');
+  // The airport lookup failed with nothing for this area: its cells stay
+  // UNKNOWN (an FAA answer arriving later must not repaint them "None found").
+  const aptSrc = S.sectionMeta.airspace && S.sectionMeta.airspace.sources && S.sectionMeta.airspace.sources.airports;
+  const airportsUnknown = !!(aptSrc && aptSrc.status === 'error' && !_sectionHasPriorData(aptSrc));
+  if (airportsUnknown) {
+    markCellsUnknown(sectionCellsFor('airspace', 'airports'));
+  } else if (nearest) {
+    setText('airNearAirport', `${nearest.icao} \u2014 ${nearest.name}`);
+    setColor('airNearAirport', null);
+    setText('airNearDist', `${nearNm} nm`);
+    setColor('airNearDist', nearDist < 9.26 ? 'red' : nearDist < 18.52 ? 'amber' : 'green');
+  } else {
+    _noneCell('airNearAirport', 'airports', 'None found');
+    _noneCell('airNearDist', 'airports', '--', 'green');
+  }
 
   // Count nearby heliports
   const heliports = nearby.filter(a => a.type === 'heliport');
-  if (heliports.length > 0) {
+  if (airportsUnknown) {
+    // left UNKNOWN above
+  } else if (heliports.length > 0) {
     const hList = heliports.slice(0, 3).map(h => `${h.icao} (${h.distKm.toFixed(1)} km)`).join(', ');
     setText('airHeliports', `${heliports.length} nearby: ${hList}`);
     setColor('airHeliports', 'amber');
   } else {
-    setText('airHeliports', 'None within range');
-    setColor('airHeliports', 'green');
+    _noneCell('airHeliports', 'airports', 'None within range', 'green');
   }
 
   // One FAA layer's state for the cells it feeds: 'unknown' (fetch failed, no
@@ -4384,7 +5310,7 @@ function computeAirspace(lat, lng) {
     if (faaFailed) return 'unknown';
     const l = S.faaAirspace && S.faaAirspace[k];
     if (!l) return null;
-    return l._unavailable ? 'unknown' : l._truncated ? 'partial' : (l._cachedAt ? 'cached' : null);
+    return l._unavailable ? 'unknown' : l._truncated ? 'partial' : (l._cachedAt != null ? 'cached' : null);
   };
   // "None" is only an answer when the layer actually loaded. Empty + failed
   // is UNKNOWN (red); a cached copy keeps its value but says so (amber).
@@ -4407,39 +5333,55 @@ function computeAirspace(lat, lng) {
     // The FAA class-airspace fetch failed with nothing cached: do not guess
     // from the built-in airport table — the operator must update.
     markCellsUnknown(['airClass', 'airLAANC', 'airLAANCAlt']);
-  } else if (S.faaAirspace && S.faaAirspace.classAirspace && S.faaAirspace.classAirspace.features && S.faaAirspace.classAirspace.features.length > 0) {
-    // Find the most restrictive class airspace intersecting the area
-    const classPriority = { B: 1, C: 2, D: 3, E: 4 };
+  } else if (!S.faaAirspace && _areaAwaits('airspace')) {
+    // A new area whose FAA airspace has not answered yet: no airport-table
+    // guess (it would read green "Class G" while the real answer is loading).
+    ['airClass', 'airLAANC', 'airLAANCAlt'].forEach(id => { setText(id, '--'); setColor(id, null); });
+  } else if (S.faaAirspace && S.faaAirspace.classAirspace && Array.isArray(S.faaAirspace.classAirspace.features)) {
+    // Find the most restrictive class airspace intersecting the area. A Class
+    // E surface area needs authorization like B/C/D (isClassESurfaceArea);
+    // other Class E (700/1,200 ft floor) leaves the surface Class G.
+    const classPriority = { B: 1, C: 2, D: 3, ES: 4, E: 5 };
     let mostRestrictive = null;
     S.faaAirspace.classAirspace.features.forEach(f => {
-      const cls = (f.properties.CLASS || '').charAt(0);
-      const pri = classPriority[cls] || 99;
-      if (!mostRestrictive || pri < (classPriority[mostRestrictive.cls] || 99)) {
-        const upper = f.properties.UPPER_VAL ? `${f.properties.UPPER_VAL} ${f.properties.UPPER_UOM || 'MSL'}` : '';
-        const lower = f.properties.LOWER_VAL != null ? `${f.properties.LOWER_VAL} ${f.properties.LOWER_UOM || ''}` : 'Surface';
+      const p = f.properties || {};
+      const cls = (p.CLASS || '').charAt(0);
+      const rank = (cls === 'E' && isClassESurfaceArea(p)) ? 'ES' : cls;
+      const pri = classPriority[rank] || 99;
+      if (!mostRestrictive || pri < (classPriority[mostRestrictive.rank] || 99)) {
+        const upper = p.UPPER_VAL ? `${p.UPPER_VAL} ${p.UPPER_UOM || 'MSL'}` : '';
+        const lower = p.LOWER_VAL != null ? `${p.LOWER_VAL} ${p.LOWER_UOM || ''}` : 'Surface';
         mostRestrictive = {
-          cls: cls,
-          name: f.properties.IDENT || f.properties.NAME || '',
-          label: `Class ${cls} \u2014 ${f.properties.IDENT || f.properties.NAME || ''} ${lower} to ${upper}`.trim(),
-          controlled: cls === 'B' || cls === 'C' || cls === 'D',
+          cls: cls, rank: rank,
+          name: p.IDENT || p.NAME || '',
+          label: `Class ${cls}${rank === 'ES' ? ' surface area' : ''} \u2014 ${p.IDENT || p.NAME || ''} ${lower} to ${upper}`.trim(),
+          controlled: cls === 'B' || cls === 'C' || cls === 'D' || rank === 'ES',
         };
       }
     });
+    const clsSt = layerState('classAirspace');
+    const clsTag = clsSt === 'cached' ? ' (cached)' : clsSt === 'partial' ? ' (INCOMPLETE \u2014 truncated)' : '';
 
     if (mostRestrictive) {
-      setText('airClass', mostRestrictive.label);
-      setColor('airClass', mostRestrictive.controlled ? 'amber' : 'green');
+      setText('airClass', mostRestrictive.label + clsTag);
+      setColor('airClass', mostRestrictive.controlled ? 'amber' : (clsTag ? 'amber' : 'green'));
       setText('airLAANC', mostRestrictive.controlled ? 'Yes \u2014 required' : 'N/A (Class G)');
-      setColor('airLAANC', mostRestrictive.controlled ? 'amber' : 'green');
+      setColor('airLAANC', mostRestrictive.controlled ? 'amber' : (clsTag ? 'amber' : 'green'));
+    } else if (clsSt === 'partial') {
+      markCellsUnknown(['airClass', 'airLAANC']);
     } else {
-      setText('airClass', 'Class G \u2014 Uncontrolled');
-      setColor('airClass', 'green');
+      // The FAA layer answered with nothing intersecting the area: Class G.
+      setText('airClass', 'Class G \u2014 Uncontrolled' + clsTag);
+      setColor('airClass', clsTag ? 'amber' : 'green');
       setText('airLAANC', 'N/A (Class G)');
-      setColor('airLAANC', 'green');
+      setColor('airLAANC', clsTag ? 'amber' : 'green');
     }
 
     // LAANC ceiling from facility map
-    if (S.faaAirspace.laanc && S.faaAirspace.laanc.features && S.faaAirspace.laanc.features.length > 0) {
+    if (layerState('laanc') === 'unknown') {
+      // The facility-map request failed: no ceiling is known, not "400 ft".
+      markCellsUnknown(['airLAANCAlt']);
+    } else if (S.faaAirspace.laanc && S.faaAirspace.laanc.features && S.faaAirspace.laanc.features.length > 0) {
       // Find the minimum ceiling (most restrictive) in the operational area
       let minCeiling = Infinity;
       S.faaAirspace.laanc.features.forEach(f => {
@@ -4450,10 +5392,11 @@ function computeAirspace(lat, lng) {
         setText('airLAANCAlt', minCeiling === 0 ? 'No UAS operations (0 ft)' : `${minCeiling} ft AGL`);
         setColor('airLAANCAlt', minCeiling === 0 ? 'red' : minCeiling <= 100 ? 'amber' : 'green');
       } else {
-        setText('airLAANCAlt', '400 ft AGL');
+        setText('airLAANCAlt', '400 ft AGL'); setColor('airLAANCAlt', null);
       }
     } else {
       setText('airLAANCAlt', (mostRestrictive && mostRestrictive.controlled) ? 'No LAANC grid data' : '400 ft AGL');
+      setColor('airLAANCAlt', null);
     }
   } else {
     // Fallback: use hardcoded classification
@@ -4463,6 +5406,7 @@ function computeAirspace(lat, lng) {
     setText('airLAANC', airspace.controlled ? 'Yes \u2014 required' : 'N/A (Class G)');
     setColor('airLAANC', airspace.controlled ? 'amber' : 'green');
     setText('airLAANCAlt', airspace.controlled ? 'Check grid cell' : '400 ft AGL');
+    setColor('airLAANCAlt', null);
   }
 
   // Special Use Airspace from FAA data
@@ -4470,9 +5414,9 @@ function computeAirspace(lat, lng) {
     markCellsUnknown(['airMOA', 'airRestricted']);
   } else if (S.faaAirspace && S.faaAirspace.sua && S.faaAirspace.sua.features) {
     const sua = S.faaAirspace.sua.features;
-    const names = fallback => fs => fs.map(f => f.properties.NAME || fallback).join(', ');
-    showLayer('airMOA', 'sua', sua.filter(f => (f.properties.TYPE_CODE || '').startsWith('M')), names('MOA'), 'amber');
-    showLayer('airRestricted', 'sua', sua.filter(f => (f.properties.TYPE_CODE || '').startsWith('R')), names('Restricted'), 'red');
+    const names = fallback => fs => fs.map(f => (f.properties || {}).NAME || fallback).join(', ');
+    showLayer('airMOA', 'sua', sua.filter(f => ((f.properties || {}).TYPE_CODE || '').startsWith('M')), names('MOA'), 'amber');
+    showLayer('airRestricted', 'sua', sua.filter(f => ((f.properties || {}).TYPE_CODE || '').startsWith('R')), names('Restricted'), 'red');
   }
   // Prohibited areas: SUA P-types AND the dedicated Prohibited_Areas layer
   // (combineProhibitedAreas). A hit in either is shown even when the other
@@ -4481,12 +5425,12 @@ function computeAirspace(lat, lng) {
     markCellsUnknown(['airProhibited']);
   } else if (S.faaAirspace) {
     const pa = combineProhibitedAreas(S.faaAirspace.sua, S.faaAirspace.prohibited);
-    const tag = pa.cached ? ' (cached)' : '';
+    const tag = pa.truncated ? ' (INCOMPLETE — truncated)' : pa.cached ? ' (cached)' : '';
     if (pa.features.length) {
       setText('airProhibited', pa.features.map(f => (f.properties || {}).NAME || 'Prohibited').join(', ') + tag);
       setColor('airProhibited', 'red');
-    } else if (pa.unknown) {
-      setText('airProhibited', UNKNOWN_CELL_TEXT); setColor('airProhibited', 'red');
+    } else if (pa.unknown || pa.truncated) {
+      setText('airProhibited', UNKNOWN_CELL_TEXT + (pa.truncated ? ' (truncated)' : '')); setColor('airProhibited', 'red');
     } else {
       setText('airProhibited', 'None' + tag); setColor('airProhibited', pa.cached ? 'amber' : 'green');
     }
@@ -4496,14 +5440,14 @@ function computeAirspace(lat, lng) {
   if (layerState('tfrs') === 'unknown') {
     markCellsUnknown(['airTFR']);
   } else if (S.faaAirspace && S.faaAirspace.tfrs && S.faaAirspace.tfrs.features) {
-    showLayer('airTFR', 'tfrs', S.faaAirspace.tfrs.features, fs => fs.map(f => f.properties.NAME || 'TFR').join(', '), 'red');
+    showLayer('airTFR', 'tfrs', S.faaAirspace.tfrs.features, fs => fs.map(f => (f.properties || {}).NAME || 'TFR').join(', '), 'red');
   }
 
   // National Security UAS Restrictions
   if (layerState('nsRestrictions') === 'unknown') {
     markCellsUnknown(['airNSRestrict']);
   } else if (S.faaAirspace && S.faaAirspace.nsRestrictions && S.faaAirspace.nsRestrictions.features) {
-    showLayer('airNSRestrict', 'nsRestrictions', S.faaAirspace.nsRestrictions.features, fs => fs.map(f => f.properties.NAME || 'NS Restriction').join(', '), 'red');
+    showLayer('airNSRestrict', 'nsRestrictions', S.faaAirspace.nsRestrictions.features, fs => fs.map(f => nsRestrictionName(f, 'NS Restriction')).join(', '), 'red');
   }
   reapplyStaleCells();
 }
@@ -4514,9 +5458,12 @@ function computeAirspace(lat, lng) {
 async function fetchNearbyAirports(center, bounds) {
   const tok = _beginRequest('airports');
   trackFetchStart('Airports');
-  const cacheKey = typeof areaKey === 'function' ? areaKey(center.lat, center.lng) : `${center.lat.toFixed(3)}_${center.lng.toFixed(3)}`;
+  // Keyed by the queried bbox, not just the centre: a same-centre resize is a
+  // different airport search.
+  const cacheKey = _bboxCacheKey(bounds);
   const commit = elements => {
     S.nearbyAirports = _parseOverpassAirports(elements);
+    _noteSourceAnswer('airports', true);
     _setDataArea('airports', cacheKey);
     renderAirportMarkers(center.lat, center.lng);
     computeAirspace(center.lat, center.lng);
@@ -4524,23 +5471,30 @@ async function fetchNearbyAirports(center, bounds) {
   try {
     const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
     const pad = 0.8; // ~55nm buffer for airport search
-    const bbox = `${sw.lat - pad},${sw.lng - pad},${ne.lat + pad},${ne.lng + pad}`;
 
-    // Try cached first
-    if (typeof getCachedApiResponse === 'function') {
-      const cached = await getCachedApiResponse('airports', cacheKey);
-      if (!_requestCurrent(tok)) return;
-      if (cached && cached.data && cached.status !== 'expired') {
-        commit(cached.data);
-        clearDataSourceError('Airports');
-        const _aptFresh = cached.status === 'fresh';
-        markSection('airspace', _aptFresh
-          ? { source: 'airports', status: 'live', updatedAt: cached.timestamp, error: null }
-          : { source: 'airports', status: 'cached', cachedAt: cached.timestamp, error: null });
-        return;
-      }
+    // Zero-Overpass local query when installed offline OSM pack(s) cover the padded bbox.
+    const packHit = _canHaveInstalledOsmPacks(bounds, pad)
+      ? await _queryInstalledOsmPacks(bounds, pad, { needCells: false }) : null;
+    if (!_requestCurrent(tok)) return;
+    if (packHit && typeof queryOsmPackAirports === 'function') {
+      const data = queryOsmPackAirports(packHit.packs, packHit.bbox);
+      commit(data);
+      clearDataSourceError('Airports');
+      markSection('airspace', {
+        source: 'airports',
+        status: 'cached',
+        cachedAt: packHit.osmTimestampMs,
+        cachedLabel: 'OSM pack',
+        error: null,
+      });
+      return;
     }
 
+    const bbox = `${sw.lat - pad},${sw.lng - pad},${ne.lat + pad},${ne.lng + pad}`;
+
+    // Network first: a stored copy used to be served (and labeled LIVE when
+    // under 7 days old) before any request — even on UPDATE. The IndexedDB
+    // copy is now only the failure fallback below, labeled CACHED.
     const query = `[out:json][timeout:30];(`
       + `nwr["aeroway"="aerodrome"](${bbox});`
       + `nwr["aeroway"="helipad"](${bbox});`
@@ -4575,6 +5529,7 @@ async function fetchNearbyAirports(center, bounds) {
       _setDataArea('airports', cacheKey);
       renderAirportMarkers(center.lat, center.lng);
     }
+    if (!(S.nearbyAirports && S.nearbyAirports.length)) _noteSourceAnswer('airports', false);
     markSection('airspace', { source: 'airports', status: 'error', error: msg });
   } finally {
     trackFetchEnd('Airports');
@@ -4589,13 +5544,14 @@ function _parseOverpassAirports(data) {
   data.elements.forEach(el => {
     const tags = el.tags || {};
     const isHelipad = tags.aeroway === 'helipad';
-    const isAerodrome = tags.aeroway === 'aerodrome';
+    const isAerodrome = tags.aeroway === 'aerodrome' || tags.aeroway === 'airstrip';
     if (!isHelipad && !isAerodrome) return;
 
     // Get coordinates (node has lat/lon directly, way/relation uses center)
-    const lat = el.lat || el.center?.lat;
-    const lng = el.lon || el.center?.lon;
-    if (!lat || !lng) return;
+    // 0 is a valid coordinate (equator / prime meridian) — only MISSING drops.
+    const lat = el.lat != null ? el.lat : el.center?.lat;
+    const lng = el.lon != null ? el.lon : el.center?.lon;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
 
     // Deduplicate by coordinate proximity
     const coordKey = `${lat.toFixed(4)}_${lng.toFixed(4)}`;
@@ -4603,7 +5559,7 @@ function _parseOverpassAirports(data) {
     seen.add(coordKey);
 
     // Determine identifier
-    const icao = tags.icao || tags.ref || tags.faa || tags['ref:ICAO'] || '';
+    const icao = tags.icao || tags.ref || tags.faa || tags['faa:lid'] || tags['ref:ICAO'] || '';
     const name = tags.name || tags['name:en'] || (isHelipad ? 'Helipad' : 'Airfield');
 
     // Determine type
@@ -4674,7 +5630,7 @@ function renderAirportMarkers(lat, lng) {
 
     const marker = L.marker([a.lat, a.lng], { icon });
 
-    marker.bindTooltip(a.icao, {
+    marker.bindTooltip(_esc(a.icao), {
       permanent: false,
       direction: 'top',
       className: 'airport-tooltip',
@@ -4683,10 +5639,10 @@ function renderAirportMarkers(lat, lng) {
 
     marker.bindPopup(
       `<div style="font-family:var(--font-mono,monospace);font-size:12px;">` +
-      `<b style="color:${color}">${a.icao}</b> — ${a.name}<br>` +
+      `<b style="color:${color}">${_esc(a.icao)}</b> — ${_esc(a.name)}<br>` +
       `<span style="opacity:0.7">${typeLabel}</span><br>` +
       (a.elevation_ft ? `Elev: ${a.elevation_ft.toLocaleString()} ft<br>` : '') +
-      (a.municipality ? `${a.municipality}<br>` : '') +
+      (a.municipality ? `${_esc(a.municipality)}<br>` : '') +
       `<b>${distNm} nm</b> from area center</div>`
     );
 
@@ -4697,13 +5653,10 @@ function renderAirportMarkers(lat, lng) {
 // ============================================================
 // API: NWS SEVERE WEATHER ALERTS (FREE, no key, CORS-friendly)
 // ============================================================
-async function fetchNWSAlerts(lat, lng) {
-  // A response for a previous (or cleared) area must not overwrite this
-  // area's alerts: a late empty answer used to erase a current Severe warning.
-  const tok = _beginRequest('nwsAlerts');
-  trackFetchStart('NWS Alerts');
-  setStatus('alertStatus', 'loading', 'Checking...');
-  const mapAlerts = features => features.map(f => ({
+// NWS alert GeoJSON features → the app's alert records. Shared by the area
+// check (fetchNWSAlerts) and the route check (Response Time Estimate).
+function _mapNwsAlertFeatures(features) {
+  return (features || []).map(f => ({
     id: f.properties.id || f.id,
     event: f.properties.event,
     severity: f.properties.severity,
@@ -4716,6 +5669,43 @@ async function fetchNWSAlerts(lat, lng) {
     senderName: f.properties.senderName,
     geometry: f.geometry,
   }));
+}
+
+// One alert as a .notam-card. `metaExtra` (plain text) is appended to the
+// meta line — the route check uses it to say where on the route it applies.
+function _nwsAlertCardHtml(a, metaExtra) {
+  const sevColor = a.severity === 'Extreme' || a.severity === 'Severe'
+    ? 'var(--accent-red)' : a.severity === 'Moderate'
+    ? 'var(--accent-amber)' : 'var(--accent-cyan)';
+  const sevBg = a.severity === 'Extreme' || a.severity === 'Severe'
+    ? 'rgba(239,68,68,0.15)' : a.severity === 'Moderate'
+    ? 'rgba(245,158,11,0.15)' : 'rgba(6,182,212,0.15)';
+  const onset = a.onset ? new Date(a.onset).toLocaleString('en-US', { timeZone: _localTZ(), month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  const expires = a.expires ? new Date(a.expires).toLocaleString('en-US', { timeZone: _localTZ(), month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  // Show the full hazard detail (HAZARD/SOURCE/IMPACT block), not just the headline —
+  // for e.g. a Special Weather Statement the headline alone says nothing about wind/hail/flood.
+  // NWS text is plain text — escaped BEFORE the newline → <br> markup is added
+  // (real alerts contain "< 1/4 mile", which used to break the card).
+  const desc = _esc((a.description || '').substring(0, 600) + ((a.description || '').length > 600 ? '...' : '')).replace(/\n{2,}/g, '<br><br>').replace(/\n/g, ' ');
+  const instr = _esc((a.instruction || '').substring(0, 300) + ((a.instruction || '').length > 300 ? '...' : '')).replace(/\n+/g, ' ');
+
+  return `<div class="notam-card" style="border-left:3px solid ${sevColor};">
+      <div class="notam-header">
+        <span class="notam-id" style="color:${sevColor};">${_esc(a.event)}</span>
+        <span class="notam-type" style="background:${sevBg};color:${sevColor};">${_esc(a.severity)}</span>
+      </div>
+      <div class="notam-body">${a.headline ? `<b>${_esc(a.headline)}</b>` : ''}${a.headline && desc ? '<br>' : ''}${desc}${instr ? `<div style="margin-top:4px;font-style:italic;opacity:0.85;">⚠ ${instr}</div>` : ''}</div>
+      <div class="notam-meta">${onset ? `Onset: ${onset}` : ''}${expires ? ` • Expires: ${expires}` : ''}${a.senderName ? ` • ${_esc(a.senderName)}` : ''}${metaExtra ? ` • ${_esc(metaExtra)}` : ''}</div>
+    </div>`;
+}
+
+async function fetchNWSAlerts(lat, lng) {
+  // A response for a previous (or cleared) area must not overwrite this
+  // area's alerts: a late empty answer used to erase a current Severe warning.
+  const tok = _beginRequest('nwsAlerts');
+  trackFetchStart('NWS Alerts');
+  setStatus('alertStatus', 'loading', 'Checking...');
+  const mapAlerts = _mapNwsAlertFeatures;
   const k = typeof areaKey === 'function' ? areaKey(lat, lng) : `${lat.toFixed(3)}_${lng.toFixed(3)}`;
   // The check failed and no usable copy exists. This area's earlier alerts
   // stay (flagged stale by markSection) — dropping them turned a failed
@@ -4749,7 +5739,9 @@ async function fetchNWSAlerts(lat, lng) {
     const alertsSw = _swCacheStamp(res);
     const data = await res.json();
     if (!_requestCurrent(tok)) return;
-    const features = data.features || [];
+    // A 200 without a features ARRAY is a failure, never "no active alerts".
+    if (!data || !Array.isArray(data.features)) throw new Error('NWS response has no features list');
+    const features = data.features;
     if (alertsSw && heldAt() >= (alertsSw.cachedAt || 0)) {
       // Offline, and the SW's copy is no newer than what we hold: keep ours.
       failNoData();
@@ -4804,8 +5796,9 @@ async function fetchNWSAlerts(lat, lng) {
           _setDataArea('nwsAlerts', k);
           renderNWSAlertCards();
           renderNWSAlertPolygons();
+          buildLayerControl();
           const age = Date.now() - cached.timestamp;
-          const badge = cached.status === 'stale' ? 'cached' : 'expired';
+          const badge = cached.status === 'expired' ? 'expired' : 'cached';
           const label = typeof formatAge === 'function' ? 'CACHED ' + formatAge(age) : 'CACHED';
           setStatus('alertStatus', badge, label);
           markSection('alerts', { status: 'cached', cachedAt: cached.timestamp, error: _alertErrMsg });
@@ -4843,7 +5836,12 @@ function renderNWSAlertCards() {
 
   if (S.nwsAlerts.length === 0) {
     section.style.display = '';
-    if (!unverified) {
+    if (S.nwsAlertsSource === 'checking') {
+      // A new area whose alert check has not answered: neither clear nor failed.
+      list.innerHTML = `<div class="notam-card" style="border-left:3px solid var(--border);">
+      <div class="notam-header"><span class="notam-id">CHECKING ALERTS</span></div>
+      <div class="notam-body">NWS weather alerts for this area have not been checked yet.</div></div>`;
+    } else if (!unverified) {
       list.innerHTML = `<div class="notam-card" style="border-left:3px solid var(--accent-green);">
       <div class="notam-header"><span class="notam-id" style="color:var(--accent-green);">NO ACTIVE ALERTS</span>
       <span class="notam-type" style="background:rgba(34,197,94,0.15);color:var(--accent-green);">Clear</span></div>
@@ -4866,29 +5864,7 @@ function renderNWSAlertCards() {
   const staleHeader = unverified
     ? `<div class="notam-card" style="border-left:3px solid var(--accent-amber);"><div class="notam-body" style="color:var(--accent-amber);">⚠ ${staleNote}</div></div>`
     : '';
-  list.innerHTML = staleHeader + S.nwsAlerts.map(a => {
-    const sevColor = a.severity === 'Extreme' || a.severity === 'Severe'
-      ? 'var(--accent-red)' : a.severity === 'Moderate'
-      ? 'var(--accent-amber)' : 'var(--accent-cyan)';
-    const sevBg = a.severity === 'Extreme' || a.severity === 'Severe'
-      ? 'rgba(239,68,68,0.15)' : a.severity === 'Moderate'
-      ? 'rgba(245,158,11,0.15)' : 'rgba(6,182,212,0.15)';
-    const onset = a.onset ? new Date(a.onset).toLocaleString('en-US', { timeZone: _localTZ(), month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
-    const expires = a.expires ? new Date(a.expires).toLocaleString('en-US', { timeZone: _localTZ(), month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
-    // Show the full hazard detail (HAZARD/SOURCE/IMPACT block), not just the headline —
-    // for e.g. a Special Weather Statement the headline alone says nothing about wind/hail/flood.
-    const desc = ((a.description || '').substring(0, 600) + ((a.description || '').length > 600 ? '...' : '')).replace(/\n{2,}/g, '<br><br>').replace(/\n/g, ' ');
-    const instr = ((a.instruction || '').substring(0, 300) + ((a.instruction || '').length > 300 ? '...' : '')).replace(/\n+/g, ' ');
-
-    return `<div class="notam-card" style="border-left:3px solid ${sevColor};">
-      <div class="notam-header">
-        <span class="notam-id" style="color:${sevColor};">${a.event}</span>
-        <span class="notam-type" style="background:${sevBg};color:${sevColor};">${a.severity}</span>
-      </div>
-      <div class="notam-body">${a.headline ? `<b>${a.headline}</b>` : ''}${a.headline && desc ? '<br>' : ''}${desc}${instr ? `<div style="margin-top:4px;font-style:italic;opacity:0.85;">\u26a0 ${instr}</div>` : ''}</div>
-      <div class="notam-meta">${onset ? `Onset: ${onset}` : ''}${expires ? ` \u2022 Expires: ${expires}` : ''}${a.senderName ? ` \u2022 ${a.senderName}` : ''}</div>
-    </div>`;
-  }).join('');
+  list.innerHTML = staleHeader + S.nwsAlerts.map(a => _nwsAlertCardHtml(a)).join('');
 }
 
 function renderNWSAlertPolygons() {
@@ -4904,7 +5880,7 @@ function renderNWSAlertPolygons() {
     const layer = L.geoJSON(a.geometry, {
       style: { color: fillColor, weight: 2, fillColor: fillColor, fillOpacity: 0.15, dashArray: '4,4' },
     });
-    layer.bindPopup(`<b>${a.event}</b><br>${a.severity} \u2014 ${a.urgency}<br><span style="font-size:11px;">${(a.headline || '').substring(0, 200)}</span>${a.description ? `<br><span style="font-size:11px;">${a.description.substring(0, 400).replace(/\n+/g, ' ')}${a.description.length > 400 ? '...' : ''}</span>` : ''}`, { maxWidth: 320 });
+    layer.bindPopup(`<b>${_esc(a.event)}</b><br>${_esc(a.severity)} \u2014 ${_esc(a.urgency)}<br><span style="font-size:11px;">${_esc((a.headline || '').substring(0, 200))}</span>${a.description ? `<br><span style="font-size:11px;">${_esc(a.description.substring(0, 400)).replace(/\n+/g, ' ')}${a.description.length > 400 ? '...' : ''}</span>` : ''}`, { maxWidth: 320 });
     S.mapLayers.nws_alerts.addLayer(layer);
   });
 }
@@ -4985,6 +5961,9 @@ async function fetchFAAairspace(bounds) {
       if (r.status === 'fulfilled') {
         data[k] = r.value.json;
         if (r.value.sw) {
+          // An offline-fallback body is a cached copy: its cells say so
+          // ("None (cached)"), never a live green "None". 0 = age unknown.
+          data[k]._cachedAt = r.value.sw.cachedAt != null ? r.value.sw.cachedAt : 0;
           swFallback = true;
           if (r.value.sw.cachedAt != null) swCachedAt = (swCachedAt == null) ? r.value.sw.cachedAt : Math.min(swCachedAt, r.value.sw.cachedAt);
         }
@@ -5017,8 +5996,8 @@ async function fetchFAAairspace(bounds) {
 
     // Render map layers
     renderFAAairspaceLayers();
-    // Update airspace tab with live FAA data
-    computeAirspace(S.areaCenter.lat, S.areaCenter.lng);
+    // Update airspace tab with live FAA data (no area = "cache current view": nothing to classify)
+    if (S.areaCenter) computeAirspace(S.areaCenter.lat, S.areaCenter.lng);
 
     // Cache — only a COMPLETE live result. A partial one would overwrite the
     // last good copy with empties, and a SW offline fallback is already cached.
@@ -5026,7 +6005,7 @@ async function fetchFAAairspace(bounds) {
     if (!failed.length && !truncatedLayers.length && !swFallback && typeof cacheApiResponse === 'function') {
       cacheApiResponse('faa_airspace', cacheKey, data);
     }
-    if (typeof setLastDataTimestamp === 'function') setLastDataTimestamp(Date.now());
+    if (!failed.length && !swFallback && typeof setLastDataTimestamp === 'function') setLastDataTimestamp(Date.now());
     buildLayerControl();
 
     if (failed.length) {
@@ -5081,10 +6060,15 @@ async function fetchFAAairspace(bounds) {
         const cached = await getCachedApiResponse('faa_airspace', cacheKey);
         if (!_requestCurrent(tok)) return;
         if (cached && cached.data) {
-          S.faaAirspace = cached.data;
+          // Every layer is the stored copy — tag each so its cells read "(cached)".
+          S.faaAirspace = {};
+          Object.keys(cached.data).forEach(k => {
+            const l = cached.data[k];
+            S.faaAirspace[k] = (l && typeof l === 'object' && !l._unavailable) ? Object.assign({}, l, { _cachedAt: cached.timestamp }) : l;
+          });
           _setDataArea('faaAirspace', cacheKey);
           renderFAAairspaceLayers();
-          computeAirspace(S.areaCenter.lat, S.areaCenter.lng);
+          if (S.areaCenter) computeAirspace(S.areaCenter.lat, S.areaCenter.lng);
           buildLayerControl();
           const age = Date.now() - cached.timestamp;
           const label = typeof formatAge === 'function' ? 'CACHED ' + formatAge(age) : 'CACHED';
@@ -5128,7 +6112,7 @@ function renderFAAairspaceLayers() {
       const name = f.properties.NAME || f.properties.IDENT || '';
       const upper = f.properties.UPPER_VAL ? `${f.properties.UPPER_VAL} ${f.properties.UPPER_UOM || ''}` : '';
       const lower = f.properties.LOWER_VAL != null ? `${f.properties.LOWER_VAL} ${f.properties.LOWER_UOM || ''}` : 'SFC';
-      layer.bindPopup(`<b>Class ${cls}</b> — ${name}<br>${lower} to ${upper}`);
+      layer.bindPopup(`<b>Class ${_esc(cls)}</b> — ${_esc(name)}<br>${_esc(lower)} to ${_esc(upper)}`);
       S.mapLayers.faa_class_airspace.addLayer(layer);
     });
   }
@@ -5143,7 +6127,7 @@ function renderFAAairspaceLayers() {
       const layer = L.geoJSON(f, {
         style: { color: color, weight: 2, fillColor: color, fillOpacity: 0.12, dashArray: '5,5' },
       });
-      layer.bindPopup(`<b>${f.properties.NAME || 'SUA'}</b><br>Type: ${f.properties.LOCAL_TYPE || f.properties.TYPE_CODE || '--'}`);
+      layer.bindPopup(`<b>${_esc(f.properties.NAME || 'SUA')}</b><br>Type: ${_esc(f.properties.LOCAL_TYPE || f.properties.TYPE_CODE || '--')}`);
       S.mapLayers.faa_sua.addLayer(layer);
     });
   }
@@ -5156,7 +6140,7 @@ function renderFAAairspaceLayers() {
       const layer = L.geoJSON(f, {
         style: { color: '#ef4444', weight: 3, fillColor: '#ef4444', fillOpacity: 0.20, dashArray: '3,3' },
       });
-      layer.bindPopup(`<b>TFR</b> — ${f.properties.NAME || ''}<br>${f.properties.CITY || ''} ${f.properties.STATE || ''}`);
+      layer.bindPopup(`<b>TFR</b> — ${_esc(f.properties.NAME || '')}<br>${_esc(f.properties.CITY || '')} ${_esc(f.properties.STATE || '')}`);
       S.mapLayers.faa_tfr.addLayer(layer);
     });
   }
@@ -5166,13 +6150,14 @@ function renderFAAairspaceLayers() {
   else S.mapLayers.faa_laanc = typeof L.layerGroup === 'function' ? L.layerGroup() : null;
   if (S.mapLayers.faa_laanc && S.faaAirspace.laanc && S.faaAirspace.laanc.features) {
     S.faaAirspace.laanc.features.forEach(f => {
-      const ceil = f.properties.CEILING != null ? f.properties.CEILING : -1;
+      // A missing ceiling is UNKNOWN — it used to print "-1 ft AGL".
+      const ceil = f.properties.CEILING != null ? _esc(f.properties.CEILING) + ' ft AGL' : 'unknown — verify in LAANC';
       const color = laancCeilingColor(f.properties.CEILING);
       const layer = L.geoJSON(f, {
         style: { color: color, weight: 1, fillColor: color, fillOpacity: 0.15 },
       });
       const aptName = f.properties.APT1_NAME || f.properties.APT1_FAAID || '';
-      layer.bindPopup(`<b>LAANC Grid</b><br>Ceiling: ${ceil} ft AGL<br>${aptName}`);
+      layer.bindPopup(`<b>LAANC Grid</b><br>Ceiling: ${ceil}<br>${_esc(aptName)}`);
       S.mapLayers.faa_laanc.addLayer(layer);
     });
   }
@@ -5190,11 +6175,11 @@ function renderFAAairspaceLayers() {
         style: { color: '#dd1133', weight: 2, fillColor: '#dd1133', fillOpacity: 0.18, dashArray: '6,3' },
       });
       const title = p.Facility || p.Base || p.NAME || 'National Security UAS Restriction';
-      const lines = [`<b>${title}</b>`];
-      if (p.Reason) lines.push(p.Reason);
+      const lines = [`<b>${_esc(title)}</b>`];
+      if (p.Reason) lines.push(_esc(p.Reason));
       const alt = [p.Floor, p.Ceiling].filter(Boolean).join(' to ');
-      if (alt) lines.push(alt);
-      if (p.POC) lines.push(`POC: ${p.POC}`);
+      if (alt) lines.push(_esc(alt));
+      if (p.POC) lines.push(`POC: ${_esc(p.POC)}`);
       layer.bindPopup(lines.join('<br>'));
       S.mapLayers.faa_ns_restrictions.addLayer(layer);
     });
@@ -5211,7 +6196,7 @@ function renderFAAairspaceLayers() {
         style: { color: '#991b1b', weight: 2, fillColor: '#991b1b', fillOpacity: 0.20 },
       });
       const nm = p.NAME || p.LOCAL_TYPE || p.TYPE_CODE || 'Prohibited Area';
-      layer.bindPopup(`<b>Prohibited Area</b><br>${nm}`);
+      layer.bindPopup(`<b>Prohibited Area</b><br>${_esc(nm)}`);
       S.mapLayers.faa_prohibited.addLayer(layer);
     });
   }
@@ -5330,22 +6315,26 @@ function renderObstacleLayer() {
     const lng = g.coordinates[0], lat = g.coordinates[1];
     if (lat == null || lng == null) return;
     const p = f.properties || {};
-    const agl = Number(p.AGL);
+    // A missing height is unknown, not 0 ft (Number(null) === 0).
+    const num = v => (v == null || v === '') ? NaN : Number(v);
+    const agl = num(p.AGL);
+    const amsl = num(p.AMSL);
     const color = obstacleMarkerColor(agl);
     const marker = L.circleMarker([lat, lng], {
       radius: 5, color: '#000', weight: 1, fillColor: color, fillOpacity: 0.9,
       aglFt: isFinite(agl) && agl > 0 ? agl : null, // 3D view extrudes this as a cylinder
     });
-    const lines = [`<b style="color:${color}">${obstacleLabel(p)}</b>`];
+    const lines = [`<b style="color:${color}">${_esc(obstacleLabel(p))}</b>`];
     const h = [];
     if (isFinite(agl)) h.push(`${agl} ft AGL`);
-    if (isFinite(Number(p.AMSL))) h.push(`${Number(p.AMSL)} ft MSL`);
+    if (isFinite(amsl)) h.push(`${amsl} ft MSL`);
+    if (!h.length) h.push('Height unknown');
     if (h.length) lines.push(h.join(' / '));
     lines.push(`Lighting: ${obstacleLighting(p.Lighting)}`);
     if ((p.Verified || '').toString().trim().toUpperCase() === 'U') {
       lines.push('<span style="color:#f59e0b">UNVERIFIED position/height</span>');
     }
-    lines.push(`<span style="font-size:10px;opacity:0.6">FAA DOF ${p.OAS_Number || ''}</span>`);
+    lines.push(`<span style="font-size:10px;opacity:0.6">FAA DOF ${_esc(p.OAS_Number || '')}</span>`);
     marker.bindPopup(lines.join('<br>'));
     S.mapLayers.faa_obstacles.addLayer(marker);
   });
@@ -5373,9 +6362,10 @@ const PROTECTED_LAYER_LABELS = { dams: 'Dams', wilderness: 'Wilderness', nationa
 // Show the dam line (or UNKNOWN when the dam layer could not be checked).
 function _renderProtectedDamCell(data) {
   if ((data._unavailable || []).includes('dams')) { markCellsUnknown(['terrHwy']); return; }
-  if (data.dams.length > 0) {
-    setText('terrHwy', `${data.dams.length} dam${data.dams.length > 1 ? 's' : ''} within area — see map`);
-  }
+  // A loaded answer replaces an earlier UNKNOWN (red) — zero dams leaves the
+  // cell neutral rather than stuck on a failure that has since recovered.
+  setText('terrHwy', data.dams.length > 0 ? `${data.dams.length} dam${data.dams.length > 1 ? 's' : ''} within area — see map` : '--');
+  setColor('terrHwy', null);
 }
 
 async function fetchProtectedAreas(bounds) {
@@ -5720,6 +6710,8 @@ async function _fetchGeoJsonLayer(endpoint, cacheKey, url, opts) {
     // ArcGIS servers report many failures as HTTP 200 + {"error":{...}} — that is
     // an ERROR, not an empty layer, and must never be cached or rendered as data.
     if (gj && gj.error) throw new Error('ArcGIS ' + (gj.error.code || 'error') + ': ' + (gj.error.message || 'query failed'));
+    // A body with no features ARRAY is not a result either — never "none found".
+    if (!gj || !Array.isArray(gj.features)) throw new Error('response has no features list');
     return gj;
   };
   // One request (first or continuation page) under the time limit and the
@@ -5872,8 +6864,9 @@ function _syncStatusFromMeta(statusId, key) {
   if (!m) return;
   if (m.status === 'error' && m.partial) { setStatus(statusId, 'partial', 'PARTIAL'); return; }
   if (m.status === 'cached') {
+    const prefix = m.cachedLabel === 'OSM pack' ? 'OSM PACK' : 'CACHED';
     setStatus(statusId, 'cached', m.cachedAt != null && typeof formatAge === 'function'
-      ? 'CACHED ' + formatAge(Date.now() - m.cachedAt) : 'CACHED (age unknown)');
+      ? prefix + ' ' + formatAge(Date.now() - m.cachedAt) : prefix + ' (age unknown)');
     return;
   }
   const map = { live: ['live', 'LIVE'], error: ['error', 'ERROR'], never: ['', ''] };
@@ -5886,15 +6879,15 @@ function _usfsRoadPopup(p) {
   const num = _prop(p, 'ID', 'id'), name = _prop(p, 'NAME', 'name');
   const surf = _prop(p, 'SURFACE_TYPE', 'surface_type');
   const oml = _prop(p, 'OPER_MAINT_LEVEL', 'operationalmaintlevel', 'oper_maint_level');
-  return `<b style="color:#c98a3a">NFS Road ${[num, name].filter(Boolean).join(' — ') || ''}</b>`
-    + (surf ? `<br>Surface: ${surf}` : '')
-    + (oml ? `<br>Maint level: ${oml}` : '')
+  return `<b style="color:#c98a3a">NFS Road ${_esc([num, name].filter(Boolean).join(' — ') || '')}</b>`
+    + (surf ? `<br>Surface: ${_esc(surf)}` : '')
+    + (oml ? `<br>Maint level: ${_esc(oml)}` : '')
     + `<br><span style="font-size:10px;opacity:0.6">USFS National Forest System road</span>`;
 }
 function _usfsTrailPopup(p) {
   const name = _prop(p, 'TRAIL_NAME', 'name') || 'NFS Trail';
   const num = _prop(p, 'TRAIL_NO', 'trailnumber', 'id');
-  return `<b style="color:#8b5a2b">${name}</b>` + (num ? `<br>#${num}` : '')
+  return `<b style="color:#8b5a2b">${_esc(name)}</b>` + (num ? `<br>#${_esc(num)}` : '')
     + `<br><span style="font-size:10px;opacity:0.6">USFS National Forest System trail</span>`;
 }
 const MVUM_VEHICLE_FIELDS = [
@@ -5910,10 +6903,10 @@ function _mvumPopup(p) {
   const allowed = [];
   MVUM_VEHICLE_FIELDS.forEach(([f, label]) => { if (_prop(p, f) != null) allowed.push(label); });
   const season = _prop(p, 'SEASONAL', 'seasonal');
-  return `<b style="color:#e0a458">${name}</b>`
-    + (sym ? `<br>${sym}` : '')
+  return `<b style="color:#e0a458">${_esc(name)}</b>`
+    + (sym ? `<br>${_esc(sym)}` : '')
     + (allowed.length ? `<br>Open to: ${allowed.join(', ')}` : '')
-    + (season ? `<br>Seasonal: ${season}` : '')
+    + (season ? `<br>Seasonal: ${_esc(season)}` : '')
     + `<br><span style="font-size:10px;opacity:0.6">USFS MVUM — verify current designation on the official map</span>`;
 }
 function _blmGtlfStyle(p) {
@@ -5925,9 +6918,9 @@ function _blmGtlfPopup(p) {
   const name = _prop(p, 'RTE_PRMRY_NM', 'PLAN_PRMRY_NM', 'NAME', 'name') || 'BLM route';
   const dsgn = _prop(p, 'PLAN_OHV_ROUTE_DSGNTN', 'dsgntn');
   const surf = _prop(p, 'SURF_ACST_TYPE', 'surface');
-  return `<b style="color:#84cc16">${name}</b>`
-    + (dsgn ? `<br>OHV: ${dsgn}` : '')
-    + (surf ? `<br>Surface: ${surf}` : '')
+  return `<b style="color:#84cc16">${_esc(name)}</b>`
+    + (dsgn ? `<br>OHV: ${_esc(dsgn)}` : '')
+    + (surf ? `<br>Surface: ${_esc(surf)}` : '')
     + `<br><span style="font-size:10px;opacity:0.6">BLM ground transportation route</span>`;
 }
 
@@ -5964,14 +6957,18 @@ async function fetchGroundAccess(bounds) {
     if (!_requestCurrent(tok)) return;
     // A constituent that failed with no cached copy is CLEARED, not left holding
     // another area's (or an older) lines that would count toward this readout.
+    // A same-area refresh that fails keeps this area's lines (markSection
+    // flags them stale) instead of wiping them.
+    const sameArea = _dataIsForArea('groundAccess', cacheKey);
     specs.forEach((s, i) => {
       const r = results[i].status === 'fulfilled' ? results[i].value : null;
       allResults.push(r);
-      _renderVectorLayer(s.mapId, (r && r.features) || [], s.style, s.popup);
+      if ((r && r.features) || !sameArea) _renderVectorLayer(s.mapId, (r && r.features) || [], s.style, s.popup);
     });
     allResults.push(gr, gt);
     const merged = [].concat((gr && gr.features) || [], (gt && gt.features) || []);
-    _renderVectorLayer('blm_gtlf', merged, _blmGtlfStyle, _blmGtlfPopup);
+    if ((gr && gr.features && gt && gt.features) || !sameArea) _renderVectorLayer('blm_gtlf', merged, _blmGtlfStyle, _blmGtlfPopup);
+    _setDataArea('groundAccess', cacheKey);
     // Readout + freshness
     const summary = _markSectionFromResults('groundAccess', allResults, null,
       ['USFS roads', 'USFS trails', 'MVUM roads', 'MVUM trails', 'BLM roads', 'BLM trails']);
@@ -6012,10 +7009,10 @@ function _smokeStyleFor(props) {
 }
 function _smokePopup(props) {
   const p = props || {};
-  return `<b style="color:#b45309">Wildfire smoke — ${p.Density || 'Smoke'}</b>`
-    + (p.Satellite ? `<br>Satellite: ${p.Satellite}` : '')
-    + (p.Start ? `<br>Start: ${p.Start} UTC` : '')
-    + (p.End_ ? `<br>End: ${p.End_} UTC` : '')
+  return `<b style="color:#b45309">Wildfire smoke — ${_esc(p.Density || 'Smoke')}</b>`
+    + (p.Satellite ? `<br>Satellite: ${_esc(p.Satellite)}` : '')
+    + (p.Start ? `<br>Start: ${_esc(p.Start)} UTC` : '')
+    + (p.End_ ? `<br>End: ${_esc(p.End_)} UTC` : '')
     + `<br><span style="color:#f59e0b;font-size:10px;font-weight:bold;">Reduces visibility / VLOS — advisory, current-day satellite analysis</span>`;
 }
 
@@ -6025,6 +7022,7 @@ async function fetchHMSSmoke(bounds) {
   // A late answer for another area must not replace (or clear) this area's plumes.
   const tok = _beginRequest('hmsSmoke');
   const cacheKey = _bboxCacheKey(b);
+  trackFetchStart('Smoke');
   try {
     const url = _arcgisGeoJsonUrl(HMS_SMOKE_BASE, '0', b, 'Density,Satellite,Start,End_', { pad: 0.5 });
     const r = await _fetchGeoJsonLayer('hms_smoke', cacheKey, url, { signal: tok.signal });
@@ -6048,6 +7046,8 @@ async function fetchHMSSmoke(bounds) {
   } catch (e) {
     if (!_requestCurrent(tok)) return;
     recordDataSourceError('Smoke', e);
+  } finally {
+    trackFetchEnd('Smoke');
   }
 }
 
@@ -6060,15 +7060,26 @@ function _avalancheStyle(props) {
   const lvl = Number(p.danger_level) || 0;
   return { color: '#374151', weight: 1, fillColor: p.color || '#9ca3af', fillOpacity: lvl >= 1 ? 0.35 : 0.12 };
 }
+// avalanche.org sends `warning: { product: null }` for EVERY zone without a
+// warning — a truthy object — so only a warning with an actual product (or a
+// legacy non-empty string / true) counts as one in effect.
+function avalancheWarningActive(p) {
+  const w = p && p.warning;
+  if (!w) return false;
+  if (typeof w === 'string') return w.trim() !== '';
+  if (typeof w === 'object') return !!w.product;
+  return w === true;
+}
 function _avalanchePopup(props) {
   const p = props || {};
   const lvl = (p.danger_level != null && p.danger_level >= 1) ? p.danger_level : null;
   const label = lvl != null ? (AVALANCHE_DANGER_NAMES[lvl] || `Level ${lvl}`) : 'No rating / off-season';
-  return `<b>${p.name || 'Avalanche zone'}</b>`
-    + (p.center ? `<br>${p.center}` : '')
-    + `<br>Danger: <b style="color:${p.color || '#999'}">${label}</b>`
-    + (p.warning ? `<br><span style="color:#ef4444;font-weight:bold;">⚠ Avalanche warning in effect</span>` : '')
-    + (p.travel_advice ? `<br><span style="font-size:10px;opacity:0.7">${String(p.travel_advice).slice(0, 160)}</span>` : '')
+  const color = /^[#a-z0-9(),.%\s]+$/i.test(String(p.color || '')) ? p.color : '#999';
+  return `<b>${_esc(p.name || 'Avalanche zone')}</b>`
+    + (p.center ? `<br>${_esc(p.center)}` : '')
+    + `<br>Danger: <b style="color:${color}">${_esc(label)}</b>`
+    + (avalancheWarningActive(p) ? `<br><span style="color:#ef4444;font-weight:bold;">⚠ Avalanche warning in effect</span>` : '')
+    + (p.travel_advice ? `<br><span style="font-size:10px;opacity:0.7">${_esc(String(p.travel_advice).slice(0, 160))}</span>` : '')
     + `<br><span style="font-size:10px;opacity:0.6">avalanche.org — verify at the source before travel</span>`;
 }
 // True when a [lat,lng] ring's bbox overlaps the padded area bbox.
@@ -6091,15 +7102,25 @@ async function fetchAvalanche(bounds) {
   // A late answer for another area must not replace (or clear) this area's zones.
   const tok = _beginRequest('avalanche');
   const areaK = _bboxCacheKey(b);
+  trackFetchStart('Avalanche');
   try {
-    let fc = null;
+    let fc = null, cacheErr = null;
     if (online) {
-      const res = await fetch(AVALANCHE_MAPLAYER_URL, { signal: tok.signal });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      fc = await res.json();
-      if (!fc || !Array.isArray(fc.features)) throw new Error('avalanche.org response has no features list');
-      // The SW's offline copy is already cached — re-saving it would restamp it "now".
-      if (!_swCacheStamp(res) && typeof cacheApiResponse === 'function') cacheApiResponse('avalanche', 'us', fc);
+      try {
+        const res = await fetch(AVALANCHE_MAPLAYER_URL, { signal: tok.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        fc = await res.json();
+        if (!fc || !Array.isArray(fc.features)) throw new Error('avalanche.org response has no features list');
+        // The SW's offline copy is already cached — re-saving it would restamp it "now".
+        if (!_swCacheStamp(res) && typeof cacheApiResponse === 'function') cacheApiResponse('avalanche', 'us', fc);
+      } catch (netErr) {
+        // An online failure falls back to the stored copy too, not only offline.
+        if (netErr && netErr.name === 'AbortError') throw netErr;
+        const c = await _cachedFeatures('avalanche', 'us');
+        if (!c) throw netErr;
+        fc = { features: c.features };
+        cacheErr = new Error(((netErr && netErr.message) || String(netErr)) + ' — showing cached copy');
+      }
     } else {
       const c = await _cachedFeatures('avalanche', 'us');
       if (c) fc = { features: c.features };
@@ -6112,7 +7133,7 @@ async function fetchAvalanche(bounds) {
     S.avalanche = near;
     _setDataArea('avalanche', areaK);
     _renderVectorLayer('avalanche', near, _avalancheStyle, _avalanchePopup);
-    clearDataSourceError('Avalanche');
+    if (cacheErr) recordDataSourceError('Avalanche', cacheErr); else clearDataSourceError('Avalanche');
     buildLayerControl();
     if (S.currentArea) computeAssessment();
   } catch (e) {
@@ -6125,6 +7146,8 @@ async function fetchAvalanche(bounds) {
       buildLayerControl();
       if (S.currentArea) computeAssessment();
     }
+  } finally {
+    trackFetchEnd('Avalanche');
   }
 }
 
@@ -6221,12 +7244,20 @@ function _renderPublicLands(features) {
     const info = smaAgencyInfo(_prop(f.properties, 'ADMIN_AGENCY_CODE'));
     const layer = L.geoJSON(f, { style: { color: info.color, weight: 1, fillColor: info.color, fillOpacity: info.isPublic ? 0.12 : 0.22 } });
     const unit = _prop(f.properties, 'ADMIN_UNIT_NAME');
-    layer.bindPopup(`<b style="color:${info.color}">${info.label}</b>` + (unit ? `<br>${unit}` : '')
+    layer.bindPopup(`<b style="color:${info.color}">${_esc(info.label)}</b>` + (unit ? `<br>${_esc(unit)}` : '')
       + (info.isPublic ? '' : `<br><span style="color:#f59e0b;font-size:10px;font-weight:bold;">Non-public surface — verify landowner permission</span>`));
     S.mapLayers.public_lands.addLayer(layer);
     n++;
   });
   return n;
+}
+// Every polygon of a GeoJSON (Multi)Polygon as [outer, hole, …] rings in
+// [lat,lng] — unlike geoJsonOuterRings, the holes are KEPT.
+function _geoJsonPolygonsLatLng(geom) {
+  if (!geom) return [];
+  const swap = ring => ring.map(c => [c[1], c[0]]);
+  const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.type === 'MultiPolygon' ? geom.coordinates : [];
+  return (polys || []).filter(p => Array.isArray(p) && p[0] && p[0].length).map(p => p.filter(r => Array.isArray(r) && r.length).map(swap));
 }
 function computeLandStatus(features) {
   if (!Array.isArray(features) || !features.length) return null;
@@ -6236,7 +7267,8 @@ function computeLandStatus(features) {
   const publicRings = [];
   features.forEach(f => {
     if (smaIsPublic(_prop(f.properties, 'ADMIN_AGENCY_CODE'))) {
-      geoJsonOuterRings(f.geometry).forEach(r => publicRings.push(r));
+      // Holes kept: a private inholding inside a National Forest is not public.
+      _geoJsonPolygonsLatLng(f.geometry).forEach(p => publicRings.push(p));
     }
   });
   return classifyAreaPublicPrivate(aoi, publicRings, 11);
@@ -6261,16 +7293,22 @@ async function fetchPublicLands(bounds) {
       S.publicLands = r.features;
       _renderPublicLands(r.features);
       S.landStatus = computeLandStatus(r.features);
-    } else {
+      _setDataArea('publicLands', cacheKey);
+    } else if (!_dataIsForArea('publicLands', cacheKey)) {
+      // Failed with no cached copy: another area's land status must not stand
+      // in. A same-area failure keeps this area's (flagged stale by markSection).
       S.publicLands = null; S.landStatus = null;
       _renderPublicLands([]);
     }
     const summary = _markSectionFromResults('publicLands', [r], null, ['BLM surface management']);
-    if (S.landStatus && S.landStatus.sampled > 0) {
+    if (r && r.features && S.landStatus && S.landStatus.sampled > 0) {
       const pub = Math.round((1 - S.landStatus.privateFrac) * 100);
       setText('terrLandOwnership', `Public ~${pub}% · Private ~${100 - pub}%` + (summary.complete ? '' : ' (INCOMPLETE — result truncated)'));
+      setColor('terrLandOwnership', null);
     } else if (r && r.features) {
-      setText('terrLandOwnership', summary.complete ? 'No private land detected' : 'UNKNOWN — result truncated');
+      // No SMA polygons (or no sampled point) is NO DATA, not "no private land".
+      setText('terrLandOwnership', summary.complete ? 'No land-status data for area — verify ownership' : 'UNKNOWN — result truncated');
+      setColor('terrLandOwnership', 'amber');
     } else if (!getCanopyProxyBase()) {
       setText('terrLandOwnership', 'Needs data proxy (set in Config)');
     } // else: failed — markSection set the cell UNKNOWN / stale
@@ -6297,13 +7335,17 @@ async function fetchWaterFeatures(bounds) {
       _fetchGeoJsonLayer('nhd_water', 'wb_' + cacheKey, _arcgisGeoJsonUrl(base, '12', bounds, '*', { resultRecordCount: 1000 }), lopts),
     ]);
     if (!_requestCurrent(tok)) return;
-    if (typeof L !== 'undefined') {
+    // Both failed on a same-area refresh: keep this area's water on the map
+    // (markSection flags it stale) instead of wiping it.
+    const waterKeep = !(flow && flow.features) && !(wb && wb.features) && _dataIsForArea('water', cacheKey);
+    _setDataArea('water', cacheKey);
+    if (typeof L !== 'undefined' && !waterKeep) {
       if (S.mapLayers.nhd_water) S.mapLayers.nhd_water.clearLayers();
       else S.mapLayers.nhd_water = L.layerGroup();
       const popup = (p) => {
         const nm = _prop(p, 'gnis_name', 'GNIS_NAME', 'name');
         const t = _prop(p, 'fcode_description', 'FCODE_DESCRIPTION', 'ftype');
-        return `<b style="color:#3b82f6">${nm || 'Water feature'}</b>` + (t ? `<br>${t}` : '');
+        return `<b style="color:#3b82f6">${_esc(nm || 'Water feature')}</b>` + (t ? `<br>${_esc(t)}` : '');
       };
       ((flow && flow.features) || []).forEach(f => {
         if (!f.geometry) return;
@@ -6357,9 +7399,9 @@ function _renderHospitals(elements) {
       html: `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="4" fill="${color}" fill-opacity="0.92" stroke="#fff" stroke-width="1.5"/><text x="12" y="17" text-anchor="middle" fill="#fff" font-size="14" font-weight="bold" font-family="sans-serif">${glyph}</text></svg>`,
       className: '', iconSize: [sz, sz], iconAnchor: [sz / 2, sz / 2],
     });
-    const popup = `<b style="color:${color}">${name}</b>`
+    const popup = `<b style="color:${color}">${_esc(name)}</b>`
       + (isHeli ? '<br>Helicopter landing site' : (t.emergency === 'yes' ? '<br>Emergency department' : ''))
-      + (t['addr:city'] ? `<br>${t['addr:city']}` : '');
+      + (t['addr:city'] ? `<br>${_esc(t['addr:city'])}` : '');
     L.marker([lat, lng], { icon }).bindPopup(popup).addTo(S.mapLayers.hospitals);
     if (isHeli) nL++; else nH++;
   });
@@ -6380,6 +7422,28 @@ async function fetchHospitals(bounds) {
     + `);out center tags;`;
   let data = null, fromCache = false, cachedAt = null, fetchErr = null;
   try {
+    // Zero-Overpass local query when installed offline OSM pack(s) cover the padded bbox.
+    const packHit = _canHaveInstalledOsmPacks(bounds, pad)
+      ? await _queryInstalledOsmPacks(bounds, pad, { needCells: false }) : null;
+    if (!_requestCurrent(tok)) return;
+    if (packHit && typeof queryOsmPackHospitals === 'function') {
+      const packData = queryOsmPackHospitals(packHit.packs, packHit.bbox);
+      const counts = _renderHospitals(packData.elements || []);
+      _setDataArea('hospitals', cacheKey);
+      setText('terrHospitals', counts.total ? `${counts.hospitals} hospitals · ${counts.helipads} helipads` : 'None found in area');
+      clearDataSourceError('Hospitals');
+      if (typeof markSection === 'function') {
+        markSection('hospitals', {
+          status: 'cached',
+          cachedAt: packHit.osmTimestampMs,
+          cachedLabel: 'OSM pack',
+          error: null,
+        });
+      }
+      _syncStatusFromMeta('hospitalsStatus', 'hospitals');
+      buildLayerControl();
+      return;
+    }
     if ((typeof isOnline !== 'function') || isOnline()) {
       try { data = await _overpassFetch(query, { signal: tok.signal }); } catch (e) { fetchErr = e; }
     } else {
@@ -6425,11 +7489,11 @@ function _renderTrails(records) {
   if (S.mapLayers.trails) S.mapLayers.trails.clearLayers();
   else S.mapLayers.trails = L.layerGroup().addTo(S.map);
   (records || []).forEach(rec => {
-    const popup = `<b style="color:${TRAILS_COLOR}">${rec.name}</b>`
-      + `<br>${trailTypeLabel(rec.type)}`
-      + (rec.surface ? `<br>Surface: ${rec.surface}` : '')
-      + (rec.sacScale ? `<br>SAC scale: ${rec.sacScale.replace(/_/g, ' ')}` : '')
-      + `<br><span style="font-size:10px;opacity:0.6">OSM Way ${rec.id}</span>`;
+    const popup = `<b style="color:${TRAILS_COLOR}">${_esc(rec.name)}</b>`
+      + `<br>${_esc(trailTypeLabel(rec.type))}`
+      + (rec.surface ? `<br>Surface: ${_esc(rec.surface)}` : '')
+      + (rec.sacScale ? `<br>SAC scale: ${_esc(String(rec.sacScale).replace(/_/g, ' '))}` : '')
+      + `<br><span style="font-size:10px;opacity:0.6">OSM Way ${_esc(rec.id)}</span>`;
     L.polyline(rec.coords, { color: TRAILS_COLOR, weight: 2, dashArray: '5,4', opacity: 0.85 })
       .bindPopup(popup).addTo(S.mapLayers.trails);
   });
@@ -6446,6 +7510,28 @@ async function fetchTrails(bounds) {
   const query = buildTrailsOverpassQuery(bbox);
   let data = null, fromCache = false, cachedAt = null, fetchErr = null;
   try {
+    // Zero-Overpass local query when installed offline OSM pack(s) cover the padded bbox.
+    const packHit = _canHaveInstalledOsmPacks(bounds, pad)
+      ? await _queryInstalledOsmPacks(bounds, pad, { needCells: true }) : null;
+    if (!_requestCurrent(tok)) return;
+    if (packHit && typeof queryOsmPackTrails === 'function') {
+      const records = queryOsmPackTrails(packHit.cellRecords, packHit.bbox);
+      const count = _renderTrails(records);
+      _setDataArea('trails', cacheKey);
+      setText('terrTrails', count ? `${count} named trail${count === 1 ? '' : 's'} / paths` : 'None found in area');
+      clearDataSourceError('Trails');
+      if (typeof markSection === 'function') {
+        markSection('trails', {
+          status: 'cached',
+          cachedAt: packHit.osmTimestampMs,
+          cachedLabel: 'OSM pack',
+          error: null,
+        });
+      }
+      _syncStatusFromMeta('trailsStatus', 'trails');
+      buildLayerControl();
+      return;
+    }
     if ((typeof isOnline !== 'function') || isOnline()) {
       try { data = await _overpassFetch(query, { signal: tok.signal }); } catch (e) { fetchErr = e; }
     } else {
@@ -6498,7 +7584,8 @@ function _ringsBBox(ringsByCarrier) {
   ['att', 'tmobile', 'verizon'].forEach(k => {
     const rings = ringsByCarrier[k];
     if (!Array.isArray(rings)) return;
-    rings.forEach(ring => ring.forEach(pt => {
+    // An entry may be a polygon WITH holes ([outer, hole, …]): its outer ring bounds it.
+    rings.forEach(ring => (Array.isArray(ring[0] && ring[0][0]) ? ring[0] : ring).forEach(pt => {
       any = true;
       if (pt[0] < minLat) minLat = pt[0]; if (pt[0] > maxLat) maxLat = pt[0];
       if (pt[1] < minLng) minLng = pt[1]; if (pt[1] > maxLng) maxLng = pt[1];
@@ -6539,14 +7626,25 @@ async function loadCellCoverage() {
     if (gj && gj.features && gj.features.length) {
       loadedAny = true;
       _renderCellLayer(c.mapId, gj.features, c.color, c.label);
-      gj.features.forEach(f => geoJsonOuterRings(f.geometry).forEach(r => coverage[c.key].push(r)));
+      // Holes kept (cellCoverageAt tests each polygon even-odd): a coverage gap
+      // inside a carrier's polygon is NOT coverage.
+      gj.features.forEach(f => _geoJsonPolygonsLatLng(f.geometry).forEach(p => coverage[c.key].push(p)));
     }
   }
   if (loadedAny) {
     coverage.region = _ringsBBox(coverage);
     S.cellCoverage = coverage;
     if (typeof buildLayerControl === 'function') buildLayerControl();
-    if (S.areaCenter && typeof computeOpsData === 'function') computeOpsData(); // refresh cell readout
+    // Refresh the cell readout (terrCell / S.cellStatus — written by the
+    // elevation commit, not computeOpsData) and the banner's no-LTE advisory.
+    if (S.areaCenter && S.elev && Number.isFinite(S.elev.center)) {
+      const cell = cellCoverageReadout(S.areaCenter.lat, S.areaCenter.lng, S.elev.center);
+      S.cellStatus = cell;
+      setText('terrCell', cell.label);
+      setColor('terrCell', cell.level);
+      reapplyStaleCells();
+      if (S.currentArea && typeof computeAssessment === 'function') computeAssessment();
+    }
   }
   return loadedAny;
 }
@@ -6715,17 +7813,125 @@ async function _overpassFetchMirrors(query, opts) {
   throw new Error('Overpass: all mirrors failed (' + (lastErr ? lastErr.message : 'unknown') + ')');
 }
 
-async function fetchWireHazards(bounds) {
-  const tok = _beginRequest('wireHazards');
-  trackFetchStart('Wire Hazards');
-  setStatus('wireStatus', 'loading', 'Fetching...');
-  // Only the OSM-sourced categories — the utility_* layers belong to
-  // fetchUtilityWires and must survive an independent OSM refresh.
+// Draw Overpass wire ways + tower nodes into the OSM wire layers and
+// cell_towers (cleared first). ONE renderer for a live answer and the
+// IndexedDB fallback, so a cached copy is drawn, not just counted.
+function _renderOsmWireElements(elements) {
+  _clearOsmWireLayers();
+  const nodes = {};
+  elements.forEach(el => {
+    if (el.type === 'node') nodes[el.id] = [el.lat, el.lon];
+  });
+
+  const counts = {};
+  elements.forEach(el => {
+    if (el.type !== 'way') return;
+    const tags = el.tags || {};
+    let cat = null;
+    if (tags.power === 'line') cat = 'power_line';
+    else if (tags.power === 'minor_line') cat = 'power_minor_line';
+    else if (tags.power === 'cable') cat = 'power_cable';
+    else if (tags.communication === 'line' || tags.telecom === 'line' || tags.telephone === 'line') cat = 'telecom_line';
+    else if (tags.aerialway) cat = 'aerialway';
+    if (!cat) return;
+
+    const coords = (el.nodes || []).map(nid => nodes[nid]).filter(Boolean);
+    if (coords.length < 2) return;
+
+    counts[cat] = (counts[cat] || 0) + 1;
+    const info = WIRE_CATEGORIES[cat];
+    const name = wireHazardName(tags, cat);
+
+    const polyline = L.polyline(coords, { color: info.color, weight: info.weight, opacity: 0.8 })
+      .bindPopup(`<b style="color:${info.color}">${info.label}</b><br>${_esc(name)}<br><span style="font-size:10px;opacity:0.6">OSM Way ${_esc(el.id)}</span>`);
+    S.mapLayers['wire_' + cat].addLayer(polyline);
+  });
+
+  // Tower/structure node processing (comm towers, masts, chimneys, wind turbines, silos, lookouts, etc.)
+  let towerCount = 0;
+  const TOWER_TYPES = {
+    'communications_tower': 'Comm Tower',
+    'mast': 'Mast',
+    'tower': 'Tower',
+    'chimney': 'Chimney',
+    'lighthouse': 'Lighthouse',
+    'water_tower': 'Water Tower',
+    'wind_turbine': 'Wind Turbine',
+    'antenna': 'Antenna',
+    'silo': 'Silo',
+    'storage_tank': 'Storage Tank',
+    'crane': 'Crane',
+    'flare': 'Flare Stack',
+    'beacon': 'Beacon',
+    'monitoring_station': 'Monitoring Station',
+    'lookout': 'Fire Lookout',
+    'fire_lookout': 'Fire Lookout',
+    'power_tower': 'Power Tower',
+  };
+  elements.forEach(el => {
+    if (el.type !== 'node') return;
+    const tags = el.tags || {};
+    const mm = tags['man_made'];
+    const isWindGen = tags.power === 'generator' && tags['generator:source'] === 'wind';
+    const isPowerTower = tags.power === 'tower';
+    const isFireLookout = tags.building === 'fire_lookout';
+    const label = TOWER_TYPES[mm]
+      || (isWindGen ? 'Wind Turbine' : null)
+      || (isPowerTower ? 'Power Tower' : null)
+      || (isFireLookout ? 'Fire Lookout' : null)
+      || (tags['tower:type'] === 'communication' ? 'Comm Tower' : null)
+      || (tags['tower:type'] === 'observation' ? 'Observation Tower' : null);
+    if (!label) return;
+    towerCount++;
+    const parsedH = osmTowerHeightFt(tags);
+    const heightFt = parsedH ? parsedH.heightFt : null;
+    const heightLabel = heightFt ? heightFt + "'" : '';
+
+    // FAA sectional-style tower icon: solid inverted triangle with dot on top
+    const color = '#00CCFF';
+    const sz = 28;
+    const svgIcon = `<svg width="${sz}" height="${sz}" viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg" style="filter:drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000);">`
+      + `<line x1="14" y1="4" x2="14" y2="22" stroke="${color}" stroke-width="1.5"/>`
+      + `<circle cx="14" cy="4" r="2.5" fill="${color}"/>`
+      + `<line x1="8" y1="12" x2="14" y2="8" stroke="${color}" stroke-width="1"/>`
+      + `<line x1="20" y1="12" x2="14" y2="8" stroke="${color}" stroke-width="1"/>`
+      + `<line x1="6" y1="18" x2="14" y2="13" stroke="${color}" stroke-width="1"/>`
+      + `<line x1="22" y1="18" x2="14" y2="13" stroke="${color}" stroke-width="1"/>`
+      + (heightLabel ? `<text x="14" y="27" text-anchor="middle" fill="${color}" font-family="sans-serif" font-size="7" font-weight="bold">${heightLabel}</text>` : '')
+      + `</svg>`;
+
+    const icon = L.divIcon({ html: svgIcon, className: '', iconSize: [sz, sz], iconAnchor: [sz / 2, sz / 2] });
+    const popupParts = [`<b style="color:${color}">${label}</b>`];
+    if (tags.name) popupParts.push(_esc(tags.name));
+    if (heightFt) popupParts.push(`Height: ${heightFt} ft (${_esc(parsedH.raw)})`);
+    else popupParts.push(`<span style="opacity:0.6">Height not in OSM</span>`);
+    if (tags.operator) popupParts.push(`Operator: ${_esc(tags.operator)}`);
+    popupParts.push(`<span style="font-size:10px;opacity:0.6">OSM Node ${_esc(el.id)}</span>`);
+
+    L.marker([el.lat, el.lon], { icon, aglFt: heightFt || null, cylColor: color })
+      .bindPopup(popupParts.join('<br>'))
+      .addTo(S.mapLayers.cell_towers);
+  });
+  return { counts, towerCount };
+}
+// Clear/create only the OSM-sourced categories — the utility_* layers belong
+// to fetchUtilityWires and must survive an independent OSM refresh.
+function _clearOsmWireLayers() {
   Object.keys(WIRE_CATEGORIES).filter(k => WIRE_CATEGORIES[k].src === 'osm').forEach(k => {
     const lid = 'wire_' + k;
     if (S.mapLayers[lid]) { S.mapLayers[lid].clearLayers(); }
     else { S.mapLayers[lid] = L.layerGroup().addTo(S.map); }
   });
+  if (!S.mapLayers.cell_towers) S.mapLayers.cell_towers = L.layerGroup().addTo(S.map);
+  else S.mapLayers.cell_towers.clearLayers();
+}
+
+async function fetchWireHazards(bounds) {
+  const tok = _beginRequest('wireHazards');
+  trackFetchStart('Wire Hazards');
+  setStatus('wireStatus', 'loading', 'Fetching...');
+  // Layers are redrawn by _renderOsmWireElements only once data (live or
+  // cached) is in hand — a same-area failure keeps this area's wires.
 
   const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
   const pad = 0.015;
@@ -6755,96 +7961,42 @@ async function fetchWireHazards(bounds) {
     : `${((sw.lat + ne.lat) / 2).toFixed(3)}_${((sw.lng + ne.lng) / 2).toFixed(3)}`;
 
   try {
+    // Zero-Overpass local query when installed offline OSM pack(s) cover the padded bbox.
+    const packHit = _canHaveInstalledOsmPacks(bounds, pad)
+      ? await _queryInstalledOsmPacks(bounds, pad, { needCells: true }) : null;
+    if (!_requestCurrent(tok)) return;
+    if (packHit && typeof queryOsmPackWires === 'function') {
+      const data = queryOsmPackWires(packHit.cellRecords, packHit.bbox, packHit.osmTimestamp);
+      const { counts, towerCount } = _renderOsmWireElements(data.elements || []);
+      S.towerCount = towerCount;
+      S.wireHazardCounts = counts;
+      _setDataArea('wireHazards', wireKey);
+      _noteSourceAnswer('wire', true);
+      const total = Object.values(counts).reduce((a, b) => a + b, 0);
+      updateWireDisplay(counts, towerCount);
+      buildLayerControl();
+      const asOf = packHit.osmTimestampMs != null ? new Date(packHit.osmTimestampMs).toISOString().slice(0, 10) : '';
+      setStatus('wireStatus', 'cached', `${total + towerCount} FEAT · OSM PACK${asOf ? ' ' + asOf : ''}`);
+      clearDataSourceError('Wire Hazards');
+      markSection('obstacles', {
+        source: 'wire',
+        status: 'cached',
+        cachedAt: packHit.osmTimestampMs,
+        cachedLabel: 'OSM pack',
+        error: null,
+      });
+      return;
+    }
+
     const data = await _overpassFetch(query, { signal: tok.signal });
     // A newer area/refresh owns the wire layers now — don't draw into them.
     if (!_requestCurrent(tok)) return;
-    const elements = data.elements || [];
-
-    const nodes = {};
-    elements.forEach(el => {
-      if (el.type === 'node') nodes[el.id] = [el.lat, el.lon];
-    });
-
-    const counts = {};
-    elements.forEach(el => {
-      if (el.type !== 'way') return;
-      const tags = el.tags || {};
-      let cat = null;
-      if (tags.power === 'line') cat = 'power_line';
-      else if (tags.power === 'minor_line') cat = 'power_minor_line';
-      else if (tags.power === 'cable') cat = 'power_cable';
-      else if (tags.communication === 'line' || tags.telecom === 'line' || tags.telephone === 'line') cat = 'telecom_line';
-      else if (tags.aerialway) cat = 'aerialway';
-      if (!cat) return;
-
-      const coords = (el.nodes || []).map(nid => nodes[nid]).filter(Boolean);
-      if (coords.length < 2) return;
-
-      counts[cat] = (counts[cat] || 0) + 1;
-      const info = WIRE_CATEGORIES[cat];
-      const name = wireHazardName(tags, cat);
-
-      const polyline = L.polyline(coords, { color: info.color, weight: info.weight, opacity: 0.8 })
-        .bindPopup(`<b style="color:${info.color}">${info.label}</b><br>${name}<br><span style="font-size:10px;opacity:0.6">OSM Way ${el.id}</span>`);
-      S.mapLayers['wire_' + cat].addLayer(polyline);
-    });
-
-    // Tower/structure node processing (comm towers, masts, chimneys, wind turbines, etc.)
-    if (!S.mapLayers.cell_towers) S.mapLayers.cell_towers = L.layerGroup().addTo(S.map);
-    else S.mapLayers.cell_towers.clearLayers();
-    let towerCount = 0;
-    const TOWER_TYPES = {
-      'communications_tower': 'Comm Tower',
-      'mast': 'Mast',
-      'tower': 'Tower',
-      'chimney': 'Chimney',
-      'lighthouse': 'Lighthouse',
-      'water_tower': 'Water Tower',
-      'wind_turbine': 'Wind Turbine',
-      'antenna': 'Antenna',
-    };
-    elements.forEach(el => {
-      if (el.type !== 'node') return;
-      const tags = el.tags || {};
-      const mm = tags['man_made'];
-      const isTower = TOWER_TYPES[mm] || tags['tower:type'] === 'communication';
-      if (!isTower) return;
-      towerCount++;
-
-      const label = TOWER_TYPES[mm] || 'Comm Tower';
-      const parsedH = osmTowerHeightFt(tags);
-      const heightFt = parsedH ? parsedH.heightFt : null;
-      const heightLabel = heightFt ? heightFt + "'" : '';
-
-      // FAA sectional-style tower icon: solid inverted triangle with dot on top
-      const color = '#00CCFF';
-      const sz = 28;
-      const svgIcon = `<svg width="${sz}" height="${sz}" viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg" style="filter:drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000);">`
-        + `<line x1="14" y1="4" x2="14" y2="22" stroke="${color}" stroke-width="1.5"/>`
-        + `<circle cx="14" cy="4" r="2.5" fill="${color}"/>`
-        + `<line x1="8" y1="12" x2="14" y2="8" stroke="${color}" stroke-width="1"/>`
-        + `<line x1="20" y1="12" x2="14" y2="8" stroke="${color}" stroke-width="1"/>`
-        + `<line x1="6" y1="18" x2="14" y2="13" stroke="${color}" stroke-width="1"/>`
-        + `<line x1="22" y1="18" x2="14" y2="13" stroke="${color}" stroke-width="1"/>`
-        + (heightLabel ? `<text x="14" y="27" text-anchor="middle" fill="${color}" font-family="sans-serif" font-size="7" font-weight="bold">${heightLabel}</text>` : '')
-        + `</svg>`;
-
-      const icon = L.divIcon({ html: svgIcon, className: '', iconSize: [sz, sz], iconAnchor: [sz / 2, sz / 2] });
-      const popupParts = [`<b style="color:${color}">${label}</b>`];
-      if (tags.name) popupParts.push(tags.name);
-      if (heightFt) popupParts.push(`Height: ${heightFt} ft (${parsedH.raw})`);
-      else popupParts.push(`<span style="opacity:0.6">Height not in OSM</span>`);
-      if (tags.operator) popupParts.push(`Operator: ${tags.operator}`);
-      popupParts.push(`<span style="font-size:10px;opacity:0.6">OSM Node ${el.id}</span>`);
-
-      L.marker([el.lat, el.lon], { icon, aglFt: heightFt || null, cylColor: color })
-        .bindPopup(popupParts.join('<br>'))
-        .addTo(S.mapLayers.cell_towers);
-    });
+    const { counts, towerCount } = _renderOsmWireElements(data.elements || []);
     S.towerCount = towerCount;
 
     S.wireHazardCounts = counts;
     _setDataArea('wireHazards', wireKey);
+    _noteSourceAnswer('wire', true);
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
     updateWireDisplay(counts, towerCount);
     buildLayerControl();
@@ -6870,6 +8022,7 @@ async function fetchWireHazards(bounds) {
     console.error('Wire hazard fetch error:', err);
     recordDataSourceError('Wire Hazards', err);
     const _wireErrMsg = err && err.message ? err.message : String(err);
+    if (!_dataIsForArea('wireHazards', wireKey)) _noteSourceAnswer('wire', false);
     markSection('obstacles', { source: 'wire', status: 'error', error: _wireErrMsg });
     // Try cached overpass data
     if (typeof getCachedApiResponse === 'function') {
@@ -6880,29 +8033,18 @@ async function fetchWireHazards(bounds) {
         const cached = await getCachedApiResponse('overpass', k);
         if (!_requestCurrent(tok)) return;
         if (cached && cached.data && cached.data.elements) {
-          const elements = cached.data.elements;
-          const nodes = {};
-          elements.forEach(el => { if (el.type === 'node') nodes[el.id] = [el.lat, el.lon]; });
-          const counts = {};
-          elements.forEach(el => {
-            if (el.type !== 'way') return;
-            const tags = el.tags || {};
-            let cat = null;
-            if (tags.power === 'line') cat = 'power_line';
-            else if (tags.power === 'minor_line') cat = 'power_minor_line';
-            else if (tags.power === 'cable') cat = 'power_cable';
-            else if (tags.communication === 'line' || tags.telecom === 'line' || tags.telephone === 'line') cat = 'telecom_line';
-            else if (tags.aerialway) cat = 'aerialway';
-            if (cat) counts[cat] = (counts[cat] || 0) + 1;
-          });
+          const { counts, towerCount } = _renderOsmWireElements(cached.data.elements);
+          S.towerCount = towerCount;
           S.wireHazardCounts = counts;
           _setDataArea('wireHazards', wireKey);
+          _noteSourceAnswer('wire', true);
           const total = Object.values(counts).reduce((a, b) => a + b, 0);
-          updateWireDisplay(counts, 0);
+          updateWireDisplay(counts, towerCount);
+          buildLayerControl();
           const age = Date.now() - cached.timestamp;
-          const badge = cached.status === 'stale' ? 'cached' : 'expired';
+          const badge = cached.status === 'expired' ? 'expired' : 'cached';
           const label = typeof formatAge === 'function' ? 'CACHED ' + formatAge(age) : 'CACHED';
-          setStatus('wireStatus', badge, `${total} FEAT ${label}`);
+          setStatus('wireStatus', badge, `${total + towerCount} FEAT ${label}`);
           markSection('obstacles', { source: 'wire', status: 'cached', cachedAt: cached.timestamp, error: _wireErrMsg });
         } else {
           setStatus('wireStatus', 'error', 'ERROR');
@@ -6914,11 +8056,13 @@ async function fetchWireHazards(bounds) {
     } else {
       setStatus('wireStatus', 'error', 'ERROR');
     }
-    // The layers were cleared up front; drop another area's counts too so
-    // the mission log / exports never report them for this area.
+    // Failed with no cached copy: another area's wires/towers must not stay on
+    // the map, and its counts must not reach the mission log / exports.
     if (!_dataIsForArea('wireHazards', wireKey)) {
+      _clearOsmWireLayers();
       S.wireHazardCounts = {}; S.towerCount = 0;
       _setDataArea('wireHazards', wireKey);
+      buildLayerControl();
     }
   } finally {
     trackFetchEnd('Wire Hazards');
@@ -6926,93 +8070,966 @@ async function fetchWireHazards(bounds) {
 }
 
 // ============================================================
-// API: CA UTILITY CIRCUITS — PG&E GRIP feeders + CEC transmission (FREE, no key)
+// OFFLINE OSM DATA PACKS (US) — LOCAL QUERYING, EXTRA LAYERS & CONFIG UI
+// Data © OpenStreetMap contributors (ODbL 1.0) · Built weekly from Geofabrik extracts
+// ============================================================
+const OSM_POPUP_ATTRIB = '<span style="font-size:10px;opacity:0.6">\u00A9 OpenStreetMap contributors</span>';
+const OSM_POLES_MAX_POINTS = 2500;
+
+function _osmPackManifestUrls() {
+  if (Array.isArray(S._osmManifestUrls) && S._osmManifestUrls.length) return S._osmManifestUrls;
+  return (typeof OSM_PACK_MANIFEST_URLS !== 'undefined' && Array.isArray(OSM_PACK_MANIFEST_URLS))
+    ? OSM_PACK_MANIFEST_URLS : [];
+}
+
+function _invalidateOsmPacksCache() {
+  S._osmPacks = null;
+}
+
+async function _loadInstalledOsmPacks(force) {
+  if (!force && Array.isArray(S._osmPacks)) return S._osmPacks;
+  if (typeof getOsmPacks !== 'function') return [];
+  try {
+    const list = await getOsmPacks();
+    S._osmPacks = Array.isArray(list) ? list : [];
+    return S._osmPacks;
+  } catch (_) {
+    return [];
+  }
+}
+
+function _boundsToPaddedBbox(bounds, padDeg) {
+  const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
+  const pad = padDeg || 0;
+  return {
+    west: sw.lng - pad,
+    south: sw.lat - pad,
+    east: ne.lng + pad,
+    north: ne.lat + pad,
+  };
+}
+
+// Synchronous fast-path guard so Overpass calls begin without an extra microtask
+// when offline pack storage isn't loaded or known installed packs do not cover bounds.
+function _canHaveInstalledOsmPacks(bounds, padDeg) {
+  if (typeof getOsmPacks !== 'function') return false;
+  if (Array.isArray(S._osmPacks)) {
+    if (!S._osmPacks.length) return false;
+    if (bounds && typeof bounds.getSouthWest === 'function' && typeof osmPacksFullyCoverBbox === 'function') {
+      return osmPacksFullyCoverBbox(S._osmPacks, _boundsToPaddedBbox(bounds, padDeg || 0));
+    }
+  }
+  return true;
+}
+
+// Check whether installed offline OSM pack(s) cover `bounds` (+ `padDeg`).
+// When `opts.requireFullCoverage !== false`, all 4 corners + center must fall
+// inside the union of installed packs so cross-border areas seamlessly fall back
+// to Overpass. When `opts.needCells !== false`, reads only the intersecting cells.
+async function _queryInstalledOsmPacks(bounds, padDeg, opts) {
+  opts = opts || {};
+  if (!bounds || typeof bounds.getSouthWest !== 'function') return null;
+  const packs = await _loadInstalledOsmPacks(false);
+  if (!packs.length) return null;
+  if (typeof osmPacksCoveringBbox !== 'function') return null;
+  const bbox = _boundsToPaddedBbox(bounds, padDeg || 0);
+  if (opts.requireFullCoverage !== false) {
+    if (typeof osmPacksFullyCoverBbox !== 'function' || !osmPacksFullyCoverBbox(packs, bbox)) return null;
+  }
+  const covering = osmPacksCoveringBbox(packs, bbox);
+  if (!covering.length) return null;
+
+  let oldestMs = null, oldestIso = null;
+  covering.forEach(p => {
+    const ms = p && p.osmTimestamp ? Date.parse(p.osmTimestamp) : NaN;
+    if (Number.isFinite(ms) && (oldestMs == null || ms < oldestMs)) {
+      oldestMs = ms;
+      oldestIso = p.osmTimestamp;
+    }
+  });
+
+  let cellRecords = [];
+  if (opts.needCells !== false) {
+    if (typeof osmPackCellKeysForBbox !== 'function' || typeof getOsmPackCells !== 'function') return null;
+    const defaultDeg = (typeof OSM_PACK_CELL_DEG !== 'undefined') ? OSM_PACK_CELL_DEG : 0.25;
+    const batches = await Promise.all(covering.map(p => {
+      const keys = osmPackCellKeysForBbox(bbox, p.cellDeg || defaultDeg);
+      return getOsmPackCells(p.id, keys).catch(() => []);
+    }));
+    batches.forEach(arr => {
+      if (Array.isArray(arr)) arr.forEach(rec => { if (rec) cellRecords.push(rec); });
+    });
+  }
+
+  return {
+    packs: covering,
+    bbox,
+    cellRecords,
+    osmTimestamp: oldestIso,
+    osmTimestampMs: oldestMs,
+    packIds: covering.map(p => p.id),
+  };
+}
+
+function _osmDecodedCoords(val) {
+  if (!Array.isArray(val) || !val.length) return null;
+  if (Array.isArray(val[0])) return val;
+  if (typeof val[0] === 'number' && typeof decodeOsmDeltaCoords === 'function') {
+    const dec = decodeOsmDeltaCoords(val);
+    return dec && dec.length ? dec : null;
+  }
+  return null;
+}
+
+function _osmElevFt(ele) {
+  if (ele == null || ele === '') return null;
+  const s = String(ele).trim();
+  const n = parseFloat(s);
+  if (!Number.isFinite(n)) return null;
+  if (/ft|feet|'/i.test(s)) return Math.round(n);
+  return Math.round(n * 3.28084);
+}
+
+function _formatOsmVoltage(v) {
+  if (v == null || v === '') return '';
+  return String(v).split(/[;,]/).map(part => {
+    const t = part.trim();
+    if (/^\d+$/.test(t)) {
+      const volts = parseInt(t, 10);
+      if (volts >= 1000) return `${(volts / 1000).toFixed(volts % 1000 === 0 ? 0 : 1)} kV`;
+      return `${volts} V`;
+    }
+    return t;
+  }).filter(Boolean).join(' / ');
+}
+
+function _osmBadgeIcon(color, glyph, sz) {
+  if (typeof L === 'undefined' || typeof L.divIcon !== 'function') return undefined;
+  const s = sz || 20;
+  return L.divIcon({
+    html: `<svg width="${s}" height="${s}" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="5" fill="${color}" fill-opacity="0.9" stroke="#0a0e14" stroke-width="1.6"/><text x="12" y="16" text-anchor="middle" fill="#0a0e14" font-size="12" font-weight="700" font-family="sans-serif">${glyph}</text></svg>`,
+    className: '',
+    iconSize: [s, s],
+    iconAnchor: [s / 2, s / 2],
+  });
+}
+
+function _osmPeakIcon(color, sz) {
+  if (typeof L === 'undefined' || typeof L.divIcon !== 'function') return undefined;
+  const s = sz || 18;
+  return L.divIcon({
+    html: `<svg width="${s}" height="${s}" viewBox="0 0 24 24"><polygon points="12,3 22,20 2,20" fill="${color}" fill-opacity="0.92" stroke="#0a0e14" stroke-width="1.8"/></svg>`,
+    className: '',
+    iconSize: [s, s],
+    iconAnchor: [s / 2, s / 2],
+  });
+}
+
+function _ensureOsmExtraLayer(id, defaultOn) {
+  if (S.mapLayers[id]) {
+    if (S.mapLayers[id].clearLayers) S.mapLayers[id].clearLayers();
+    return S.mapLayers[id];
+  }
+  const grp = L.layerGroup();
+  S.mapLayers[id] = grp;
+  if (defaultOn && S.map) {
+    if (typeof S.map.addLayer === 'function') S.map.addLayer(grp);
+    else if (typeof grp.addTo === 'function') grp.addTo(S.map);
+  }
+  return grp;
+}
+
+function _renderOsmExtraLayers(cellRecords, bbox) {
+  if (typeof L === 'undefined' || typeof queryOsmPackExtraLayer !== 'function') return {};
+  const meta = (typeof OSM_EXTRA_LAYERS !== 'undefined') ? OSM_EXTRA_LAYERS : {};
+  const extraMeta = {};
+  const defOn = id => (meta[id] ? meta[id].defaultOn !== false : true);
+  const colOf = (id, fallback) => (meta[id] && meta[id].color) || fallback;
+  const makeMarker = (lat, lng, icon) => (icon ? L.marker([lat, lng], { icon }) : L.marker([lat, lng]));
+
+  // 1. osm_poles — lightweight circleMarker, default OFF, cap 2500 pts
+  {
+    const id = 'osm_poles';
+    const color = colOf(id, '#fde047');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'poles', bbox, { maxPoints: OSM_POLES_MAX_POINTS }) || { points: [], total: 0, truncated: false };
+    const pts = res.points || [];
+    extraMeta[id] = { total: res.total || pts.length, shown: pts.length, truncated: !!res.truncated };
+    const capNote = res.truncated
+      ? `<br><span style="opacity:0.75">Showing ${pts.length.toLocaleString()} of ${(res.total || pts.length).toLocaleString()} poles in area</span>` : '';
+    const popup = `<b style="color:${color}">Utility Pole</b>${capNote}<br>${OSM_POPUP_ATTRIB}`;
+    pts.forEach(pt => {
+      if (!Array.isArray(pt) || pt.length < 2) return;
+      const m = (typeof L.circleMarker === 'function')
+        ? L.circleMarker([pt[0], pt[1]], { radius: 2.5, color, fillColor: color, fillOpacity: 0.85, weight: 1 })
+        : L.marker([pt[0], pt[1]]);
+      m.bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 2. osm_substations — substations & power plants
+  {
+    const id = 'osm_substations';
+    const color = colOf(id, '#fb923c');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'substations', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const icon = _osmBadgeIcon(color, 'S', 20);
+    items.forEach(it => {
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const kind = it.k === 'plant' ? 'Power Plant' : 'Substation';
+      const title = it.n || kind;
+      const vFmt = _formatOsmVoltage(it.v);
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(kind)}` : '')
+        + (vFmt ? `<br>Voltage: ${_esc(vFmt)}` : '')
+        + (it.op ? `<br>Operator: ${_esc(it.op)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      makeMarker(it.lat, it.lng, icon).bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 3. osm_aviation_sports — paragliding, RC model airfields, parachuting, airstrips, runways
+  {
+    const id = 'osm_aviation_sports';
+    const color = colOf(id, '#38bdf8');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'aviation_sports', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_LABELS = {
+      free_flying: 'Paragliding / Free Flying',
+      paragliding: 'Paragliding / Free Flying',
+      model_aerodrome: 'RC Model Airfield',
+      parachuting: 'Parachuting Dropzone',
+      airstrip: 'Airstrip',
+      runway: 'Runway',
+    };
+    const icon = _osmBadgeIcon(color, 'A', 20);
+    items.forEach(it => {
+      const kindLabel = KIND_LABELS[it.k] || (it.k ? String(it.k).replace(/_/g, ' ') : 'Aviation Sport Site');
+      const title = it.n || kindLabel;
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + `<br>${_esc(kindLabel)}${it.site ? ' (' + _esc(it.site) + ')' : ''}`
+        + `<br><span style="color:var(--accent-amber,#f59e0b)">Low-altitude aviation activity</span>`
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      const lineCoords = _osmDecodedCoords(it.coords || it.g);
+      if (lineCoords && lineCoords.length >= 2) {
+        L.polyline(lineCoords, { color, weight: 3, opacity: 0.9 }).bindPopup(popup).addTo(grp);
+      }
+      if (Number.isFinite(it.lat) && Number.isFinite(it.lng)) {
+        makeMarker(it.lat, it.lng, icon).bindPopup(popup).addTo(grp);
+      }
+    });
+  }
+
+  // 4. osm_emergency_stations — fire, police, ranger, mountain rescue
+  {
+    const id = 'osm_emergency_stations';
+    const color = colOf(id, '#f87171');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'emergency_stations', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_META = {
+      fire_station: ['Fire Station', 'F'],
+      police: ['Police Station', 'P'],
+      ranger_station: ['Ranger Station', 'R'],
+      mountain_rescue: ['Mountain Rescue / SAR', 'S'],
+    };
+    items.forEach(it => {
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const km = KIND_META[it.k] || [it.k ? String(it.k).replace(/_/g, ' ') : 'Emergency Station', 'E'];
+      const title = it.n || km[0];
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(km[0])}` : '')
+        + (it.op ? `<br>Operator: ${_esc(it.op)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      makeMarker(it.lat, it.lng, _osmBadgeIcon(color, km[1], 20)).bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 5. osm_sensitive_sites — schools, prisons, stadiums, military (Part 107)
+  {
+    const id = 'osm_sensitive_sites';
+    const color = colOf(id, '#c084fc');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'sensitive_sites', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_LABELS = {
+      school: 'School',
+      prison: 'Correctional Facility / Prison',
+      stadium: 'Stadium',
+      military: 'Military Area',
+    };
+    const icon = _osmBadgeIcon(color, '!', 20);
+    items.forEach(it => {
+      const kindLabel = KIND_LABELS[it.k] || (it.k ? String(it.k).replace(/_/g, ' ') : 'Sensitive Site');
+      const title = it.n || kindLabel;
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + `<br>Part 107 / Sensitive Site \u00B7 ${_esc(kindLabel)}`
+        + `<br><span style="color:var(--accent-amber,#f59e0b)">Verify operations over people / local restrictions</span>`
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      const poly = _osmDecodedCoords(it.polygon || it.ring || it.p);
+      if (poly && poly.length >= 3 && typeof L.polygon === 'function') {
+        L.polygon(poly, { color, weight: 2, fillColor: color, fillOpacity: 0.22, opacity: 0.85 })
+          .bindPopup(popup).addTo(grp);
+      } else if (Number.isFinite(it.lat) && Number.isFinite(it.lng)) {
+        makeMarker(it.lat, it.lng, icon).bindPopup(popup).addTo(grp);
+      }
+    });
+  }
+
+  // 6. osm_unnamed_tracks — dashed backcountry polylines, default OFF
+  {
+    const id = 'osm_unnamed_tracks';
+    const color = colOf(id, '#f9a8d4');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'unnamed_tracks', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const TYPE_LABELS = { track: 'Unnamed Track', path: 'Unnamed Path', bridleway: 'Unnamed Bridleway' };
+    items.forEach(it => {
+      const coords = _osmDecodedCoords(it.coords || it.g);
+      if (!coords || coords.length < 2) return;
+      const label = TYPE_LABELS[it.t] || (it.t ? 'Unnamed ' + String(it.t) : 'Unnamed Track');
+      const popup = `<b style="color:${color}">${_esc(label)}</b>`
+        + (it.sf ? `<br>Surface: ${_esc(it.sf)}` : '')
+        + (it.tt ? `<br>Track grade: ${_esc(it.tt)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      L.polyline(coords, { color, weight: 1.5, dashArray: '3,5', opacity: 0.78 })
+        .bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 7. osm_barriers — gates, lift gates, chains, bollards, cattle grids, fords, mountain passes
+  {
+    const id = 'osm_barriers';
+    const color = colOf(id, '#facc15');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'barriers', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_META = {
+      gate: ['Gate', 'G'],
+      lift_gate: ['Lift Gate', 'G'],
+      chain: ['Chain Barrier', 'X'],
+      bollard: ['Bollard', 'B'],
+      cattle_grid: ['Cattle Grid', 'C'],
+      ford: ['Stream Ford', 'F'],
+      mountain_pass: ['Mountain Pass', 'P'],
+    };
+    items.forEach(it => {
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const km = KIND_META[it.k] || [it.k ? String(it.k).replace(/_/g, ' ') : 'Barrier', 'G'];
+      const title = it.n ? `${it.n} (${km[0]})` : km[0];
+      let accessHtml = '';
+      if (it.acc) {
+        const restricted = /^(no|private|locked|restricted|military|customers)$/i.test(String(it.acc).trim());
+        accessHtml = restricted
+          ? `<br><b style="color:#ef4444">Access: ${_esc(it.acc)} (Restricted/Locked)</b>`
+          : `<br>Access: ${_esc(it.acc)}`;
+      }
+      const popup = `<b style="color:${color}">${_esc(title)}</b>${accessHtml}<br>${OSM_POPUP_ATTRIB}`;
+      makeMarker(it.lat, it.lng, _osmBadgeIcon(color, km[1], 18)).bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 8. osm_staging — trailheads, campgrounds, picnic sites, shelters, huts, viewpoints, parking (default OFF)
+  {
+    const id = 'osm_staging';
+    const color = colOf(id, '#4ade80');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'staging', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_META = {
+      trailhead: ['Trailhead', 'T'],
+      parking: ['Parking', 'P'],
+      shelter: ['Shelter', 'S'],
+      camp_site: ['Campground', 'C'],
+      picnic_site: ['Picnic Site', 'C'],
+      alpine_hut: ['Alpine Hut', 'H'],
+      wilderness_hut: ['Wilderness Hut', 'H'],
+      viewpoint: ['Viewpoint', 'V'],
+    };
+    items.forEach(it => {
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const km = KIND_META[it.k] || [it.k ? String(it.k).replace(/_/g, ' ') : 'Staging', 'P'];
+      const title = it.n || km[0];
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(km[0])}` : '')
+        + (it.acc ? `<br>Access: ${_esc(it.acc)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      makeMarker(it.lat, it.lng, _osmBadgeIcon(color, km[1], 18)).bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 9. osm_railways — rail polylines
+  {
+    const id = 'osm_railways';
+    const color = colOf(id, '#94a3b8');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'railways', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_LABELS = { rail: 'Railway', light_rail: 'Light Rail', narrow_gauge: 'Narrow Gauge Railway' };
+    items.forEach(it => {
+      const coords = _osmDecodedCoords(it.coords || it.g);
+      if (!coords || coords.length < 2) return;
+      const kindLabel = KIND_LABELS[it.k] || 'Railway';
+      const title = it.n || kindLabel;
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(kindLabel)}` : '')
+        + (it.op ? `<br>Operator: ${_esc(it.op)}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      L.polyline(coords, { color, weight: 2.5, dashArray: '8,4', opacity: 0.85 })
+        .bindPopup(popup).addTo(grp);
+    });
+  }
+
+  // 10. osm_landmarks — peaks (permanent name + elev ft tooltip), saddles, cliffs (polylines), waterfalls, caves, mines
+  {
+    const id = 'osm_landmarks';
+    const color = colOf(id, '#2dd4bf');
+    const grp = _ensureOsmExtraLayer(id, defOn(id));
+    const res = queryOsmPackExtraLayer(cellRecords, 'landmarks', bbox) || { items: [] };
+    const items = res.items || [];
+    extraMeta[id] = { total: res.total || items.length, shown: items.length };
+    const KIND_META = {
+      peak: ['Peak', '\u25B2'],
+      saddle: ['Saddle / Pass', 'S'],
+      cliff: ['Cliff', 'C'],
+      cave_entrance: ['Cave Entrance', 'O'],
+      waterfall: ['Waterfall', 'W'],
+      mineshaft: ['Mine Shaft', 'M'],
+      adit: ['Mine Adit', 'M'],
+    };
+    const peakIcon = _osmPeakIcon(color, 18);
+    items.forEach(it => {
+      const km = KIND_META[it.k] || [it.k ? String(it.k).replace(/_/g, ' ') : 'Landmark', 'L'];
+      const title = it.n || km[0];
+      const elevFt = _osmElevFt(it.ele);
+      const elevText = elevFt != null ? `${elevFt.toLocaleString()} ft` : (it.ele ? _esc(it.ele) : '');
+      const popup = `<b style="color:${color}">${_esc(title)}</b>`
+        + (it.n ? `<br>${_esc(km[0])}` : '')
+        + (elevText ? `<br>Elevation: ${elevText}` : '')
+        + `<br>${OSM_POPUP_ATTRIB}`;
+      const lineCoords = _osmDecodedCoords(it.coords || it.g);
+      if (lineCoords && lineCoords.length >= 2) {
+        L.polyline(lineCoords, { color, weight: 2.5, dashArray: '4,3', opacity: 0.85 })
+          .bindPopup(popup).addTo(grp);
+        return;
+      }
+      if (!Number.isFinite(it.lat) || !Number.isFinite(it.lng)) return;
+      const isPeak = it.k === 'peak';
+      const marker = makeMarker(it.lat, it.lng, isPeak ? peakIcon : _osmBadgeIcon(color, km[1], 18));
+      marker.bindPopup(popup);
+      if (isPeak) {
+        const peakLabel = [it.n || '', elevFt != null ? `${elevFt.toLocaleString()} ft` : ''].filter(Boolean).join(' \u00B7 ');
+        if (peakLabel && typeof marker.bindTooltip === 'function') {
+          marker.bindTooltip(_esc(peakLabel), {
+            permanent: true,
+            direction: 'right',
+            offset: [8, 0],
+            className: 'osm-peak-tooltip',
+          });
+        }
+      }
+      marker.addTo(grp);
+    });
+  }
+
+  S._osmExtraMeta = extraMeta;
+  return extraMeta;
+}
+
+async function fetchOsmExtraLayers(bounds) {
+  const tok = _beginRequest('osmExtra');
+  try {
+    const packHit = await _queryInstalledOsmPacks(bounds, 0.015, { needCells: true, requireFullCoverage: false });
+    if (!_requestCurrent(tok)) return false;
+    if (!packHit) return false;
+    _renderOsmExtraLayers(packHit.cellRecords, packHit.bbox);
+    if (typeof buildLayerControl === 'function' && document.getElementById('layerList')) buildLayerControl();
+    return true;
+  } catch (err) {
+    console.warn('OSM extra layers load error:', err);
+    return false;
+  }
+}
+
+function _formatPackSize(bytes) {
+  const b = Number(bytes) || 0;
+  if (b <= 0) return '0 B';
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function _osmPackUpdateCount(installed, manifest) {
+  if (typeof osmPackUpdateAvailable !== 'function') return 0;
+  const byId = {};
+  (manifest || []).forEach(m => { if (m && m.id) byId[m.id] = m; });
+  return (installed || []).filter(p => p && byId[p.id] && osmPackUpdateAvailable(p, byId[p.id])).length;
+}
+
+function _updateOsmPackCacheNote() {
+  if (typeof document === 'undefined') return;
+  const noteEl = document.getElementById('osmPackCacheNote');
+  if (!noteEl) return;
+  const packs = Array.isArray(S._osmPacks) ? S._osmPacks : [];
+  if (!packs.length) {
+    noteEl.style.display = 'none';
+    noteEl.textContent = '';
+    return;
+  }
+  const totalBytes = packs.reduce((sum, p) => sum + (Number(p && p.sizeBytes) || 0), 0);
+  noteEl.style.display = 'block';
+  noteEl.textContent = `Offline OSM Packs: ${packs.length} installed (${_formatPackSize(totalBytes)}) \u2014 preserved by Clear All Caches`;
+}
+
+function renderOsmPackSelect() {
+  if (typeof document === 'undefined') return;
+  const sel = document.getElementById('osmPackSelect');
+  if (!sel) return;
+  const searchEl = document.getElementById('osmPackSearch');
+  const q = (searchEl ? searchEl.value : '').trim().toLowerCase();
+  const prev = sel.value;
+  const installedById = {};
+  (S._osmPacks || []).forEach(p => { if (p && p.id) installedById[p.id] = p; });
+  const list = (S._osmManifestPacks || []).filter(p => {
+    if (!q) return true;
+    return [p.name, p.state, p.id, p.region].some(s => s && String(s).toLowerCase().includes(q));
+  });
+  sel.textContent = '';
+  if (!S._osmManifestPacks || !S._osmManifestPacks.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = S._osmManifestLoaded ? 'No packs available (offline or manifest unreachable)' : 'Click "Check for Updates" to list US regions\u2026';
+    sel.appendChild(opt);
+    return;
+  }
+  if (!list.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'No matching US regions';
+    sel.appendChild(opt);
+    return;
+  }
+  list.forEach(p => {
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    const inst = installedById[p.id];
+    const hasUpd = inst && typeof osmPackUpdateAvailable === 'function' && osmPackUpdateAvailable(inst, p);
+    const tag = hasUpd ? ' [Update available]' : (inst ? ' [Installed]' : '');
+    const sz = p.sizeBytes ? ` (${_formatPackSize(p.sizeBytes)})` : '';
+    opt.textContent = `${p.name || p.id}${sz}${tag}`;
+    sel.appendChild(opt);
+  });
+  if (prev && list.some(p => p.id === prev)) sel.value = prev;
+}
+
+function renderOsmPackUI() {
+  if (typeof document === 'undefined') return;
+  const installed = Array.isArray(S._osmPacks) ? S._osmPacks : [];
+  const manifest = Array.isArray(S._osmManifestPacks) ? S._osmManifestPacks : [];
+  const manifestById = {};
+  manifest.forEach(m => { if (m && m.id) manifestById[m.id] = m; });
+
+  const sumEl = document.getElementById('osmPackSummary');
+  if (sumEl) {
+    sumEl.textContent = '';
+    if (!installed.length) {
+      sumEl.textContent = 'No packs installed';
+    } else {
+      const totalBytes = installed.reduce((sum, p) => sum + (Number(p && p.sizeBytes) || 0), 0);
+      const updCount = _osmPackUpdateCount(installed, manifest);
+      const base = `${installed.length} pack${installed.length === 1 ? '' : 's'} installed \u00B7 ${_formatPackSize(totalBytes)}`;
+      sumEl.appendChild(document.createTextNode(base));
+      if (updCount > 0) {
+        sumEl.appendChild(document.createTextNode(' \u00B7 '));
+        const badge = document.createElement('span');
+        badge.className = 'fetch-status cached';
+        badge.textContent = `${updCount} update${updCount === 1 ? '' : 's'} available`;
+        sumEl.appendChild(badge);
+      }
+    }
+  }
+
+  const listEl = document.getElementById('osmPackInstalledList');
+  if (listEl) {
+    listEl.textContent = '';
+    installed.forEach(p => {
+      const row = document.createElement('div');
+      row.className = 'osm-pack-row';
+      row.dataset.packId = p.id;
+
+      const meta = document.createElement('div');
+      meta.className = 'osm-pack-meta';
+      const nameDiv = document.createElement('div');
+      nameDiv.className = 'osm-pack-name';
+      nameDiv.textContent = p.name || p.id;
+      const subDiv = document.createElement('div');
+      subDiv.className = 'osm-pack-sub';
+      const dt = p.osmTimestamp ? String(p.osmTimestamp).slice(0, 10) : 'unknown date';
+      subDiv.textContent = `OSM ${dt} \u00B7 ${_formatPackSize(p.sizeBytes)}`;
+      meta.appendChild(nameDiv);
+      meta.appendChild(subDiv);
+      row.appendChild(meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'osm-pack-actions';
+      const mPack = manifestById[p.id];
+      if (mPack && typeof osmPackUpdateAvailable === 'function' && osmPackUpdateAvailable(p, mPack)) {
+        const updBtn = document.createElement('button');
+        updBtn.type = 'button';
+        updBtn.className = 'btn btn-primary';
+        updBtn.style.cssText = 'padding:3px 8px;font-size:10px;';
+        updBtn.textContent = 'Update';
+        updBtn.disabled = !!S._osmPackBusy;
+        updBtn.addEventListener('click', () => downloadOsmPack(p.id));
+        actions.appendChild(updBtn);
+      }
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-ghost';
+      delBtn.style.cssText = 'padding:3px 8px;font-size:10px;';
+      delBtn.textContent = 'Delete';
+      delBtn.disabled = !!S._osmPackBusy;
+      delBtn.addEventListener('click', () => removeOsmPack(p.id));
+      actions.appendChild(delBtn);
+
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    });
+  }
+
+  renderOsmPackSelect();
+  _updateOsmPackCacheNote();
+}
+
+function _setOsmPackProgress(pct, text) {
+  if (typeof document === 'undefined') return;
+  const bar = document.getElementById('osmPackProgressBar');
+  const txt = document.getElementById('osmPackProgressText');
+  if (bar && pct != null) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  if (txt && text != null) txt.textContent = text;
+}
+
+async function refreshOsmPackManifests(userInitiated) {
+  const urls = _osmPackManifestUrls();
+  if (!urls.length || typeof fetch !== 'function') return [];
+  const checkBtn = typeof document !== 'undefined' ? document.getElementById('btnOsmCheckUpdates') : null;
+  if (checkBtn) checkBtn.disabled = true;
+  if (userInitiated) _setOsmPackProgress(null, 'Checking OSM pack catalog\u2026');
+  try {
+    const results = await Promise.allSettled(urls.map(async u => {
+      const res = await fetch(u, { cache: 'no-store' });
+      if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : '?'}`);
+      return res.json();
+    }));
+    const manifests = results.map(r => (r.status === 'fulfilled' ? r.value : null)).filter(Boolean);
+    if (manifests.length && typeof mergeOsmManifests === 'function') {
+      S._osmManifestPacks = mergeOsmManifests(manifests);
+    }
+    S._osmManifestLoaded = true;
+    await _loadInstalledOsmPacks(false);
+    renderOsmPackUI();
+    if (userInitiated) {
+      if (!manifests.length) {
+        _setOsmPackProgress(0, 'Could not reach OSM pack manifests (offline or unavailable).');
+      } else {
+        const upd = _osmPackUpdateCount(S._osmPacks || [], S._osmManifestPacks);
+        _setOsmPackProgress(0, `${S._osmManifestPacks.length} US region packs available`
+          + (upd ? ` \u00B7 ${upd} update${upd === 1 ? '' : 's'} available` : ' \u00B7 all installed packs up to date'));
+      }
+    }
+    return S._osmManifestPacks;
+  } catch (err) {
+    if (userInitiated) _setOsmPackProgress(0, `Manifest check failed: ${err && err.message ? err.message : err}`);
+    return S._osmManifestPacks || [];
+  } finally {
+    if (checkBtn) checkBtn.disabled = false;
+  }
+}
+
+async function downloadOsmPack(packId) {
+  if (!packId || S._osmPackBusy) return false;
+  const manifestPack = (S._osmManifestPacks || []).find(p => p && p.id === packId);
+  if (!manifestPack || !manifestPack.url) {
+    _setOsmPackProgress(0, 'Select a region pack first (click Check for Updates).');
+    return false;
+  }
+  if (typeof decompressGzipJson !== 'function' || typeof saveOsmPack !== 'function') {
+    _setOsmPackProgress(0, 'Offline storage module unavailable.');
+    return false;
+  }
+  S._osmPackBusy = true;
+  const dlBtn = typeof document !== 'undefined' ? document.getElementById('btnOsmDownload') : null;
+  if (dlBtn) dlBtn.disabled = true;
+  renderOsmPackUI();
+  _setOsmPackProgress(5, `Downloading ${manifestPack.name || packId}\u2026`);
+  try {
+    const res = await fetch(manifestPack.url);
+    if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : '?'}`);
+    let payload;
+    const headerLen = res.headers && typeof res.headers.get === 'function' ? parseInt(res.headers.get('content-length') || '0', 10) : 0;
+    const totalBytes = headerLen || Number(manifestPack.sizeBytes) || 0;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.byteLength;
+          const pct = totalBytes > 0 ? Math.min(80, Math.round((received / totalBytes) * 80)) : 40;
+          _setOsmPackProgress(pct, `Downloading ${manifestPack.name || packId}: ${_formatPackSize(received)}${totalBytes ? ' / ' + _formatPackSize(totalBytes) : ''}`);
+        }
+      }
+      const merged = new Uint8Array(received);
+      let off = 0;
+      chunks.forEach(c => { merged.set(c, off); off += c.byteLength; });
+      payload = merged;
+    } else if (typeof res.arrayBuffer === 'function') {
+      payload = await res.arrayBuffer();
+      _setOsmPackProgress(75, `Decompressing ${manifestPack.name || packId}\u2026`);
+    } else {
+      payload = res;
+    }
+
+    _setOsmPackProgress(85, `Indexing ${manifestPack.name || packId}\u2026`);
+    const packObj = await decompressGzipJson(payload);
+    if (!packObj || !packObj.id || !packObj.cells || (packObj.v != null && packObj.v !== 1)) {
+      throw new Error('Invalid OSM pack format');
+    }
+    const byteSize = (payload && payload.byteLength) || manifestPack.sizeBytes || 0;
+    await saveOsmPack(packObj, Object.assign({}, manifestPack, {
+      sizeBytes: byteSize,
+      onProgress: (done, total) => {
+        if (total > 0) _setOsmPackProgress(85 + Math.round((done / total) * 14), `Indexing ${manifestPack.name || packId} (${done}/${total} cells)\u2026`);
+      },
+    }));
+    _invalidateOsmPacksCache();
+    await _loadInstalledOsmPacks(true);
+    _setOsmPackProgress(100, `Installed ${packObj.name || packObj.id} (${_formatPackSize(byteSize)}) \u2713`);
+    if (typeof updateCacheStatus === 'function') updateCacheStatus();
+    return true;
+  } catch (err) {
+    console.warn('OSM pack download failed:', err);
+    _setOsmPackProgress(0, `Download failed: ${err && err.message ? err.message : err}`);
+    return false;
+  } finally {
+    S._osmPackBusy = false;
+    if (dlBtn) dlBtn.disabled = false;
+    renderOsmPackUI();
+  }
+}
+
+function downloadSelectedOsmPack() {
+  const sel = typeof document !== 'undefined' ? document.getElementById('osmPackSelect') : null;
+  if (!sel || !sel.value) {
+    _setOsmPackProgress(0, 'Select a US region pack to download.');
+    return Promise.resolve(false);
+  }
+  return downloadOsmPack(sel.value);
+}
+
+async function removeOsmPack(packId) {
+  if (!packId || typeof deleteOsmPack !== 'function') return false;
+  const existing = (S._osmPacks || []).find(p => p && p.id === packId);
+  try {
+    await deleteOsmPack(packId);
+    _invalidateOsmPacksCache();
+    await _loadInstalledOsmPacks(true);
+    renderOsmPackUI();
+    _setOsmPackProgress(0, `Removed ${existing && existing.name ? existing.name : packId}.`);
+    if (typeof updateCacheStatus === 'function') updateCacheStatus();
+    return true;
+  } catch (err) {
+    _setOsmPackProgress(0, `Delete failed: ${err && err.message ? err.message : err}`);
+    return false;
+  }
+}
+
+async function importOsmPackFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return false;
+  if (typeof decompressGzipJson !== 'function' || typeof saveOsmPack !== 'function') {
+    _setOsmPackProgress(0, 'Offline storage module unavailable.');
+    return false;
+  }
+  S._osmPackBusy = true;
+  renderOsmPackUI();
+  _setOsmPackProgress(30, `Importing ${file.name}\u2026`);
+  try {
+    const buf = await file.arrayBuffer();
+    _setOsmPackProgress(65, `Decompressing ${file.name}\u2026`);
+    const packObj = await decompressGzipJson(buf);
+    if (!packObj || !packObj.id || !packObj.cells || (packObj.v != null && packObj.v !== 1)) {
+      throw new Error('Invalid OSM pack file');
+    }
+    await saveOsmPack(packObj, {
+      sizeBytes: file.size || buf.byteLength,
+      onProgress: (done, total) => {
+        if (total > 0) _setOsmPackProgress(70 + Math.round((done / total) * 29), `Indexing ${packObj.name || file.name} (${done}/${total} cells)\u2026`);
+      },
+    });
+    _invalidateOsmPacksCache();
+    await _loadInstalledOsmPacks(true);
+    _setOsmPackProgress(100, `Imported ${packObj.name || packObj.id} (${_formatPackSize(file.size || buf.byteLength)}) \u2713`);
+    if (typeof updateCacheStatus === 'function') updateCacheStatus();
+    return true;
+  } catch (err) {
+    console.warn('OSM pack import failed:', err);
+    _setOsmPackProgress(0, `Import failed: ${err && err.message ? err.message : err}`);
+    return false;
+  } finally {
+    S._osmPackBusy = false;
+    if (input) input.value = '';
+    renderOsmPackUI();
+  }
+}
+
+async function initOsmPacks() {
+  const packs = await _loadInstalledOsmPacks(true);
+  renderOsmPackUI();
+  // Non-blocking background update check on startup when online and packs are installed.
+  if (packs.length > 0 && ((typeof isOnline !== 'function') || isOnline()) && typeof fetch === 'function') {
+    refreshOsmPackManifests(false).catch(() => {});
+  }
+}
+
+// ============================================================
+// API: CA UTILITY CIRCUITS — CEC transmission (FREE, no key)
 // ============================================================
 // California-only supplement to the OSM wire layers (see UTILITY_WIRE_SOURCES
 // in core.js). Ops outside every source's coverage bbox are a silent no-op —
-// the OSM Overpass fetch runs everywhere regardless, so non-PG&E territory
-// (Tahoe basin, Roseville, out of state) keeps exactly the old behavior.
+// the OSM Overpass fetch runs everywhere regardless, so out-of-state areas
+// keep OSM as the sole wire source.
 async function fetchUtilityWires(bounds) {
   const tok = _beginRequest('utilityWires');
-  // Clear/create only the utility categories; the OSM ones belong to fetchWireHazards.
-  Object.keys(WIRE_CATEGORIES).filter(k => WIRE_CATEGORIES[k].src === 'utility').forEach(k => {
-    const lid = 'wire_' + k;
-    if (S.mapLayers[lid]) { S.mapLayers[lid].clearLayers(); }
-    else { S.mapLayers[lid] = L.layerGroup().addTo(S.map); }
-  });
-  S.utilityWireCounts = {};
-  S.utilityWireInfo = {};
-
   const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
   const pad = 0.015; // same op-area padding as the OSM wire fetch
   const bbox = { west: sw.lng - pad, south: sw.lat - pad, east: ne.lng + pad, north: ne.lat + pad };
   const sources = utilityWireSourcesForBounds(UTILITY_WIRE_SOURCES, bbox);
+  const cLat = (sw.lat + ne.lat) / 2, cLng = (sw.lng + ne.lng) / 2;
+  const k = typeof areaKey === 'function' ? areaKey(cLat, cLng) : `${cLat.toFixed(3)}_${cLng.toFixed(3)}`;
+  // A same-area refresh keeps a FAILED source's lines and count (flagged stale
+  // by markSection) instead of wiping them; any other area's are cleared.
+  const sameArea = sources.length > 0 && _dataIsForArea('utilityWires', k);
+  const prevCounts = S.utilityWireCounts || {}, prevInfo = S.utilityWireInfo || {};
+  // Clear/create only the utility categories; the OSM ones belong to fetchWireHazards.
+  Object.keys(WIRE_CATEGORIES).filter(c => WIRE_CATEGORIES[c].src === 'utility').forEach(c => {
+    const lid = 'wire_' + c;
+    if (!S.mapLayers[lid]) S.mapLayers[lid] = L.layerGroup().addTo(S.map);
+    else if (!sameArea) S.mapLayers[lid].clearLayers();
+  });
+  S.utilityWireCounts = {};
+  S.utilityWireInfo = {};
   if (sources.length === 0) return; // out of coverage — not an error, OSM is the wire source here
 
   trackFetchStart('Utility Circuits');
-  const cLat = (sw.lat + ne.lat) / 2, cLng = (sw.lng + ne.lng) / 2;
-  const k = typeof areaKey === 'function' ? areaKey(cLat, cLng) : `${cLat.toFixed(3)}_${cLng.toFixed(3)}`;
-  let anyLive = false, anyFailed = false, anyCached = false, lastErr = null, oldestCache = null;
-  const noteCache = t => { anyCached = true; if (t != null && (oldestCache == null || t < oldestCache)) oldestCache = t; };
-
-  await Promise.all(sources.map(async cfg => {
-    try {
-      // HTTP status, ArcGIS error-in-200 bodies and a missing features list
-      // all fail here (same lesson as parcels) — never "no circuits".
-      const { json: gj, sw: swHit } = await _readArcgisGeoJson(await fetch(utilityWireQueryUrl(cfg, bbox)), cfg.label);
-      if (!_requestCurrent(tok)) return; // a newer area owns the utility layers
-      const recs = normalizeUtilityWires(gj.features, cfg, Date.now(), bbox);
-      const truncated = !!(gj.properties && gj.properties.exceededTransferLimit) || !!gj.exceededTransferLimit;
+  try {
+    let anyLive = false, anyFailed = false, anyCached = false, lastErr = null, oldestCache = null;
+    const truncatedSrc = [];
+    const noteCache = t => { anyCached = true; if (t != null && (oldestCache == null || t < oldestCache)) oldestCache = t; };
+    // One source per category: (re)draw it from fresh records.
+    const draw = (cfg, recs) => {
+      const layer = S.mapLayers['wire_' + cfg.category];
+      if (sameArea && layer) layer.clearLayers();
       _renderUtilityWires(recs);
       S.utilityWireCounts[cfg.category] = (S.utilityWireCounts[cfg.category] || 0) + recs.length;
-      S.utilityWireInfo[cfg.id] = swHit
-        ? { label: cfg.label, count: recs.length, truncated, fromCache: true, cachedAt: swHit.cachedAt }
-        : { label: cfg.label, count: recs.length, truncated };
-      // A SW offline copy is labeled cached and not re-saved with a fresh time.
-      if (swHit) noteCache(swHit.cachedAt);
-      else {
-        anyLive = true;
-        if (typeof cacheApiResponse === 'function') cacheApiResponse('utility_wires', `${k}:${cfg.id}`, { recs, truncated });
-      }
-    } catch (err) {
-      if (!_requestCurrent(tok)) return;
-      console.warn(`Utility circuits (${cfg.label}) fetch failed:`, err);
-      lastErr = err;
-      let served = false;
-      if (typeof getCachedApiResponse === 'function') {
-        try {
-          const cached = await getCachedApiResponse('utility_wires', `${k}:${cfg.id}`);
-          if (!_requestCurrent(tok)) return;
-          if (cached && cached.data && Array.isArray(cached.data.recs)) {
-            _renderUtilityWires(cached.data.recs);
-            S.utilityWireCounts[cfg.category] = (S.utilityWireCounts[cfg.category] || 0) + cached.data.recs.length;
-            S.utilityWireInfo[cfg.id] = {
-              label: cfg.label, count: cached.data.recs.length, truncated: !!cached.data.truncated,
-              fromCache: true, cachedAt: cached.timestamp,
-            };
-            noteCache(cached.timestamp);
-            served = true;
-          }
-        } catch (cacheErr) { console.warn('Utility circuits cache fallback failed:', cacheErr); }
-      }
-      if (!served) { anyFailed = true; S.utilityWireInfo[cfg.id] = { label: cfg.label, failed: true }; }
-    }
-  }));
-  if (!_requestCurrent(tok)) { trackFetchEnd('Utility Circuits'); return; }
+    };
 
-  updateWireDisplay(S.wireHazardCounts, S.towerCount);
-  buildLayerControl();
-  if (anyFailed) {
-    recordDataSourceError('Utility Circuits', lastErr || new Error('fetch failed'));
-    markSection('obstacles', { source: 'utility', status: 'error', error: lastErr && lastErr.message ? lastErr.message : 'fetch failed' });
-  } else {
-    clearDataSourceError('Utility Circuits');
-    // Any circuit layer served from a cache makes the whole line "cached"
-    // (oldest time) — a live answer for one source must not relabel the other.
-    if (anyCached) markSection('obstacles', { source: 'utility', status: 'cached', cachedAt: oldestCache, updatedAt: null, error: null });
-    else if (anyLive) markSection('obstacles', { source: 'utility', status: 'live', updatedAt: Date.now(), error: null });
+    await Promise.all(sources.map(async cfg => {
+      try {
+        const url = utilityWireQueryUrl(cfg, bbox);
+        const init = { signal: tok.signal };
+        // HTTP status, ArcGIS error-in-200 bodies and a missing features list
+        // all fail here (same lesson as parcels) — never "no circuits".
+        const first = await _readArcgisGeoJson(await _fetchTimed(url, GEOJSON_FETCH_TIMEOUT_MS, init), cfg.label);
+        // A capped answer is paged to completion; one that cannot be completed
+        // is drawn but labeled INCOMPLETE and never cached as an inventory.
+        const gj = await _completeArcgisGeoJson(url, first.json, cfg.label, init, !!first.sw);
+        const swHit = _mergeSwStamps(first.sw, gj._pageSw);
+        if (!_requestCurrent(tok)) return; // a newer area owns the utility layers
+        const recs = normalizeUtilityWires(gj.features, cfg, Date.now(), bbox);
+        const truncated = !!gj._truncated;
+        if (truncated) truncatedSrc.push(cfg.label + ' (' + (gj._truncatedError || 'result truncated') + ')');
+        draw(cfg, recs);
+        S.utilityWireInfo[cfg.id] = swHit
+          ? { label: cfg.label, count: recs.length, truncated, fromCache: true, cachedAt: swHit.cachedAt }
+          : { label: cfg.label, count: recs.length, truncated };
+        // A SW offline copy is labeled cached and not re-saved with a fresh time.
+        if (swHit) noteCache(swHit.cachedAt);
+        else {
+          anyLive = true;
+          if (!truncated && typeof cacheApiResponse === 'function') cacheApiResponse('utility_wires', `${k}:${cfg.id}`, { recs, truncated });
+        }
+      } catch (err) {
+        if (!_requestCurrent(tok)) return;
+        console.warn(`Utility circuits (${cfg.label}) fetch failed:`, err);
+        lastErr = err;
+        let served = false;
+        if (typeof getCachedApiResponse === 'function') {
+          try {
+            const cached = await getCachedApiResponse('utility_wires', `${k}:${cfg.id}`);
+            if (!_requestCurrent(tok)) return;
+            if (cached && cached.data && Array.isArray(cached.data.recs)) {
+              draw(cfg, cached.data.recs);
+              S.utilityWireInfo[cfg.id] = {
+                label: cfg.label, count: cached.data.recs.length, truncated: !!cached.data.truncated,
+                fromCache: true, cachedAt: cached.timestamp,
+              };
+              if (cached.data.truncated) truncatedSrc.push(cfg.label + ' (cached copy was truncated)');
+              noteCache(cached.timestamp);
+              served = true;
+            }
+          } catch (cacheErr) { console.warn('Utility circuits cache fallback failed:', cacheErr); }
+        }
+        if (!served) {
+          anyFailed = true;
+          if (sameArea && prevInfo[cfg.id] && (!prevInfo[cfg.id].failed || prevInfo[cfg.id].stale)) {
+            // Keep this area's earlier lines on the map; the count stays with them.
+            S.utilityWireCounts[cfg.category] = (S.utilityWireCounts[cfg.category] || 0) + (prevCounts[cfg.category] || 0);
+            S.utilityWireInfo[cfg.id] = Object.assign({}, prevInfo[cfg.id], { failed: true, stale: true });
+          } else {
+            const layer = S.mapLayers['wire_' + cfg.category];
+            if (layer) layer.clearLayers();
+            S.utilityWireInfo[cfg.id] = { label: cfg.label, failed: true };
+          }
+        }
+      }
+    }));
+    if (!_requestCurrent(tok)) return;
+    _setDataArea('utilityWires', k);
+
+    updateWireDisplay(S.wireHazardCounts, S.towerCount);
+    buildLayerControl();
+    if (anyFailed) {
+      recordDataSourceError('Utility Circuits', lastErr || new Error('fetch failed'));
+      markSection('obstacles', { source: 'utility', status: 'error', error: lastErr && lastErr.message ? lastErr.message : 'fetch failed' });
+    } else if (truncatedSrc.length) {
+      // Drawn, but not every circuit: incomplete, never LIVE.
+      const msg = 'Utility circuits incomplete — ' + truncatedSrc.join(', ');
+      recordDataSourceError('Utility Circuits', new Error(msg));
+      markSection('obstacles', { source: 'utility', status: 'error', partial: true, error: msg,
+        updatedAt: anyCached ? null : Date.now(), cachedAt: anyCached ? oldestCache : null });
+    } else {
+      clearDataSourceError('Utility Circuits');
+      // Any circuit layer served from a cache makes the whole line "cached"
+      // (oldest time) — a live answer for one source must not relabel the other.
+      if (anyCached) markSection('obstacles', { source: 'utility', status: 'cached', cachedAt: oldestCache, updatedAt: null, error: null });
+      else if (anyLive) markSection('obstacles', { source: 'utility', status: 'live', updatedAt: Date.now(), error: null });
+    }
+  } finally {
+    trackFetchEnd('Utility Circuits');
   }
-  trackFetchEnd('Utility Circuits');
 }
 
 // Draw normalized utility wire records into their category layers.
@@ -7032,15 +9049,17 @@ function _renderUtilityWires(recs) {
 function _utilityWirePopup(rec, info) {
   const OHUG = { OH: 'Overhead', UG: 'Underground', UW: 'Underwater' };
   const parts = [`<b style="color:${info.color}">${info.label}</b>`];
+  // Field values come from the utilities' GIS — escaped; caveat/attribution
+  // are the app's own registry strings.
   const name = rec.lineName || rec.name;
-  if (name) parts.push(name);
+  if (name) parts.push(_esc(name));
   if (rec.voltageKv != null) {
-    parts.push(`${rec.voltageKv} kV` + (rec.ohUg ? ` · ${OHUG[rec.ohUg] || rec.ohUg}` : ''));
+    parts.push(`${_esc(rec.voltageKv)} kV` + (rec.ohUg ? ` · ${_esc(OHUG[rec.ohUg] || rec.ohUg)}` : ''));
   }
-  if (rec.substation) parts.push(`Substation: ${rec.substation}`);
-  if (rec.owner) parts.push(`Owner: ${rec.owner}`);
-  if (rec.circuit) parts.push(`Circuit: ${rec.circuit}`);
-  if (rec.status && rec.status !== 'Operational') parts.push(`Status: ${rec.status}`);
+  if (rec.substation) parts.push(`Substation: ${_esc(rec.substation)}`);
+  if (rec.owner) parts.push(`Owner: ${_esc(rec.owner)}`);
+  if (rec.circuit) parts.push(`Circuit: ${_esc(rec.circuit)}`);
+  if (rec.status && rec.status !== 'Operational') parts.push(`Status: ${_esc(rec.status)}`);
   if (rec.caveat) parts.push(`<span style="font-size:10px;opacity:0.6">⚠ ${rec.caveat}</span>`);
   if (rec.attribution) parts.push(`<span style="font-size:10px;opacity:0.6">${rec.attribution}</span>`);
   return parts.join('<br>');
@@ -7075,28 +9094,35 @@ function _buildings3dMode() {
 }
 
 async function fetchBuildings(bounds) {
-  if (S._buildingsFetching) return;
   const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
   const bb = clampBBoxSpan(sw.lat, sw.lng, ne.lat, ne.lng);
   const bboxKey = `${bb.south.toFixed(3)}_${bb.west.toFixed(3)}_${bb.north.toFixed(3)}_${bb.east.toFixed(3)}`;
+  // Only the SAME bbox already in flight is skipped: a different (new-area)
+  // bbox supersedes it instead of being blocked by it.
+  if (S._buildingsFetching === bboxKey) return;
   if (S.buildings && S.buildings.bboxKey === bboxKey) return;
-  S._buildingsFetching = true;
+  // A late answer for another area / an older bbox must not draw its buildings.
+  const tok = _beginRequest('buildings');
+  S._buildingsFetching = bboxKey;
   const bbox = `${bb.south},${bb.west},${bb.north},${bb.east}`;
   // `out body N` caps the way count server-side; `>;` still recurses the
   // member nodes of the returned ways.
   const query = `[out:json][timeout:60];way["building"](${bbox});out body ${_buildingsCap()};>;out skel qt;`;
   try {
-    const data = await _overpassFetch(query);
+    const data = await _overpassFetch(query, { signal: tok.signal });
+    if (!_requestCurrent(tok)) return;
     S.buildings = { list: parseOverpassBuildings(data, _buildingsCap()), bboxKey, fetchedAt: Date.now() };
     renderBuildingsLayer();
     if (typeof cacheApiResponse === 'function') cacheApiResponse('osm_buildings', bboxKey, data);
     buildLayerControl();
     sync3d();
   } catch (err) {
+    if (!_requestCurrent(tok)) return; // superseded / aborted — the newer request owns the layer
     console.warn('Buildings fetch error:', err);
     if (typeof getCachedApiResponse === 'function') {
       try {
         const cached = await getCachedApiResponse('osm_buildings', bboxKey);
+        if (!_requestCurrent(tok)) return;
         if (cached && cached.data) {
           S.buildings = { list: parseOverpassBuildings(cached.data, _buildingsCap()), bboxKey, fetchedAt: cached.timestamp };
           renderBuildingsLayer();
@@ -7106,7 +9132,7 @@ async function fetchBuildings(bounds) {
       } catch (cacheErr) { /* buildings are an enhancement — stay silent */ }
     }
   } finally {
-    S._buildingsFetching = false;
+    if (S._buildingsFetching === bboxKey) S._buildingsFetching = false;
   }
 }
 
@@ -7123,10 +9149,10 @@ function renderBuildingsLayer() {
     const latlngs = b.footprint.map(p => [p[1], p[0]]);
     const hFt = Math.round(b.heightM * 3.28084);
     const parts = [`<b style="color:${BUILDING_3D_COLOR}">Building</b>`];
-    if (b.name) parts.push(b.name);
-    if (b.type) parts.push(b.type.replace(/_/g, ' '));
+    if (b.name) parts.push(_esc(b.name));
+    if (b.type) parts.push(_esc(String(b.type).replace(/_/g, ' ')));
     parts.push(`Height: ${b.est ? '~' : ''}${hFt} ft${b.est ? ' (est.)' : ' (OSM)'}`);
-    parts.push(`<span style="font-size:10px;opacity:0.6">OSM Way ${b.id}</span>`);
+    parts.push(`<span style="font-size:10px;opacity:0.6">OSM Way ${_esc(b.id)}</span>`);
     L.polygon(latlngs, { color: BUILDING_3D_COLOR, weight: 1, opacity: 0.85, fillColor: BUILDING_3D_COLOR, fillOpacity: 0.35 })
       .bindPopup(parts.join('<br>'))
       .addTo(S.mapLayers.buildings);
@@ -7134,7 +9160,7 @@ function renderBuildingsLayer() {
 }
 
 function updateWireDisplay(counts, towerCount) {
-  // OSM counts + CA utility-circuit counts (PG&E GRIP feeders / CEC transmission)
+  // OSM counts + CA utility-circuit counts (CEC transmission)
   const utilityCount = Object.values(S.utilityWireCounts || {}).reduce((a, b) => a + b, 0);
   const powerCount = (counts.power_line || 0) + (counts.power_minor_line || 0) + (counts.power_cable || 0) + utilityCount;
   const telecomCount = counts.telecom_line || 0;
@@ -7148,60 +9174,418 @@ function updateWireDisplay(counts, towerCount) {
     setText('terrTowers', `${towers} towers, ${telecomCount} telecom, ${aerialCount} aerialway`);
     setColor('terrTowers', (towers + telecomCount + aerialCount) > 0 ? 'amber' : 'green');
   } else {
-    setText('terrPower', 'None mapped (verify imagery)');
-    setColor('terrPower', 'amber');
-    setText('terrTowers', 'None mapped');
+    _noneCell('terrPower', 'wire', 'None mapped (verify imagery)', 'amber');
+    _noneCell('terrTowers', 'wire', 'None mapped');
   }
 }
 
 // ============================================================
-// API: RAINVIEWER Weather Radar Animation
+// WEATHER RADAR — NWS (NOAA MRMS) in the US, RainViewer elsewhere and as
+// the fallback whenever NWS fails. Frames: { source, time (unix s), … } —
+// RainViewer { path }, NWS { region, brefTime, typeTime }.
 // ============================================================
-async function fetchRadar() {
+const RADAR_SOURCE_KEY = 'sar_radar_source';
+const RADAR_NWS_MAX_ZOOM = 9;           // 1 km data: z9 (~240 m pixels at 39°N) is plenty; Leaflet upscales past it
+const RADAR_RV_MAX_ZOOM = 7;            // RainViewer's free tier stops at z7
+const RADAR_REFRESH_MS = 5 * 60 * 1000; // background check for a newer frame
+const NWS_RADAR_DOWN_MS = 15 * 60 * 1000;
+const NWS_TILE_FAIL_LIMIT = 6;          // consecutive failed NWS tiles → NWS treated as down
+const NWS_CAPS_TIMEOUT_MS = 15000;
+
+function getRadarSourceSetting() {
+  let v = null;
+  try { v = localStorage.getItem(RADAR_SOURCE_KEY); } catch (e) { /* private mode */ }
+  return v === 'rainviewer' ? 'rainviewer' : 'auto';
+}
+
+// Config → Weather radar source. Re-fetches right away, keeping the radar
+// shown or hidden as it is.
+function setRadarSource(v) {
+  const val = v === 'rainviewer' ? 'rainviewer' : 'auto';
+  try { localStorage.setItem(RADAR_SOURCE_KEY, val); } catch (e) { /* private mode */ }
+  const sel = document.getElementById('cfgRadarSource');
+  if (sel && sel.value !== val) sel.value = val;
+  S._nwsRadarDownUntil = 0;
+  if (S.radarAnim) return fetchRadar({ background: true, force: true });
+}
+
+function _radarCenter() {
+  if (S.areaCenter) return S.areaCenter;
+  try { return S.map && typeof S.map.getCenter === 'function' ? S.map.getCenter() : null; } catch (e) { return null; }
+}
+
+async function _fetchNwsRadarFrames(region) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), NWS_CAPS_TIMEOUT_MS) : null;
+  let xml;
+  try {
+    const res = await fetch(nwsRadarCapabilitiesUrl(region), ctrl ? { signal: ctrl.signal } : undefined);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    xml = await res.text();
+  } catch (e) {
+    throw new Error(e && e.name === 'AbortError' ? 'timed out' : (e && e.message) || 'fetch failed');
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const frames = selectNwsRadarFrames(
+    parseWmsTimeDimension(xml, `${region}_bref_qcd`), parseWmsTimeDimension(xml, `${region}_pcpn_typ`));
+  if (!frames.length) throw new Error('no radar times listed');
+  const ageMin = (Date.now() / 1000 - frames[frames.length - 1].time) / 60;
+  if (ageMin > NWS_RADAR_MAX_AGE_MIN) throw new Error(`newest image is ${Math.round(ageMin)} min old`);
+  return frames.map(f => Object.assign({ source: 'nws', region }, f));
+}
+
+async function _fetchRainViewerFrames() {
+  const res = await fetch('https://api.rainviewer.com/public/weather-maps.json');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  const past = (data && data.radar && data.radar.past) ? data.radar.past : [];
+  return past.map(f => ({ source: 'rainviewer', time: f.time, path: f.path }));
+}
+
+// Load the radar frames and drape the newest. opts.background (the 5-minute
+// refresh, a source change): leave the map alone when nothing newer exists
+// (unless opts.force), and keep the radar hidden if the user had hidden it.
+async function fetchRadar(opts) {
+  const o = opts || {};
+  // A cleared map or a newer load (new area, source change) must not get this
+  // answer's frames.
+  const tok = _beginRequest('radar');
   trackFetchStart('Radar');
   try {
-    const res = await fetch('https://api.rainviewer.com/public/weather-maps.json');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-
-    // Clean up old radar layers
-    if (S.radarAnim && S.radarAnim.layers) {
-      S.radarAnim.layers.forEach(l => { if (S.map.hasLayer(l)) S.map.removeLayer(l); });
+    const prev = S.radarAnim;
+    const wasVisible = !!(prev && prev.layers && prev.layers.some(l => S.map.hasLayer(l) && l.options.opacity > 0));
+    let frames = null, fallback = null;
+    if (getRadarSourceSetting() === 'auto') {
+      const c = _radarCenter();
+      const region = c ? nwsRadarRegionFor(c.lat, c.lng) : null;
+      if (!region) fallback = c ? 'outside NWS radar coverage' : null;
+      else if (S._nwsRadarDownUntil && Date.now() < S._nwsRadarDownUntil) fallback = 'NWS radar tiles were failing';
+      else {
+        try { frames = await _fetchNwsRadarFrames(region); } catch (e) {
+          fallback = `NWS radar unavailable (${e.message})`;
+          try { Diag.note('radar.nws.fail', { m: String(e.message).slice(0, 120) }); } catch (_) {}
+        }
+      }
     }
-    if (S.radarAnim && S.radarAnim.interval) clearInterval(S.radarAnim.interval);
-
-    const frames = (data.radar && data.radar.past) ? data.radar.past : [];
+    if (!frames) frames = await _fetchRainViewerFrames();
+    if (!_requestCurrent(tok)) return;
     if (frames.length === 0) return;
 
-    // Color scheme 6 = NEXRAD Level III (traditional NWS look: green->yellow->
-    // orange->red->magenta, blue reserved for snow). Trailing 1_1 = smoothing on,
-    // snow on (appropriate for mountain SAR).
-    const layers = frames.map(frame =>
-      L.tileLayer(`https://tilecache.rainviewer.com${frame.path}/256/{z}/{x}/{y}/6/1_1.png`, {
-        opacity: 0, maxNativeZoom: 7, maxZoom: 18, zIndex: 500,
-      })
-    );
+    if (o.background && !o.force && prev && prev.frames && prev.frames.length) {
+      const a = prev.frames[prev.frames.length - 1], b = frames[frames.length - 1];
+      if (a.source === b.source && a.time === b.time && a.region === b.region) {
+        prev.fallback = fallback;
+        updateRadarSourceLabel();
+        return;
+      }
+    }
 
-    S.radarAnim = { playing: false, index: layers.length - 1, layers: layers, interval: null, frames: frames };
+    // Clean up old radar layers
+    if (prev && prev.layers) prev.layers.forEach(l => { if (S.map.hasLayer(l)) S.map.removeLayer(l); });
+    if (prev && prev.interval) clearInterval(prev.interval);
 
-    // Show most recent frame at 0.5 opacity
-    const last = layers[layers.length - 1];
-    last.setOpacity(0.5);
-    last.addTo(S.map);
+    const layers = frames.map(f => _makeRadarTileLayer(f, { opacity: 0, maxZoom: 18, zIndex: 500 }));
+    S.radarAnim = { playing: false, index: layers.length - 1, layers, interval: null, frames, source: frames[0].source, fallback };
+    S._nwsTileFails = 0;
 
-    // Show radar controls
-    const controls = document.getElementById('radarControls');
-    if (controls) controls.style.display = 'flex';
+    // Show the most recent frame at 0.5 opacity (a background refresh keeps
+    // a radar the user had hidden, hidden).
+    const show = !(o.background && prev && !wasVisible);
+    if (show) {
+      const last = layers[layers.length - 1];
+      last.setOpacity(0.5);
+      last.addTo(S.map);
+      const controls = document.getElementById('radarControls');
+      if (controls) controls.style.display = 'flex';
+    }
+    const btn = document.getElementById('radarPlayBtn');
+    if (btn && prev && prev.playing) btn.innerHTML = '&#9654;';
     updateRadarTime();
+    updateRadarLegend();
+    updateRadarSourceLabel();
     clearDataSourceError('Radar');
+    _scheduleRadarRefresh();
 
     buildLayerControl();
+    if (S.is3D && typeof sync3d === 'function') sync3d();
   } catch (err) {
+    if (!_requestCurrent(tok)) return;
     console.error('Radar fetch error:', err);
     recordDataSourceError('Radar', err);
   } finally {
     trackFetchEnd('Radar');
   }
+}
+
+// Every RADAR_REFRESH_MS, pick up a newer frame — NWS publishes every ~2 min,
+// far more often than the area auto-refresh. Skipped while the animation runs,
+// while the user is looking at an older frame, and while the page is hidden.
+function _scheduleRadarRefresh() {
+  if (S._radarRefreshTimer || typeof setInterval === 'undefined') return;
+  S._radarRefreshTimer = setInterval(_radarBackgroundRefresh, RADAR_REFRESH_MS);
+  if (S._radarRefreshTimer && typeof S._radarRefreshTimer.unref === 'function') S._radarRefreshTimer.unref();
+}
+
+function _radarBackgroundRefresh() {
+  const a = S.radarAnim;
+  if (!a || !a.layers || !a.layers.length) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  if (a.playing || a.index !== a.layers.length - 1) return;
+  return fetchRadar({ background: true });
+}
+
+// --- Radar palette (Config → Weather radar colors) ---
+const RADAR_PALETTE_KEY = 'sar_radar_palette';
+let _radarLutCache = null;
+
+function getRadarPalette() {
+  let v = null;
+  try { v = localStorage.getItem(RADAR_PALETTE_KEY); } catch (e) { /* private mode */ }
+  return normalizeRadarPalette(v);
+}
+
+// The RainViewer recolor table for a palette (default: the saved one), built
+// once per palette; null when the palette is drawn as served.
+function _radarLut(palette) {
+  const pal = normalizeRadarPalette(palette || getRadarPalette());
+  if (!_radarLutCache || _radarLutCache.palette !== pal) {
+    _radarLutCache = { palette: pal, lut: buildRadarRecolorLut(pal) };
+  }
+  return _radarLutCache.lut;
+}
+
+// Persist the choice and repaint every loaded frame (2D tiles are rebuilt from
+// the browser cache; the 3D source URL carries the palette so it reloads too).
+function setRadarPalette(v) {
+  const pal = normalizeRadarPalette(v);
+  try { localStorage.setItem(RADAR_PALETTE_KEY, pal); } catch (e) { /* private mode */ }
+  const sel = document.getElementById('cfgRadarPalette');
+  if (sel && sel.value !== pal) sel.value = pal;
+  updateRadarLegend();
+  if (S.radarAnim && S.radarAnim.layers) {
+    S.radarAnim.layers.forEach(l => { if (l && typeof l.redraw === 'function') l.redraw(); });
+  }
+  if (S.is3D && typeof sync3d === 'function') sync3d();
+}
+
+// Repaint a drawn RainViewer tile in place. Returns false (tile left as
+// served) when the pixels can't be read or aren't RainViewer colors.
+function _recolorRadarCtx(ctx, w, h, lut) {
+  if (!lut) return false;
+  let img;
+  try { img = ctx.getImageData(0, 0, w, h); } catch (e) { return false; } // tainted (no CORS)
+  const st = recolorRadarPixels(img.data, lut);
+  if (!st.recolored) {
+    if (st.unknown) { try { Diag.noteThrottled('radar.palette', 60000, { unknown: st.unknown, colored: st.colored }); } catch (_) {} }
+    return false;
+  }
+  ctx.putImageData(img, 0, 0);
+  return true;
+}
+
+function _loadRadarImage(url, cors) {
+  return new Promise((ok, bad) => {
+    const img = new Image();
+    if (cors) img.crossOrigin = 'anonymous';
+    img.onload = () => ok(img);
+    img.onerror = () => bad(new Error('radar image failed'));
+    img.src = url;
+  });
+}
+
+// Draw one radar tile (frame at z/x/y) into `canvas`, repainted in palette
+// `pal`. Shared by the 2D layer and the 3D protocol. Anything that can't be
+// repainted (no CORS, foreign colors, missing precip type) is drawn as
+// served; rejects only when nothing could be drawn.
+async function _renderRadarTile(frame, z, x, y, canvas, pal) {
+  const w = canvas.width, h = canvas.height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (frame && frame.source === 'nws') return _renderNwsTile(frame, z, x, y, ctx, w, h, pal);
+  const url = rainViewerTileUrl(frame.path).replace('{z}', z).replace('{x}', x).replace('{y}', y);
+  let img, cors = true;
+  try { img = await _loadRadarImage(url, true); } catch (e) {
+    // CORS refused or a network blip: try once more without CORS so the radar
+    // still shows (in RainViewer's own colors) rather than a hole.
+    img = await _loadRadarImage(url, false); cors = false;
+  }
+  ctx.drawImage(img, 0, 0, w, h);
+  if (cors) _recolorRadarCtx(ctx, w, h, _radarLut(pal));
+}
+
+// NWS tile: reflectivity, plus (for a repainted palette) the precip-type image
+// of the same area with a margin, so echoes MRMS left untyped near a tile
+// edge can borrow the type next door (see recolorNwsPixels).
+async function _renderNwsTile(frame, z, x, y, ctx, w, h, pal) {
+  const bbox = tileBbox3857(z, x, y);
+  const brefUrl = nwsRadarGetMapUrl(frame.region, 'bref_qcd', frame.brefTime, bbox, w, h);
+  const wantType = !radarPaletteIsIdentity(pal) && !!frame.typeTime;
+  const buf = wantType ? nwsTypeBufferPx(z, y, w) : 0;
+  const per = (bbox[2] - bbox[0]) / w;
+  const typeP = wantType
+    ? _loadRadarImage(nwsRadarGetMapUrl(frame.region, 'pcpn_typ', frame.typeTime,
+        [bbox[0] - buf * per, bbox[1] - buf * per, bbox[2] + buf * per, bbox[3] + buf * per], w + 2 * buf, h + 2 * buf), true)
+        .catch(() => null)
+    : Promise.resolve(null);
+  let bref, cors = true;
+  try { bref = await _loadRadarImage(brefUrl, true); } catch (e) {
+    bref = await _loadRadarImage(brefUrl, false); cors = false; // throws if NWS is down
+  }
+  ctx.drawImage(bref, 0, 0, w, h);
+  const typeImg = await typeP;
+  if (!cors || !typeImg) return;
+  let bd, td;
+  try {
+    bd = ctx.getImageData(0, 0, w, h);
+    const tc = document.createElement('canvas');
+    tc.width = w + 2 * buf; tc.height = h + 2 * buf;
+    const tctx = tc.getContext('2d', { willReadFrequently: true });
+    tctx.drawImage(typeImg, 0, 0, tc.width, tc.height);
+    td = tctx.getImageData(0, 0, tc.width, tc.height);
+  } catch (e) { return; }
+  const st = recolorNwsPixels(bd.data, w, h, td.data, buf, pal);
+  if (st.recolored) ctx.putImageData(bd, 0, 0);
+  else if (st.unknown || st.typeUnknown) {
+    try { Diag.noteThrottled('radar.nws.palette', 60000, st); } catch (_) {}
+  }
+}
+
+// A run of failed NWS tiles means NWS is down even though its time list
+// loaded: switch to RainViewer for NWS_RADAR_DOWN_MS.
+function _noteRadarTile(frame, ok) {
+  if (!frame || frame.source !== 'nws') return;
+  if (ok) { S._nwsTileFails = 0; return; }
+  S._nwsTileFails = (S._nwsTileFails || 0) + 1;
+  if (S._nwsTileFails === NWS_TILE_FAIL_LIMIT) {
+    S._nwsRadarDownUntil = Date.now() + NWS_RADAR_DOWN_MS;
+    try { Diag.note('radar.nws.tiles.down', {}); } catch (_) {}
+    fetchRadar({ background: true, force: true });
+  }
+}
+
+// Leaflet tile layer that renders each radar tile onto a canvas via
+// _renderRadarTile. Built lazily (Leaflet may be absent in tests).
+let _RadarTileLayer = null;
+function _radarTileLayerClass() {
+  if (_RadarTileLayer) return _RadarTileLayer;
+  if (typeof L === 'undefined' || !L.TileLayer || typeof L.TileLayer.extend !== 'function') return null;
+  _RadarTileLayer = L.TileLayer.extend({
+    createTile(coords, done) {
+      const size = this.getTileSize();
+      const canvas = document.createElement('canvas');
+      canvas.width = size.x; canvas.height = size.y;
+      canvas.setAttribute('role', 'presentation');
+      // Leaflet's _abortLoading drops tiles whose element isn't `complete`.
+      canvas.complete = false;
+      const frame = this.options.radarFrame;
+      _renderRadarTile(frame, coords.z, coords.x, coords.y, canvas, getRadarPalette()).then(
+        () => { canvas.complete = true; _noteRadarTile(frame, true); done(null, canvas); },
+        err => { canvas.complete = true; _noteRadarTile(frame, false); done(err || new Error('radar tile failed'), canvas); });
+      return canvas;
+    },
+  });
+  return _RadarTileLayer;
+}
+
+function _makeRadarTileLayer(frame, opts) {
+  const nws = frame && frame.source === 'nws';
+  const url = nws ? `nws:${frame.region}:${frame.brefTime}` : rainViewerTileUrl(frame.path);
+  const o = Object.assign({ maxNativeZoom: nws ? RADAR_NWS_MAX_ZOOM : RADAR_RV_MAX_ZOOM }, opts, { radarFrame: frame });
+  const Cls = _radarTileLayerClass();
+  return Cls ? new Cls(url, o) : L.tileLayer(url, o);
+}
+
+// 3D: MapLibre loads repainted radar tiles through the 'sarradar' protocol:
+//   sarradar://<palette>/rv/<path>/{z}/{x}/{y}
+//   sarradar://<palette>/nws/<region>/<brefTime>/<typeTime|->/{z}/{x}/{y}
+// (each segment URI-encoded). The handler renders with _renderRadarTile.
+function _radarFrameKey(frame) {
+  if (frame.source === 'nws') {
+    return `nws/${frame.region}/${encodeURIComponent(frame.brefTime)}/${encodeURIComponent(frame.typeTime || '-')}`;
+  }
+  return `rv/${encodeURIComponent(frame.path)}`;
+}
+
+function _parseRadar3dUrl(url) {
+  const m = /^sarradar:\/\/([a-z]+)\/(rv|nws)\/(.+)\/(\d+)\/(\d+)\/(\d+)$/.exec(url || '');
+  if (!m) return null;
+  const parts = m[3].split('/').map(decodeURIComponent);
+  let frame;
+  if (m[2] === 'rv' && parts.length === 1) frame = { source: 'rainviewer', path: parts[0] };
+  else if (m[2] === 'nws' && parts.length === 3) {
+    frame = { source: 'nws', region: parts[0], brefTime: parts[1], typeTime: parts[2] === '-' ? null : parts[2] };
+  } else return null;
+  return { palette: normalizeRadarPalette(m[1]), frame, z: +m[4], x: +m[5], y: +m[6] };
+}
+
+let _radarProtocolRegistered = false;
+function _registerRadarProtocol() {
+  if (_radarProtocolRegistered) return true;
+  if (typeof maplibregl === 'undefined' || typeof maplibregl.addProtocol !== 'function') return false;
+  if (typeof document === 'undefined') return false;
+  maplibregl.addProtocol('sarradar', async (params) => {
+    const t = _parseRadar3dUrl(params.url);
+    if (!t) throw new Error('bad radar url');
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 256;
+    await _renderRadarTile(t.frame, t.z, t.x, t.y, canvas, t.palette);
+    const blob = await new Promise((ok, bad) => canvas.toBlob(b => (b ? ok(b) : bad(new Error('encode failed'))), 'image/png'));
+    return { data: await blob.arrayBuffer() };
+  });
+  _radarProtocolRegistered = true;
+  return true;
+}
+
+// 3D raster source for a radar frame layer: { url, maxzoom }. Repainted
+// palettes go through the protocol; as-served (or no protocol) use the plain
+// tile URL — for NWS a WMS template MapLibre fills with {bbox-epsg-3857}.
+function _radar3dSource(layer) {
+  const frame = layer && layer.options && layer.options.radarFrame;
+  if (!frame) return null;
+  const pal = getRadarPalette();
+  const nws = frame.source === 'nws';
+  const maxzoom = nws ? RADAR_NWS_MAX_ZOOM : RADAR_RV_MAX_ZOOM;
+  if (!radarPaletteIsIdentity(pal) && _registerRadarProtocol()) {
+    return { url: `sarradar://${pal}/${_radarFrameKey(frame)}/{z}/{x}/{y}`, maxzoom };
+  }
+  return {
+    url: nws ? nwsRadarGetMapUrl(frame.region, 'bref_qcd', frame.brefTime, '{bbox-epsg-3857}', 256, 256)
+      : rainViewerTileUrl(frame.path),
+    maxzoom,
+  };
+}
+
+// Color key under the radar playback buttons: rain and snow, light → heavy,
+// in the current palette. NWS's own colors have no rain/snow split, so that
+// combination shows one RADAR bar.
+function updateRadarLegend() {
+  const el = document.getElementById('radarLegend');
+  if (!el) return;
+  const pal = getRadarPalette();
+  const src = S.radarAnim && S.radarAnim.source;
+  const oneBar = src === 'nws' && radarPaletteIsIdentity(pal);
+  const rain = el.querySelector('[data-kind="rain"]');
+  const snow = el.querySelector('[data-kind="snow"]');
+  const rainLbl = el.querySelector('[data-label="rain"]');
+  const snowLbl = el.querySelector('[data-label="snow"]');
+  if (rain) rain.style.background = radarLegendGradient(pal, 'rain', src);
+  if (snow) { snow.style.background = radarLegendGradient(pal, 'snow', src); snow.style.display = oneBar ? 'none' : ''; }
+  if (snowLbl) snowLbl.style.display = oneBar ? 'none' : '';
+  if (rainLbl) rainLbl.textContent = oneBar ? 'RADAR' : 'RAIN';
+}
+
+// Source tag next to the frame time: NWS, or RAINVIEWER (amber when it is
+// standing in for a failed NWS source). The tooltip says why.
+function updateRadarSourceLabel() {
+  const el = document.getElementById('radarSource');
+  if (!el) return;
+  const a = S.radarAnim;
+  if (!a || !a.source) { el.textContent = ''; el.title = ''; el.classList.remove('fallback'); return; }
+  const nws = a.source === 'nws';
+  el.textContent = nws ? 'NWS' : 'RAINVIEWER';
+  el.title = nws ? 'NOAA/NWS MRMS radar (new image about every 2 min; animation frames 10 min apart)'
+    : `RainViewer radar${a.fallback ? ` (${a.fallback})` : ''}`;
+  el.classList.toggle('fallback', !nws && !!a.fallback && a.fallback !== 'outside NWS radar coverage');
 }
 
 function radarToggle() {
@@ -7399,7 +9783,9 @@ async function fetch3DEPPointElevations(points) {
     f: 'json',
   }).toString();
   const doFetch = async () => {
-    const res = await fetch(url, {
+    // Time-limited: a hung socket here used to wedge S._adsbHiresFetching
+    // forever, so no low+close aircraft was ever refined again.
+    const res = await _fetchTimed(url, ELEV_TIMEOUT_MS, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body,
@@ -7466,6 +9852,20 @@ function _onAdsbTrafficChanged() {
   if (S.currentArea) computeAssessment();
 }
 
+// Settle `p` within ADSB_FETCH_TIMEOUT_MS or reject ("no answer within N s"),
+// calling `onTimeout` (aborts the request) — the limit does not rely on the
+// request honoring its signal.
+const ADSB_FETCH_TIMEOUT_MS = 10000;
+function _adsbTimed(p, onTimeout) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      try { if (onTimeout) onTimeout(); } catch (_) {}
+      reject(new Error('no answer within ' + Math.round(ADSB_FETCH_TIMEOUT_MS / 1000) + ' s'));
+    }, ADSB_FETCH_TIMEOUT_MS);
+    Promise.resolve(p).then(v => { clearTimeout(t); resolve(v); }, e => { clearTimeout(t); reject(e); });
+  });
+}
+
 async function fetchAdsb() {
   if (!S.areaCenter || !S.adsbSearchRadiusNm) return;
   // A poll that started before the area changed must not land on the new one.
@@ -7481,15 +9881,24 @@ async function fetchAdsb() {
     let lastErr = null;
     let usedApi = null;
     for (const a of _adsbAttemptUrls(lat, lon, dist)) {
+      // Per-source time limit: the poll chain is sequential, so one hung socket
+      // used to stall traffic updates indefinitely.
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      const stop = () => { if (ctl) ctl.abort(); };
+      if (ctl && tok.signal) { if (tok.signal.aborted) stop(); else tok.signal.addEventListener('abort', stop, { once: true }); }
       try {
-        const res = await _proxyFetch(a.url, { signal: tok.signal });
+        const res = await _adsbTimed(_proxyFetch(a.url, { signal: ctl ? ctl.signal : tok.signal }), stop);
         if (!res.ok) {
           // The proxy's 502 names each upstream's failure; keep it in the reason.
           let why = '';
           if (a.proxy) { try { why = adsbProxyFailureSummary(await res.json()); } catch (_) {} }
           throw new Error(`HTTP ${res.status}` + (why ? ` (${why})` : ''));
         }
-        json = await res.json();
+        const body = await _adsbTimed(res.json(), stop);
+        // A 200 without an aircraft LIST (e.g. { msg: "Rate limited" }) is a
+        // failure, never "0 aircraft · LIVE".
+        if (!body || !(Array.isArray(body.ac) || Array.isArray(body.aircraft))) throw new Error('response has no aircraft list');
+        json = body;
         if (!_requestCurrent(tok)) return;
         if (a.idx != null) S._adsbApiIndex = a.idx;
         usedApi = a.proxy ? ('proxy (' + (res.headers && res.headers.get && res.headers.get('X-Adsb-Source') || '?') + ')') : a.name;
@@ -7498,6 +9907,8 @@ async function fetchAdsb() {
         if (!_requestCurrent(tok)) return; // superseded or stopped: try no further source
         lastErr = e;
         fails.push(`${a.name}: ${e.message}`);
+      } finally {
+        if (tok.signal && tok.signal.removeEventListener) tok.signal.removeEventListener('abort', stop);
       }
     }
     if (!json) throw lastErr || new Error('All ADS-B APIs failed');
@@ -7535,6 +9946,11 @@ async function fetchAdsb() {
     setStatus('adsbStatus', 'error', 'UNAVAILABLE — RETRY ' + delayS + 's');
     const pollEl = document.getElementById('adsbPollStatus');
     if (pollEl) pollEl.textContent = 'Unavailable — retrying every ' + delayS + 's';
+    // An empty list must not keep reading "No aircraft detected" while the
+    // feed is down (SECTION_CELLS only covers the summary cells).
+    if (!(S.adsbAircraft && S.adsbAircraft.length)) {
+      _setAdsbListsMsg('<span style="color:var(--accent-red);">ADS-B feed unavailable — traffic UNKNOWN, not clear</span>');
+    }
     refreshAdsbPanel(); // keep an open aircraft card's data-age ticking through the outage
   } finally {
     trackFetchEnd('ADS-B');
@@ -7592,6 +10008,15 @@ function renderAdsbMap() {
   } else {
     S.mapLayers.adsb_trails.clearLayers();
   }
+  // PLANS mode owns traffic until the user re-checks it. _applyPlansMode skips
+  // EMPTY groups, so a first empty poll left them attached and later polls
+  // drew aircraft straight onto the decluttered map — detach them here.
+  for (const id of ['adsb_aircraft', 'adsb_trails']) {
+    if (_plansSuppressed(id) && S.map.hasLayer(S.mapLayers[id])) {
+      S.map.removeLayer(S.mapLayers[id]);
+      needsLayerControlRebuild = true;
+    }
+  }
 
   const activeHexes = new Set(S.adsbAircraft.map(ac => ac.hex));
 
@@ -7632,6 +10057,7 @@ function renderAdsbMap() {
     // marker on the next rebuild; aggregation skips this layer for the same
     // reason). Pick-mode routing matches _aggFeatureClick.
     marker.on('click', e => {
+      if (S._responsePicking) { onResponseMapPick(e.latlng); return; }
       if (S._viewshedPicking) { onViewshedMapClick(e.latlng); return; }
       openAdsbPanel(ac);
     });
@@ -7648,30 +10074,32 @@ function renderAdsbMap() {
 
 // Shared 2D-marker / 3D-cylinder popup for one ADS-B aircraft.
 function _adsbPopupHtml(ac) {
-  const callsign = ac.flight || ac.hex.toUpperCase();
-  const altMsl = ac.alt_baro != null ? ac.alt_baro.toLocaleString() + ' ft MSL' : 'N/A';
+  const callsign = _esc(ac.flight || String(ac.hex).toUpperCase());
+  // Barometric altitude, else the geometric (GNSS) one the AGL was derived from.
+  const altMsl = ac.alt_baro != null ? ac.alt_baro.toLocaleString() + ' ft MSL'
+    : ac.alt_geom != null ? ac.alt_geom.toLocaleString() + ' ft MSL (geometric)' : 'N/A';
   const altAgl = ac.agl.toLocaleString() + ' ft AGL';
   const hiRes = !!(S._adsbHiresCache && S._adsbHiresCache.has(_adsbHiresKey(ac.lat, ac.lon)));
   const terrainBelow = (ac.groundElevFt != null && isFinite(ac.groundElevFt))
     ? `<span style="opacity:0.6;">Terrain below: ${ac.groundElevFt.toLocaleString()} ft MSL${hiRes ? ' (3DEP point)' : ''}</span><br>` : '';
   const speed = ac.gs != null ? Math.round(ac.gs) + ' kts' : 'N/A';
   const track = ac.track != null ? Math.round(ac.track) + '\u00B0' : 'N/A';
-  const vrate = ac.baro_rate != null ? (ac.baro_rate > 0 ? '+' : '') + ac.baro_rate + ' ft/min' : 'N/A';
-  const sqk = ac.squawk || 'N/A';
+  const vrate = ac.baro_rate != null ? (ac.baro_rate > 0 ? '+' : '') + _esc(ac.baro_rate) + ' ft/min' : 'N/A';
+  const sqk = _esc(ac.squawk || 'N/A');
   const isEmergency = ac.squawk === '7500' || ac.squawk === '7600' || ac.squawk === '7700' || (ac.emergency && ac.emergency !== 'none');
   const sqkStyle = isEmergency ? 'color:#ef4444;font-weight:bold;' : '';
   return `<div style="font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.6;">` +
     `<b style="color:#06b6d4;font-size:13px;">${callsign}</b><br>` +
-    (ac.reg ? `Reg: ${ac.reg}<br>` : '') +
-    (ac.type ? `Type: ${ac.type}<br>` : '') +
+    (ac.reg ? `Reg: ${_esc(ac.reg)}<br>` : '') +
+    (ac.type ? `Type: ${_esc(ac.type)}<br>` : '') +
     `Alt: ${altMsl} / ${altAgl}<br>` +
     terrainBelow +
     `GS: ${speed} | Trk: ${track}<br>` +
     `VS: ${vrate}<br>` +
     `<span style="${sqkStyle}">Squawk: ${sqk}</span>` +
     (isEmergency ? ' <b style="color:#ef4444;">EMERGENCY</b>' : '') + `<br>` +
-    `Dist: ${ac.distNm} nm<br>` +
-    `<span style="opacity:0.5;">ICAO: ${ac.hex.toUpperCase()}</span>` +
+    `Dist: ${_esc(ac.distNm)} nm<br>` +
+    `<span style="opacity:0.5;">ICAO: ${_esc(String(ac.hex).toUpperCase())}</span>` +
   `</div>`;
 }
 
@@ -7778,7 +10206,8 @@ function renderAdsbTab(usedApi) {
     const label = nearest.flight || nearest.hex.toUpperCase();
     setText('adsbNearest', label + ' (' + nearest.distNm + ' nm)');
     setText('adsbNearestAlt', nearest.agl + ' ft AGL');
-    setColor('adsbNearestAlt', nearest.agl < 500 ? 'red' : nearest.agl < 1500 ? 'amber' : 'green');
+    // agl 0 = on the ground (as on the map and in the low-altitude count), not a red low flyer.
+    setColor('adsbNearestAlt', nearest.agl <= 0 ? null : nearest.agl < 500 ? 'red' : nearest.agl < 1500 ? 'amber' : 'green');
   } else {
     setText('adsbNearest', 'None');
     setText('adsbNearestAlt', '--');
@@ -7800,9 +10229,10 @@ function renderAdsbTab(usedApi) {
       emergencyEl.innerHTML = '<span style="color:var(--text-muted);">No emergency squawks detected</span>';
     } else {
       emergencyEl.innerHTML = emergencies.map(ac => {
-        const label = ac.flight || ac.hex.toUpperCase();
-        const sqkLabel = ac.squawk === '7500' ? '7500 HIJACK' : ac.squawk === '7600' ? '7600 COMMS' : ac.squawk === '7700' ? '7700 EMERG' : ac.emergency.toUpperCase();
-        return `<div class="adsb-emergency-card"><b style="color:var(--accent-red);">${sqkLabel}</b> &mdash; ${label} @ ${ac.agl} ft AGL, ${ac.distNm} nm</div>`;
+        // Feed text (callsign, emergency code) is escaped — it is rebuilt every poll.
+        const label = _esc(ac.flight || String(ac.hex).toUpperCase());
+        const sqkLabel = ac.squawk === '7500' ? '7500 HIJACK' : ac.squawk === '7600' ? '7600 COMMS' : ac.squawk === '7700' ? '7700 EMERG' : _esc(String(ac.emergency).toUpperCase());
+        return `<div class="adsb-emergency-card"><b style="color:var(--accent-red);">${sqkLabel}</b> &mdash; ${label} @ ${_esc(ac.agl)} ft AGL, ${_esc(ac.distNm)} nm</div>`;
       }).join('');
     }
   }
@@ -7817,23 +10247,32 @@ function renderAdsbTab(usedApi) {
         '<th>Callsign</th><th>Alt AGL</th><th>Dist</th><th>GS</th><th>Squawk</th>' +
         '</tr></thead><tbody>';
       for (const ac of aircraft) {
-        const label = ac.flight || ac.hex.toUpperCase();
+        const label = _esc(ac.flight || String(ac.hex).toUpperCase());
         const color = adsbAglColor(ac.agl);
-        const aglStr = formatAltitudeAgl(ac.agl);
-        const gs = ac.gs != null ? Math.round(ac.gs) + 'kt' : '--';
-        const sqk = ac.squawk || '--';
+        const aglStr = _esc(formatAltitudeAgl(ac.agl));
+        const gs = ac.gs != null ? _esc(Math.round(ac.gs)) + 'kt' : '--';
+        const sqk = _esc(ac.squawk || '--');
         const isEmergency = ac.squawk === '7500' || ac.squawk === '7600' || ac.squawk === '7700';
         const sqkStyle = isEmergency ? 'color:#ef4444;font-weight:bold;' : '';
-        html += `<tr class="adsb-row" onclick="focusAdsbAircraft('${ac.hex}')">` +
+        // hex goes in a data attribute (escaped) + one delegated listener — an
+        // inline onclick="…('${hex}')" let a crafted hex run script.
+        html += `<tr class="adsb-row" data-hex="${_esc(ac.hex)}">` +
           `<td style="color:var(--accent-cyan);">${label}</td>` +
           `<td style="color:${color};font-weight:600;">${aglStr}</td>` +
-          `<td>${ac.distNm} nm</td>` +
+          `<td>${_esc(ac.distNm)} nm</td>` +
           `<td>${gs}</td>` +
           `<td style="${sqkStyle}">${sqk}</td>` +
           `</tr>`;
       }
       html += '</tbody></table>';
       listEl.innerHTML = html;
+      if (!listEl._adsbRowClick) {
+        listEl._adsbRowClick = true;
+        listEl.addEventListener('click', e => {
+          const row = e.target && e.target.closest ? e.target.closest('tr[data-hex]') : null;
+          if (row && listEl.contains(row)) focusAdsbAircraft(row.getAttribute('data-hex'));
+        });
+      }
     }
   }
 }
@@ -7889,7 +10328,8 @@ function stopAdsbPolling() {
   S._adsbHiresCache = null;
   if (S.mapLayers.adsb_aircraft) S.mapLayers.adsb_aircraft.clearLayers();
   if (S.mapLayers.adsb_trails) S.mapLayers.adsb_trails.clearLayers();
-  if (S._adsbEnabled) renderAdsbTab();
+  // No poll has answered yet: neutral "waiting", never an all-clear list.
+  if (S._adsbEnabled) _renderAdsbWaiting();
   else _renderAdsbDisabled();
   const statusEl = document.getElementById('adsbPollStatus');
   if (statusEl) statusEl.textContent = S._adsbEnabled ? 'Idle' : 'Disabled';
@@ -7911,6 +10351,21 @@ function _renderAdsbDisabled() {
   if (emergencyEl) emergencyEl.innerHTML = msg;
   const listEl = document.getElementById('adsbAircraftList');
   if (listEl) listEl.innerHTML = msg;
+}
+
+// Both traffic lists at once (emergency squawks + aircraft table).
+function _setAdsbListsMsg(html) {
+  ['adsbEmergencyList', 'adsbAircraftList'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = html;
+  });
+}
+
+// Polling (re)starting with no answer yet: neutral, not "No aircraft detected".
+function _renderAdsbWaiting() {
+  ['adsbCount', 'adsbNearest', 'adsbNearestAlt', 'adsbLowCount'].forEach(id => { setText(id, '--'); setColor(id, null); });
+  setText('adsbRadius', S.adsbSearchRadiusNm ? S.adsbSearchRadiusNm + ' nm' : '-- nm');
+  _setAdsbListsMsg('<span style="color:var(--text-muted);">Waiting for ADS-B data — traffic not yet checked</span>');
 }
 
 function toggleAdsbPolling() {
@@ -7969,9 +10424,12 @@ function initTimeBar() {
       e.preventDefault();
       onMove(e.touches[0].clientX);
       const tm = ev => onMove(ev.touches[0].clientX);
-      const te = () => { document.removeEventListener('touchmove', tm); document.removeEventListener('touchend', te); };
+      // touchcancel too (OS gesture, incoming call): otherwise the move handler
+      // stays attached and every later page touch scrubs the time bar.
+      const te = () => { document.removeEventListener('touchmove', tm); document.removeEventListener('touchend', te); document.removeEventListener('touchcancel', te); };
       document.addEventListener('touchmove', tm);
       document.addEventListener('touchend', te);
+      document.addEventListener('touchcancel', te);
     });
   }
 
@@ -7987,7 +10445,7 @@ function _updateTimeBar(frac) {
   S.timeIdx = idx;
 
   // Update scrubber position
-  const pct = (idx / (n - 1)) * 100;
+  const pct = n > 1 ? (idx / (n - 1)) * 100 : 0; // a 1-hour forecast would be 0/0 = NaN%
   const fill = document.getElementById('tbFill');
   const thumb = document.getElementById('tbThumb');
   if (fill) fill.style.width = pct + '%';
@@ -8031,10 +10489,13 @@ function _updateWindArrow(dir, speed) {
   }
 
   const len = Math.min(30, 14 + speed * 0.6); // arrow length scales with speed
+  // `dir` is the meteorological FROM bearing; the north-pointing glyph is
+  // rotated to point DOWNWIND (drift direction), matching windArrowsKml.
+  const toward = (Number(dir) + 180) % 360;
   const svgHtml = `<svg width="60" height="60" viewBox="0 0 60 60" style="overflow:visible;filter:drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000);">
     <defs><marker id="wah" markerWidth="6" markerHeight="5" refX="3" refY="2.5" orient="auto"><polygon points="0 0,6 2.5,0 5" fill="#3d8bfd"/></marker></defs>
     <line x1="30" y1="30" x2="30" y2="${30 - len}" stroke="#3d8bfd" stroke-width="2.5" marker-end="url(#wah)"
-          transform="rotate(${dir}, 30, 30)"/>
+          transform="rotate(${toward}, 30, 30)"/>
     <circle cx="30" cy="30" r="3" fill="#3d8bfd" opacity="0.6"/>
   </svg>`;
 
@@ -8279,8 +10740,17 @@ function computeOpsData(snap) {
   // Multi-factor bird strike risk assessment (follows the selected timeline hour
   // when one is set; falls back to the real clock for no-arg/test callers).
   const when = snap._time ? new Date(snap._time) : new Date();
-  const month = when.getMonth();
-  const hour = when.getHours();
+  // Month/hour at the MISSION location (S.wx.missionTz), not the device's zone;
+  // device-local only when the zone is unknown.
+  let month = when.getMonth(), hour = when.getHours();
+  const birdTz = S.wx && S.wx.missionTz;
+  if (birdTz) {
+    try {
+      const p = new Intl.DateTimeFormat('en-US', { timeZone: birdTz, month: 'numeric', hour: 'numeric', hourCycle: 'h23' }).formatToParts(when);
+      const g = t => Number((p.find(x => x.type === t) || {}).value);
+      if (Number.isFinite(g('month')) && Number.isFinite(g('hour'))) { month = g('month') - 1; hour = g('hour') % 24; }
+    } catch (_) { /* unknown zone: device-local */ }
+  }
   let birdScore = 0;
   const factors = [];
 
@@ -8314,16 +10784,24 @@ function computeOpsData(snap) {
 
   // Water proximity factor (0-2 points) — check elevation data for low-lying flat areas
   // Also check if terrain features indicate valleys/water corridors
+  // "No water" is a finding only when its inputs loaded: the terrain AND the
+  // NHD streams/lakes lookup. Missing data stays Unknown (never green), and a
+  // missing elevation is not a number (`null < 1000` used to read as true).
   let waterText = 'Unknown', waterLevel = 'amber';
-  const hasLowTerrain = S.elev && S.elev.min != null && S.elev.min < 500;
-  const hasWetlandTerrain = S.elev && S.elev.range != null && S.elev.range < 100 && S.elev.center < 1000;
-  const nearWater = S.protectedAreas && S.protectedAreas.dams && S.protectedAreas.dams.length > 0;
+  const ev = S.elev || {};
+  const terrainKnown = Number.isFinite(ev.min) && Number.isFinite(ev.range) && Number.isFinite(ev.center);
+  const hasLowTerrain = Number.isFinite(ev.min) && ev.min < 500;
+  const hasWetlandTerrain = Number.isFinite(ev.range) && Number.isFinite(ev.center) && ev.range < 100 && ev.center < 1000;
+  const nhdCount = (S.mapLayers && S.mapLayers.nhd_water && S.mapLayers.nhd_water.getLayers) ? S.mapLayers.nhd_water.getLayers().length : 0;
+  const waterMeta = S.sectionMeta && S.sectionMeta.water;
+  const waterChecked = !!(waterMeta && (waterMeta.status === 'live' || waterMeta.status === 'cached'));
+  const nearWater = (S.protectedAreas && S.protectedAreas.dams && S.protectedAreas.dams.length > 0) || nhdCount > 0;
   if (nearWater || hasWetlandTerrain) {
     birdScore += 2; waterText = 'Water/wetland nearby — waterfowl likely'; waterLevel = 'red';
     factors.push('Near water');
   } else if (hasLowTerrain) {
     birdScore += 1; waterText = 'Low terrain — possible watercourses'; waterLevel = 'amber';
-  } else {
+  } else if (terrainKnown && waterChecked) {
     birdScore += 0; waterText = 'No water features detected'; waterLevel = 'green';
   }
   setText('opsBirdWater', waterText);
@@ -8394,6 +10872,11 @@ function computeOpsData(snap) {
 }
 
 function computeAssessment(snap) {
+  // A new area's banner stays in its loading state until the weather for it
+  // has answered (or failed): judging it without any weather would only list
+  // "unavailable" for every weather limit. The request gives up after
+  // WX_TIMEOUT_MS, so this cannot wait forever.
+  if (_areaAwaits('weather')) { _renderAssessmentLoading(); return; }
   snap = snap || snapshotAtIdx(S.timeIdx || 0);
   // Live, effective thresholds (defaults < active profile < edited inputs).
   const thresholds = readActiveThresholds();
@@ -8410,6 +10893,11 @@ function computeAssessment(snap) {
   const addLimit = msg => { result.level = 'NO-GO'; result.issues.push(msg); };
   const addAdvisory = msg => { if (result.level === 'GO') result.level = 'CAUTION'; result.cautions.push(msg); };
 
+  // Checks that have not answered yet for this (new) area: nothing below can
+  // speak for them, and the banner must not read clean in the meantime.
+  const stillLoading = _areaAwaitingLabels();
+  if (stillLoading.length) addAdvisory('Still loading, not yet checked for this area: ' + stillLoading.join(', '));
+
   // Observed-METAR cloud-clearance + minimum-visibility gate (Part 107 §107.51(c)).
   // Current-time observation from the nearest reporting station; applied to every
   // timeline hour (the banner notes overlays are current-time when scrubbing).
@@ -8419,8 +10907,12 @@ function computeAssessment(snap) {
   const metarAge = (S.metar && S.metar.ok) ? metarAgeState(S.metar) : null;
   if (S.metar && S.metar.ok && (metarAge === 'current' || metarAge === 'retained')) {
     const cc = assessCloudClearance(S.metar.ceilingFt, S.metar.visSm, thresholds.maxAltAGL, thresholds);
-    cc.issues.forEach(s => addLimit(`${s} (${S.metar.station})`));
-    cc.cautions.forEach(s => addAdvisory(`${s} (${S.metar.station})`));
+    const srcTxt = metarSourcesText(S.metar);
+    cc.issues.forEach(s => addLimit(`${s} (${srcTxt})`));
+    cc.cautions.forEach(s => addAdvisory(`${s} (${srcTxt})`));
+    const missing = [S.metar.ceilingUnknown && 'sky condition/ceiling', S.metar.visSm == null && 'visibility'].filter(Boolean);
+    const checked = S.metar.stationsChecked ? `any of the ${S.metar.stationsChecked} nearby stations checked` : S.metar.station;
+    if (missing.length) addAdvisory(`Observed ${missing.join(' and ')} not reported by ${checked} — check current METAR before flight`);
   }
   // A failed / empty METAR check is not "no ceiling or visibility limit".
   // Nor is an observation that is not CURRENT (fetched old, or aged since).
@@ -8456,12 +10948,12 @@ function computeAssessment(snap) {
     const c = S.areaCenter;
     const danger = S.avalanche.find(f => {
       const p = f.properties || {};
-      if (!((p.danger_level != null && p.danger_level >= 3) || p.warning)) return false;
+      if (!((p.danger_level != null && p.danger_level >= 3) || avalancheWarningActive(p))) return false;
       return geoJsonOuterRings(f.geometry).some(r => pointInPolygon(c.lat, c.lng, r));
     });
     if (danger) {
       const p = danger.properties || {};
-      addAdvisory(p.warning ? 'Avalanche warning in effect for area' : `Avalanche danger level ${p.danger_level} — ground-team hazard`);
+      addAdvisory(avalancheWarningActive(p) ? 'Avalanche warning in effect for area' : `Avalanche danger level ${p.danger_level} — ground-team hazard`);
     }
   }
 
@@ -8524,7 +11016,7 @@ function computeAssessment(snap) {
   // request failed with no cached copy) is UNVERIFIED — skipping the block
   // used to leave a NOMINAL banner over an area nobody checked.
   const FAA_UNVERIFIED_HINT = 'check B4UFLY / LAANC and the current sectional before flight';
-  if (S.currentArea && !S.faaAirspace) {
+  if (S.currentArea && !S.faaAirspace && !_areaAwaits('airspace')) {
     addAdvisory('FAA airspace UNVERIFIED — no FAA airspace data loaded for this area; ' + FAA_UNVERIFIED_HINT);
   }
   if (S.faaAirspace) {
@@ -8543,7 +11035,7 @@ function computeAssessment(snap) {
     }
     // NO-GO: active TFR
     if (S.faaAirspace.tfrs && S.faaAirspace.tfrs.features && S.faaAirspace.tfrs.features.length > 0) {
-      addLimit('Active TFR: ' + S.faaAirspace.tfrs.features.map(f => f.properties.NAME || 'TFR').join(', '));
+      addLimit('Active TFR: ' + S.faaAirspace.tfrs.features.map(f => (f.properties || {}).NAME || 'TFR').join(', '));
     }
     // NO-GO: prohibited airspace — from the SUA P-types AND the dedicated
     // Prohibited_Areas layer, so a failed SUA lookup cannot hide a P-area the
@@ -8556,13 +11048,14 @@ function computeAssessment(snap) {
     }
     // NO-GO: national security UAS restrictions
     if (S.faaAirspace.nsRestrictions && S.faaAirspace.nsRestrictions.features && S.faaAirspace.nsRestrictions.features.length > 0) {
-      addLimit('NS UAS restriction: ' + S.faaAirspace.nsRestrictions.features.map(f => f.properties.NAME || 'NS area').join(', '));
+      addLimit('NS UAS restriction: ' + S.faaAirspace.nsRestrictions.features.map(f => nsRestrictionName(f, 'NS area')).join(', '));
     }
-    // CAUTION: Class B/C/D without LAANC
+    // CAUTION: Class B/C/D (or a Class E surface area) without LAANC
     if (S.faaAirspace.classAirspace && S.faaAirspace.classAirspace.features) {
       const controlled = S.faaAirspace.classAirspace.features.filter(f => {
-        const cls = (f.properties.CLASS || '').charAt(0);
-        return cls === 'B' || cls === 'C' || cls === 'D';
+        const p = f.properties || {};
+        const cls = (p.CLASS || '').charAt(0);
+        return cls === 'B' || cls === 'C' || cls === 'D' || (cls === 'E' && isClassESurfaceArea(p));
       });
       if (controlled.length > 0) {
         const hasLaanc = S.faaAirspace.laanc && S.faaAirspace.laanc.features && S.faaAirspace.laanc.features.length > 0;
@@ -8571,7 +11064,7 @@ function computeAssessment(snap) {
     }
     // CAUTION: MOA present
     if (S.faaAirspace.sua && S.faaAirspace.sua.features) {
-      const moas = S.faaAirspace.sua.features.filter(f => (f.properties.TYPE_CODE || '').startsWith('M'));
+      const moas = S.faaAirspace.sua.features.filter(f => ((f.properties || {}).TYPE_CODE || '').startsWith('M'));
       if (moas.length > 0) addAdvisory('MOA active — check with ATC');
     }
   }
@@ -8676,18 +11169,28 @@ function computeAssessment(snap) {
     }
   }
 
-  // No verdict word: the banner names what was found and lists every item
-  // (limits first, then advisories); the decision stays with the RPIC.
-  const display = assessmentDisplay(result);
-
-  // Append staleness warning if data is older than 30 minutes
+  // Staleness: data older than 30 minutes is a real advisory (counted in the
+  // badge, listed in S.assessment.advisories), not text tacked on afterwards.
   if (typeof _lastDataTimestamp !== 'undefined' && _lastDataTimestamp) {
     const dataAge = Date.now() - _lastDataTimestamp;
     if (dataAge > 30 * 60 * 1000) {
       const ageStr = typeof formatAge === 'function' ? formatAge(dataAge) : Math.round(dataAge / 60000) + 'm';
-      display.text = (display.text ? display.text + ' | ' : '') + 'DATA STALE (' + ageStr + ' old) — refresh recommended';
+      addAdvisory('DATA STALE (' + ageStr + ' old) — refresh recommended');
     }
   }
+
+  // Data-source errors and in-flight updates lead the advisories, so a glance
+  // at the banner shows which checks could not (yet) speak for this area.
+  const dsAdv = S.areaCenter ? dataSourceAdvisories(dataSourceRows()) : [];
+  S._dsAdvisorySig = dsAdv.join('|');
+  if (dsAdv.length) {
+    if (result.level === 'GO') result.level = 'CAUTION';
+    result.cautions = dsAdv.concat(result.cautions.filter(c => dsAdv.indexOf(c) < 0));
+  }
+
+  // No verdict word: the banner names what was found and lists every item
+  // (limits first, then advisories); the decision stays with the RPIC.
+  const display = assessmentDisplay(result);
 
   S.assessment = { level: result.level, label: display.label, cls: display.cls, limits: display.limits, advisories: display.advisories, text: display.text };
   const badge = document.getElementById('assessBadge');
@@ -8697,6 +11200,7 @@ function computeAssessment(snap) {
   textEl.textContent = display.text;
   textEl.title = display.text; // full listing on hover while collapsed to one line
   renderAssessProfile();
+  if (typeof checkAndNotify === 'function') checkAndNotify(S.assessment); // no-op unless notifications enabled; fires on entry into limits only
 }
 
 // "Limits from Config profile: <name>" under the advisories: which Config →
@@ -8766,7 +11270,10 @@ const EXPORT_DISCLAIMER = 'Advisory only \u2014 NOT a complete inventory. Wires,
   'NOTAMs from these public datasets are frequently incomplete. Verify against official FAA sources ' +
   '(B4UFLY / LAANC, current sectional, FAA TFR & NOTAM search) and a visual scan of the area before flight.';
 // Keys whose folder carries the disclaimer (wire_* handled by prefix).
-const EXPORT_DISCLAIMER_KEYS = new Set(['faa_tfr', 'tfr_imported', 'notam_imported', 'faa_obstacles', 'emergency_lz']);
+const EXPORT_DISCLAIMER_KEYS = new Set([
+  'faa_tfr', 'tfr_imported', 'notam_imported', 'faa_obstacles', 'emergency_lz',
+  'osm_poles', 'osm_substations', 'osm_aviation_sports', 'osm_sensitive_sites', 'osm_barriers',
+]);
 
 function _exportNeedsDisclaimer(key) {
   return key.indexOf('wire_') === 0 || EXPORT_DISCLAIMER_KEYS.has(key);
@@ -8774,7 +11281,7 @@ function _exportNeedsDisclaimer(key) {
 
 // Data-summary sections shown at the area centre (shared by KML + GeoJSON export).
 const EXPORT_SUMMARY_SECTIONS = [
-  { id: 'expWxData', name: 'Weather', fields: ['wxTemp','wxFeels','wxDew','wxHumidity','wxPressure','wxDensity','wxVis','wxCloud','wxCeiling','wxConditions','wxPrecip','wxLightning','wxUV','wxKp','wxIcing','wxFire','wxAQI'] },
+  { id: 'expWxData', name: 'Weather', fields: ['wxTemp','wxFeels','wxDew','wxHumidity','wxPressure','wxDensity','wxVis','wxCloud','wxCeiling','wxObsVis','wxConditions','wxPrecip','wxLightning','wxUV','wxKp','wxIcing','wxFire','wxAQI'] },
   { id: 'expWindData', name: 'Wind Profile', fields: ['windMax','windGustMax','windDir','windImpact'] },
   { id: 'expAirspace', name: 'Airspace', fields: ['airClass','airLAANC','airLAANCAlt','airNearAirport','airNearDist'] },
   { id: 'expTerrain', name: 'Terrain', fields: ['terrMin','terrMax','terrRange','terrLaunch','terrClass','terrSlope','terrVeg','terrCell'] },
@@ -8794,6 +11301,9 @@ function _exportSummaryDesc(s) {
 // Map a map-layer key to one of the shared KML <Style> ids (see KML_STYLE_DEFS).
 function _exportStyleForLayer(key) {
   if (key.indexOf('wire_') === 0) return 'wire';
+  if (typeof OSM_EXTRA_LAYERS !== 'undefined' && OSM_EXTRA_LAYERS[key] && OSM_EXTRA_LAYERS[key].kmlStyle) {
+    return OSM_EXTRA_LAYERS[key].kmlStyle;
+  }
   const m = {
     faa_tfr: 'restrict', tfr_imported: 'restrict', faa_prohibited: 'restrict',
     faa_ns_restrictions: 'restrict', notam_imported: 'restrict', nws_alerts: 'restrict',
@@ -8830,32 +11340,63 @@ function _polyRingsGroups(latlngs) {
 // A record is: { kind:'point'|'line'|'polygon', name, description, styleId,
 //   lat,lng | coords:[[lat,lng],...] | rings:[[[lat,lng],...], ...] }.
 
+// Test for "this part's bounding box comes within the area's bounds, padded by
+// the area's own size and at least ~10 km". Null with no area drawn (nothing
+// to clip against: every part is kept).
+function _exportNearAreaTest() {
+  const b = S.areaBounds;
+  if (!b || typeof b.getSouth !== 'function') return null;
+  const padLat = Math.max(b.getNorth() - b.getSouth(), 0.09);
+  const padLng = Math.max(b.getEast() - b.getWest(), 0.12);
+  const s = b.getSouth() - padLat, n = b.getNorth() + padLat, w = b.getWest() - padLng, e = b.getEast() + padLng;
+  return pts => {
+    let ps = 90, pn = -90, pw = 180, pe = -180;
+    for (const p of pts) { if (p[0] < ps) ps = p[0]; if (p[0] > pn) pn = p[0]; if (p[1] < pw) pw = p[1]; if (p[1] > pe) pe = p[1]; }
+    return pts.length > 0 && pn >= s && ps <= n && pe >= w && pw <= e;
+  };
+}
+
 // Convert every popup-bearing feature in a layer group into export records.
 function _exportLayerRecords(key, group) {
   const styleId = _exportStyleForLayer(key);
   const fallback = _aggMeta(key).label || 'Feature';
   const recs = [];
+  // Multi-part features can span far beyond the area: the land-status layer
+  // holds statewide multipolygons (~9,000 parts, ~170k vertices, of which a
+  // few dozen are near the area). Parts of a MULTI-part feature that do not
+  // come within the area's padded bounds are left out of the file; a
+  // single-part feature is always kept (a bbox query already matched it).
+  const near = _exportNearAreaTest();
+  const keepParts = (parts, ptsOf) => (parts.length > 1 && near) ? parts.filter(p => near(ptsOf(p))) : parts;
   eachPopupLayer(group, pl => {
     let html = '';
     try { html = _aggContentToHtml(pl.getPopup().getContent()); } catch (e) { html = ''; }
     const name = _exportPlainText(html).slice(0, 48) || fallback;
     // Descriptions are plain text (no HTML markup) so they read cleanly in CalTopo notes.
     const description = (typeof htmlToPlainText === 'function') ? htmlToPlainText(html) : html;
-    try {
-      if (typeof L !== 'undefined' && L.Polygon && pl instanceof L.Polygon) {
-        _polyRingsGroups(pl.getLatLngs()).forEach(rings => {
-          recs.push({ kind: 'polygon', name, styleId, description, rings });
-        });
-      } else if (typeof L !== 'undefined' && L.Polyline && pl instanceof L.Polyline) {
-        const segs = [];
-        const collect = a => { if (!Array.isArray(a)) return; if (a.length && a[0] && typeof a[0].lat === 'number') segs.push(a); else a.forEach(collect); };
-        collect(pl.getLatLngs());
-        segs.forEach(seg => { recs.push({ kind: 'line', name, styleId, description, coords: seg.map(p => [p.lat, p.lng]) }); });
-      } else if (pl.getLatLng) {
-        const ll = pl.getLatLng();
-        recs.push({ kind: 'point', name, styleId, description, lat: ll.lat, lng: ll.lng });
-      }
-    } catch (e) { /* skip malformed feature */ }
+    // A popup bound on a group (the L.geoJSON wrapper most layers use) covers
+    // every leaf geometry inside it — descend, reusing the group's name/description.
+    const emit = (lyr) => {
+      try {
+        if (typeof L !== 'undefined' && L.Polygon && lyr instanceof L.Polygon) {
+          keepParts(_polyRingsGroups(lyr.getLatLngs()), rings => rings[0] || []).forEach(rings => {
+            recs.push({ kind: 'polygon', name, styleId, description, rings });
+          });
+        } else if (typeof L !== 'undefined' && L.Polyline && lyr instanceof L.Polyline) {
+          const segs = [];
+          const collect = a => { if (!Array.isArray(a)) return; if (a.length && a[0] && typeof a[0].lat === 'number') segs.push(a); else a.forEach(collect); };
+          collect(lyr.getLatLngs());
+          keepParts(segs.map(seg => seg.map(p => [p.lat, p.lng])), c => c)
+            .forEach(coords => { recs.push({ kind: 'line', name, styleId, description, coords }); });
+        } else if (lyr.getLatLng) {
+          const ll = lyr.getLatLng();
+          recs.push({ kind: 'point', name, styleId, description, lat: ll.lat, lng: ll.lng });
+        } else if (lyr.getLayers) {
+          lyr.getLayers().forEach(emit);
+        }
+      } catch (e) { /* skip malformed feature */ }
+    };
+    emit(pl);
   });
   return recs;
 }
@@ -8931,7 +11472,7 @@ function _exportAirportRecords() {
     const description = [
       `${a.icao || ''} — ${a.name || ''}`.trim(),
       typeLabel ? `Type: ${typeLabel}` : '',
-      a.elevation_ft ? `Elevation: ${a.elevation_ft} ft` : '',
+      (a.elevation_ft != null && a.elevation_ft !== '' && isFinite(a.elevation_ft)) ? `Elevation: ${a.elevation_ft} ft` : '',
       a.municipality ? `Municipality: ${a.municipality}` : '',
     ].filter(Boolean).join('\n');
     recs.push({ kind: 'point', name: a.icao || a.name || 'Airport', styleId: isHeli ? 'heliport' : 'airport', description, lat: a.lat, lng: a.lng });
@@ -9107,12 +11648,13 @@ function buildSunWindFolders() {
   const times = hourly && hourly.time;
   if (!c || !times) return folders;
   const lengthM = _exportArrowLengthM();
+  const timeZone = (S.wx && S.wx.missionTz) || undefined; // hour labels in mission-local time
   if (document.getElementById('expSun')?.checked && typeof sunArrowsKml === 'function') {
-    folders += kmlFolder('Sun Position (hourly, daylight only)', sunArrowsKml(c.lat, c.lng, times, c.lat, c.lng, { lengthM }),
+    folders += kmlFolder('Sun Position (hourly, daylight only)', sunArrowsKml(c.lat, c.lng, times, c.lat, c.lng, { lengthM, timeZone }),
       { description: 'Hourly bearing lines pointing toward the sun over the next 24 h (omitted while the sun is below the horizon). Drag the Google Earth time slider to animate.' });
   }
   if (document.getElementById('expWind')?.checked && typeof windArrowsKml === 'function') {
-    folders += kmlFolder('Wind (hourly)', windArrowsKml(times, hourly.wind_direction_10m, hourly.wind_speed_10m, hourly.wind_gusts_10m, c.lat, c.lng, { lengthM }),
+    folders += kmlFolder('Wind (hourly)', windArrowsKml(times, hourly.wind_direction_10m, hourly.wind_speed_10m, hourly.wind_gusts_10m, c.lat, c.lng, { lengthM, timeZone }),
       { description: 'Hourly wind bearing lines for the next 24 h. Line points DOWNWIND (drift direction); label gives the meteorological FROM bearing, speed and gust. Drag the time slider to animate.' });
   }
   return folders;
@@ -9131,7 +11673,9 @@ function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = filename; a.click();
-  URL.revokeObjectURL(url);
+  // Revoking synchronously can cancel the download before the browser has read
+  // the blob (Safari/Firefox) — release it once the download has started.
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) { /* already gone */ } }, 30000);
 }
 
 // RFC-4122 v4 id for CalTopo GeoJSON features (crypto where available).
@@ -9248,7 +11792,13 @@ function exportRasterKmz(layerId, ref) {
 }
 
 function exportAllViewshedKmz() {
-  (S.viewsheds || []).filter(r => r.grid && r.mask).forEach(rec => exportRasterKmz('viewshed', rec.id));
+  const seen = {};
+  (S.viewsheds || []).filter(r => r.grid && r.mask).forEach(rec => {
+    let slug = viewshedFilenameSlug(rec.name);
+    if (seen[slug]) { seen[slug]++; slug = slug + '_' + seen[slug]; } else { seen[slug] = 1; }
+    // Same de-dup as exportAllViewshedGeoTiffs — two "Observer" records must not share a filename.
+    exportRasterKmz('viewshed', Object.assign({}, rec, { name: slug }));
+  });
 }
 
 function openExport() {
@@ -9312,6 +11862,9 @@ function populateExportModal() {
   _setExportRasterRow('expViewshedVec', 'expViewshedVecRow', nViewsheds > 0, true);
   const vv = document.getElementById('expViewshedVecLabel');
   if (vv) vv.textContent = `Viewsheds (${nViewsheds}) → vector polygons (in the KML / GeoJSON file)`;
+  // Response route: offered only when one is computed, and OFF by default —
+  // the line starts at the responder's own location.
+  _setExportRasterRow('expResponse', 'expResponseRow', _exportResponseRecords().length > 0, false);
 }
 
 function doExport() {
@@ -9346,10 +11899,16 @@ function doExport() {
       { description: 'Simplified vector outlines of each observer viewshed. Low-poly by design — the GeoTIFF/KMZ raster export is authoritative.' });
   }
 
+  // 3c. Response route(s) — only when ticked (the line starts at the responder's location)
+  if (document.getElementById('expResponse')?.checked) {
+    const rrecs = _exportResponseRecords();
+    if (rrecs.length) folders += kmlFolder('Response Route', rrecs.map(recordToKml).join(''), { description: RESPONSE_CAVEAT });
+  }
+
   // 4. Hourly sun + wind bearing lines
   folders += buildSunWindFolders();
 
-  const kml = kmlDocument(`SAR Preflight Intel \u2014 ${ts}`, kmlStyles(), folders, EXPORT_DISCLAIMER);
+  const kml = kmlDocument(`UAS Preflight Demo \u2014 ${ts}`, kmlStyles(), folders, EXPORT_DISCLAIMER);
   downloadBlob(new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' }), `SAR_Preflight_${ts}.kml`);
 
   // 5. Canopy raster + one raster per observer viewshed (GeoTIFF for CalTopo, KMZ for Google Earth)
@@ -9403,6 +11962,16 @@ function doExportGeoJson() {
       const fid = _uuid();
       features.push(geojsonFolderFeature(fid, 'Viewshed Polygons'));
       vrecs.forEach(r => { const f = recordToGeoJsonFeature(r, fid, _uuid()); if (f) features.push(f); });
+    }
+  }
+
+  // 3c. Response route(s) — only when ticked (the line starts at the responder's location).
+  if (document.getElementById('expResponse')?.checked) {
+    const rrecs = _exportResponseRecords();
+    if (rrecs.length) {
+      const fid = _uuid();
+      features.push(geojsonFolderFeature(fid, 'Response Route'));
+      rrecs.forEach(r => { const f = recordToGeoJsonFeature(r, fid, _uuid()); if (f) features.push(f); });
     }
   }
 
@@ -9482,6 +12051,12 @@ function switchTab(tab) {
   const btn = document.querySelector(`.tab-btn[data-tab="${tab}"]`);
   if (btn) btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
   if (tab === 'notams' && typeof renderAutoCheckStatus === 'function') renderAutoCheckStatus();
+  if (tab === 'config' && document.getElementById('osmPacksSection')) {
+    _loadInstalledOsmPacks(false).then(() => renderOsmPackUI()).catch(() => {});
+    if (!S._osmManifestLoaded && typeof fetch === 'function' && ((typeof isOnline !== 'function') || isOnline())) {
+      refreshOsmPackManifests(false).catch(() => {});
+    }
+  }
 }
 
 // Helpers for the layer-control rows added below (used by the newer overlays).
@@ -9588,11 +12163,12 @@ function buildLayerControl() {
     }
   }
 
-  // Facilities section: airports + cell towers + emergency LZs
+  // Facilities section: airports + cell towers + emergency LZs + OSM pack facilities
   const hasAirports = S.mapLayers.airports && S.mapLayers.airports.getLayers().length > 0;
   const hasTowers = S.mapLayers.cell_towers && S.mapLayers.cell_towers.getLayers().length > 0;
   const hasLZs = S.mapLayers.emergency_lz && S.mapLayers.emergency_lz.getLayers().length > 0;
-  if (hasAirports || hasTowers || hasLZs || _layerHasFeatures('hospitals')) {
+  if (hasAirports || hasTowers || hasLZs || _layerHasFeatures('hospitals') || _layerHasFeatures('buildings')
+      || _layerHasFeatures('osm_aviation_sports') || _layerHasFeatures('osm_emergency_stations') || _layerHasFeatures('osm_sensitive_sites')) {
     html += _sectionOpen('facilities', 'Facilities');
     if (hasAirports) {
       const airportCount = S.mapLayers.airports.getLayers().length;
@@ -9609,6 +12185,9 @@ function buildLayerControl() {
       </div>`;
     }
     if (_layerHasFeatures('hospitals')) html += _layerRow('hospitals', '#ef4444', 'Hospitals / LZs');
+    if (_layerHasFeatures('osm_aviation_sports')) html += _layerRow('osm_aviation_sports', '#38bdf8', 'Airstrips / Paragliding / RC');
+    if (_layerHasFeatures('osm_emergency_stations')) html += _layerRow('osm_emergency_stations', '#f87171', 'Fire / Police / SAR Stations');
+    if (_layerHasFeatures('osm_sensitive_sites')) html += _layerRow('osm_sensitive_sites', '#c084fc', 'Sensitive Sites (Part 107)');
     if (_layerHasFeatures('buildings')) html += _layerRow('buildings', '#9ca3af', 'Buildings (OSM, 3D)');
     // LZ markers removed — elevation grid too coarse for reliable LZ placement.
     // Terrain tab shows suitability assessment instead.
@@ -9787,7 +12366,7 @@ function buildLayerControl() {
 
   const wireCounts = Object.assign({}, S.wireHazardCounts, S.utilityWireCounts);
   const totalWires = Object.values(wireCounts).reduce((a, b) => a + b, 0);
-  if (totalWires > 0) {
+  if (totalWires > 0 || _layerHasFeatures('osm_substations') || _layerHasFeatures('osm_poles')) {
     html += _sectionOpen('wires', 'Wire Hazards');
     Object.entries(WIRE_CATEGORIES).forEach(([k, info]) => {
       const count = wireCounts[k] || 0;
@@ -9798,17 +12377,48 @@ function buildLayerControl() {
         <div class="layer-check"></div><div class="layer-color" style="background:${info.color}"></div><span>${info.label} (${count})</span>
       </div>`;
     });
+    if (_layerHasFeatures('osm_substations')) html += _layerRow('osm_substations', '#fb923c', 'Substations &amp; Plants (OSM)');
+    if (_layerHasFeatures('osm_poles')) {
+      const pm = S._osmExtraMeta && S._osmExtraMeta.osm_poles;
+      if (pm && pm.truncated) {
+        const on = S.map.hasLayer(S.mapLayers.osm_poles);
+        html += `<div class="layer-item${on ? ' active' : ''}" data-layer="osm_poles" onclick="toggleLayer('osm_poles',this)">
+          <div class="layer-check"></div><div class="layer-color" style="background:#fde047"></div><span>Utility Poles (OSM) (${pm.shown}/${pm.total} cap)</span>
+        </div>`;
+      } else {
+        html += _layerRow('osm_poles', '#fde047', 'Utility Poles (OSM)');
+      }
+    }
     html += _sectionClose();
   }
-  // Ground Access section: forest roads/trails, MVUM, BLM routes
-  if (_layerHasFeatures('usfs_roads') || _layerHasFeatures('usfs_trails') || _layerHasFeatures('mvum_roads') || _layerHasFeatures('mvum_trails') || _layerHasFeatures('blm_gtlf') || _layerHasFeatures('trails')) {
+  // Ground Access section: forest roads/trails, MVUM, BLM routes, OSM pack access layers
+  if (_layerHasFeatures('usfs_roads') || _layerHasFeatures('usfs_trails') || _layerHasFeatures('mvum_roads') || _layerHasFeatures('mvum_trails') || _layerHasFeatures('blm_gtlf') || _layerHasFeatures('trails') || _layerHasFeatures('response_route')
+      || _layerHasFeatures('osm_unnamed_tracks') || _layerHasFeatures('osm_barriers') || _layerHasFeatures('osm_staging') || _layerHasFeatures('osm_railways')) {
     html += _sectionOpen('ground_access', 'Ground Access');
+    if (_layerHasFeatures('response_route')) {
+      const rrOn = S.map.hasLayer(S.mapLayers.response_route);
+      // Raw row (not _layerRow): the group holds line pieces + markers, so its count means nothing.
+      html += `<div class="layer-item${rrOn ? ' active' : ''}" data-layer="response_route" onclick="toggleLayer('response_route',this)">
+      <div class="layer-check"></div><div class="layer-color" style="background:${RESPONSE_ROUTE_COLORS.road}"></div><span>Response Route</span>
+    </div>`;
+    }
     if (_layerHasFeatures('usfs_roads')) html += _layerRow('usfs_roads', '#c98a3a', 'NFS Roads');
     if (_layerHasFeatures('usfs_trails')) html += _layerRow('usfs_trails', '#8b5a2b', 'NFS Trails');
     if (_layerHasFeatures('mvum_roads')) html += _layerRow('mvum_roads', '#e0a458', 'MVUM Roads');
     if (_layerHasFeatures('mvum_trails')) html += _layerRow('mvum_trails', '#c97f3a', 'MVUM Trails');
     if (_layerHasFeatures('blm_gtlf')) html += _layerRow('blm_gtlf', '#84cc16', 'BLM Routes');
     if (_layerHasFeatures('trails')) html += _layerRow('trails', TRAILS_COLOR, 'Named Trails (OSM)');
+    if (_layerHasFeatures('osm_unnamed_tracks')) html += _layerRow('osm_unnamed_tracks', '#f9a8d4', 'Unnamed Tracks / Trails (OSM)');
+    if (_layerHasFeatures('osm_barriers')) html += _layerRow('osm_barriers', '#facc15', 'Road Gates / Fords / Passes');
+    if (_layerHasFeatures('osm_staging')) html += _layerRow('osm_staging', '#4ade80', 'Trailheads / Camps / Parking');
+    if (_layerHasFeatures('osm_railways')) html += _layerRow('osm_railways', '#94a3b8', 'Railways (OSM)');
+    html += _sectionClose();
+  }
+
+  // Landmarks & Peaks section (OSM offline pack)
+  if (_layerHasFeatures('osm_landmarks')) {
+    html += _sectionOpen('landmarks', 'Landmarks &amp; Peaks');
+    html += _layerRow('osm_landmarks', '#2dd4bf', 'Peaks &amp; Landmarks (OSM)');
     html += _sectionClose();
   }
 
@@ -9848,8 +12458,10 @@ function buildLayerControl() {
       const c = S.faaCharts[cid];
       const lid = 'chart_' + cid;
       const on = S.map.hasLayer(c.layer);
-      html += `<div class="layer-item${on ? ' active' : ''}" data-layer="${lid}" onclick="toggleLayer('${lid}',this)">
-        <div class="layer-check"></div><div class="layer-color" style="background:#e879f9"></div><span>${c.chartName}</span>
+      // Chart names come from user file names: escape, and read the id back
+      // from data-layer rather than splicing it into the onclick JS.
+      html += `<div class="layer-item${on ? ' active' : ''}" data-layer="${_esc(lid)}" onclick="toggleLayer(this.dataset.layer,this)">
+        <div class="layer-check"></div><div class="layer-color" style="background:#e879f9"></div><span>${_esc(c.chartName)}</span>
       </div>`;
     }
     html += _sectionClose();
@@ -9867,7 +12479,13 @@ function buildLayerControl() {
   // never be gated on the overlay already being displayed. Observers/viewshed
   // still appear only once they exist.
   const hasCanopy = !!(S.mapLayers.canopy && S.map.hasLayer(S.mapLayers.canopy));
-  const hasViewshed = !!(S.mapLayers.viewshed && S.map.hasLayer(S.mapLayers.viewshed));
+  // Viewshed row: present while a visible observer has a computed mask (NOT
+  // while attached — unchecking it, or the mobile zoom cap detaching it, used
+  // to delete the row and leave no way back); checked = the user's intent.
+  const hasViewshed = !!(S.mapLayers.viewshed
+    && (S.viewsheds || []).some(r => r && r.visible !== false && r.grid && r.mask));
+  const viewshedOn = hasViewshed && !!((S._overlayWanted && S._overlayWanted.viewshed)
+    || S.map.hasLayer(S.mapLayers.viewshed));
   const hasShadow = !!(S.mapLayers.shadow && S.map.hasLayer(S.mapLayers.shadow));
   const hasObservers = !!(S.mapLayers.observers && (S.viewsheds || []).length);
   // Inline slider under a checked raster row; its twin lives in the Terrain tab
@@ -9893,10 +12511,10 @@ function buildLayerControl() {
   </div>`;
   if (hasCanopy) html += _opacityRow('Canopy', 'setCanopyOpacity', _overlayOpacity('canopy', CANOPY_OVERLAY_OPACITY));
   if (hasViewshed) {
-    html += `<div class="layer-item active" data-layer="viewshed" onclick="toggleLayer('viewshed',this)">
+    html += `<div class="layer-item${viewshedOn ? ' active' : ''}" data-layer="viewshed" onclick="toggleLayer('viewshed',this)">
       <div class="layer-check"></div><div class="layer-color" style="background:#22c55e"></div><span>Viewshed</span>
     </div>`;
-    html += _opacityRow('Viewshed', 'setViewshedOpacity', _overlayOpacity('viewshed', VIEWSHED_OVERLAY_OPACITY));
+    if (viewshedOn) html += _opacityRow('Viewshed', 'setViewshedOpacity', _overlayOpacity('viewshed', VIEWSHED_OVERLAY_OPACITY));
   }
   html += `<div class="layer-item${hasShadow ? ' active' : ''}" data-layer="shadow" onclick="toggleLayer('shadow',this)">
     <div class="layer-check"></div><div class="layer-color" style="background:#0b1220;border:1px solid #475569"></div><span>Sun Shadow</span>
@@ -9982,6 +12600,9 @@ function setLayerVisible(id, on) {
   } else if (id === 'glm_lightning') {
     const layer = ensureGlmLayer();
     if (layer) { if (on) S.map.addLayer(layer); else S.map.removeLayer(layer); }
+  } else if (id === 'buildings' && S.mapLayers.buildings) {
+    // OSM footprints — also the visibility gate for the 3D prisms (sync3d below).
+    if (on) S.map.addLayer(S.mapLayers.buildings); else S.map.removeLayer(S.mapLayers.buildings);
   } else if (id === 'canopy' || id === 'shadow') {
     // These two OWN their fetch: checking the row must load the raster, not just
     // re-attach a layer that may not exist yet. Both re-run buildLayerControl.
@@ -10001,7 +12622,7 @@ function setLayerVisible(id, on) {
       if (S._parcelAbort) { try { S._parcelAbort.abort(); } catch (_) {} }
       _setParcelChip(null);
     }
-  } else if ((id === 'airports' || id === 'nws_alerts' || id === 'cell_towers' || id === 'fire_perimeters' || id === 'emergency_lz' || id === 'swap_radius' || id === 'dams' || id === 'wilderness' || id === 'national_parks' || id === 'adsb_aircraft' || id === 'adsb_trails' || id === 'viewshed' || id === 'observers' || id === 'public_lands' || id === 'nhd_water' || id === 'hospitals' || id === 'slope' || id === 'streets' || id === 'trails' || id === 'hms_smoke' || id === 'avalanche' || id.startsWith('wire_') || id.startsWith('faa_') || id.startsWith('chart_') || id.startsWith('tfr_') || id.startsWith('notam_') || id.startsWith('usfs_') || id.startsWith('mvum_') || id.startsWith('blm_') || id.startsWith('cell_')) && S.mapLayers[id]) {
+  } else if ((id === 'airports' || id === 'nws_alerts' || id === 'cell_towers' || id === 'fire_perimeters' || id === 'emergency_lz' || id === 'swap_radius' || id === 'dams' || id === 'wilderness' || id === 'national_parks' || id === 'adsb_aircraft' || id === 'adsb_trails' || id === 'viewshed' || id === 'observers' || id === 'public_lands' || id === 'nhd_water' || id === 'hospitals' || id === 'slope' || id === 'streets' || id === 'trails' || id === 'hms_smoke' || id === 'avalanche' || id === 'response_route' || id.startsWith('wire_') || id.startsWith('faa_') || id.startsWith('chart_') || id.startsWith('tfr_') || id.startsWith('notam_') || id.startsWith('usfs_') || id.startsWith('mvum_') || id.startsWith('blm_') || id.startsWith('cell_') || id.startsWith('osm_')) && S.mapLayers[id]) {
     if (id === 'viewshed') {
       // Keep the zoom-cap's "wanted" flag in sync — otherwise _applyOverlayZoomCap
       // re-adds the overlay on the next zoomend after it was unchecked here.
@@ -10140,6 +12761,7 @@ const EXPORT_SKIP_LAYERS = new Set([
   'public_lands',                              // land ownership
   'cell_towers', 'dams',                       // user-requested additions
   'parcels',                                   // view-driven advisory data — huge, stays out of exports
+  'response_route',                            // reveals the start location — exports only via its own checkbox (#expResponse)
 ]);
 // Layers that may be exported even when hidden on the map, provided they are built
 // and populated (e.g. LAANC is built unconditionally but off by default).
@@ -10163,11 +12785,22 @@ const AGG_LAYER_META = {
   hospitals: { label: 'Hospital/LZ', pri: 4 }, emergency_lz: { label: 'Emergency LZ', pri: 4 },
   usfs_roads: { label: 'NFS Road', pri: 7 }, usfs_trails: { label: 'NFS Trail', pri: 7 },
   trails: { label: 'Named Trail (OSM)', pri: 7 },
+  response_route: { label: 'Response Route', pri: 5 },
   mvum_roads: { label: 'MVUM Road', pri: 7 }, mvum_trails: { label: 'MVUM Trail', pri: 7 },
   blm_gtlf: { label: 'BLM Route', pri: 7 },
   cell_att: { label: 'AT&T LTE', pri: 8 }, cell_tmobile: { label: 'T-Mobile LTE', pri: 8 },
   cell_verizon: { label: 'Verizon LTE', pri: 8 },
   hms_smoke: { label: 'Smoke Plume', pri: 5 }, avalanche: { label: 'Avalanche Zone', pri: 6 },
+  osm_poles: { label: 'Utility Poles (OSM)', pri: 5 },
+  osm_substations: { label: 'Substations & Plants (OSM)', pri: 5 },
+  osm_aviation_sports: { label: 'Airstrips / Paragliding / RC', pri: 3 },
+  osm_emergency_stations: { label: 'Fire / Police / SAR Stations', pri: 4 },
+  osm_sensitive_sites: { label: 'Sensitive Sites (Part 107)', pri: 3 },
+  osm_unnamed_tracks: { label: 'Unnamed Tracks / Trails (OSM)', pri: 7 },
+  osm_barriers: { label: 'Road Gates / Fords / Passes', pri: 6 },
+  osm_staging: { label: 'Trailheads / Camps / Parking', pri: 7 },
+  osm_railways: { label: 'Railways (OSM)', pri: 6 },
+  osm_landmarks: { label: 'Peaks & Landmarks (OSM)', pri: 6 },
 };
 
 function _aggMeta(key) {
@@ -10356,6 +12989,8 @@ function _aggFeatureClick(e) {
   // While picking a viewshed observer, a click that lands on an interactive
   // feature (TFR/NOTAM polygon) must still place the observer — the feature
   // handler stops propagation, so the map-level click handler never sees it.
+  // The response-time staging / start picks are routed the same way.
+  if (S._responsePicking) { onResponseMapPick(e.latlng); return; }
   if (S._viewshedPicking) { onViewshedMapClick(e.latlng); return; }
   // An observer-marker tap toggles its viewshed (the marker's own click
   // handler) — anchor the popup at the pin and lift it above the icon so the
@@ -10413,27 +13048,86 @@ window.addEventListener('load', () => {
   }
   startApp();
 });
-// Bump ONLY when the disclaimer text materially changes — every device then
-// re-prompts exactly once. Deliberately NOT tied to SAR_VERSION: routine
-// releases must not re-interrupt, but a reworded disclaimer must reach
-// everyone, including devices that accepted years ago.
-const DISCLAIMER_VERSION = '2026.08.30';
+// The disclaimer is shown on EVERY launch (each page load) and must be
+// acknowledged with its checkbox before the app can be used — an earlier
+// acceptance never skips it. The version + time of the last acceptance are
+// still stored, as a record of what was accepted.
+const DISCLAIMER_VERSION = '2026.11.20';
 
-function checkDisclaimer() {
-  const accepted = localStorage.getItem('sar_disclaimer_version');
-  if (accepted !== DISCLAIMER_VERSION) {
-    document.getElementById('disclaimerModal')?.classList.add('active');
-  }
+function _disclaimerAckBox() { return document.getElementById('disclaimerAck'); }
+
+// The Accept button follows the checkbox.
+function onDisclaimerAckChange() {
+  const box = _disclaimerAckBox();
+  const btn = document.getElementById('disclaimerAcceptBtn');
+  if (btn) btn.disabled = !!(box && !box.checked);
 }
 
-// Re-read on demand (footer line, Config → View Disclaimer). Acceptance is
-// already stored; the I Understand button simply closes it again.
-function showDisclaimer() {
+function checkDisclaimer() {
+  // Every launch, whatever was accepted before. Unchecked each time: the
+  // acknowledgment is made for this use of the app.
+  const box = _disclaimerAckBox();
+  if (box) box.checked = false;
+  onDisclaimerAckChange();
   document.getElementById('disclaimerModal')?.classList.add('active');
 }
 
+// Re-read on demand (footer line, Config → View Disclaimer). This session's
+// acknowledgment stands, so the box shows as checked and Accept just closes it.
+function showDisclaimer() {
+  const box = _disclaimerAckBox();
+  if (box) box.checked = !!S._disclaimerAcked;
+  onDisclaimerAckChange();
+  document.getElementById('disclaimerModal')?.classList.add('active');
+}
+
+// Re-acknowledgment: 30 minutes after the last acceptance, the disclaimer
+// comes back — when the app is brought back from the background (phone app
+// switch, desktop tab or window switch) and, on a page left open in front, at
+// the next minute check. An acceptance in another tab of this app counts.
+const DISCLAIMER_REPROMPT_MS = 30 * 60 * 1000;
+function _disclaimerLastAcceptedMs() {
+  let t = S._disclaimerAckedAt || 0;
+  try {
+    const v = Date.parse(localStorage.getItem('sar_disclaimer_accepted_at') || '');
+    if (Number.isFinite(v) && v > t) t = v;
+  } catch (_) { /* storage blocked: this session's time only */ }
+  return t;
+}
+function disclaimerRepromptDue(now) {
+  const modal = document.getElementById('disclaimerModal');
+  if (!modal || modal.classList.contains('active')) return false; // already showing
+  if (!S._disclaimerAcked) return false;                            // the launch prompt handles it
+  return (now == null ? Date.now() : now) - _disclaimerLastAcceptedMs() >= DISCLAIMER_REPROMPT_MS;
+}
+function maybeRepromptDisclaimer(now) {
+  if (typeof document === 'undefined') return false;
+  if (document.visibilityState === 'hidden') return false; // checked again on return
+  if (!disclaimerRepromptDue(now)) return false;
+  S._disclaimerAcked = false;
+  checkDisclaimer();
+  return true;
+}
+function initDisclaimerReprompt() {
+  if (S._disclaimerRepromptInit || typeof document === 'undefined') return;
+  S._disclaimerRepromptInit = true;
+  const check = () => { try { maybeRepromptDisclaimer(); } catch (_) {} };
+  document.addEventListener('visibilitychange', check);
+  window.addEventListener('focus', check);
+  window.addEventListener('pageshow', check); // restored from the back/forward cache
+  if (typeof setInterval !== 'undefined') setInterval(check, 60 * 1000);
+}
+
 function acceptDisclaimer() {
-  localStorage.setItem('sar_disclaimer_version', DISCLAIMER_VERSION);
+  // No acknowledgment, no entry (the button is disabled; this guards other callers).
+  const box = _disclaimerAckBox();
+  if (box && !box.checked) { onDisclaimerAckChange(); return; }
+  S._disclaimerAcked = true;
+  S._disclaimerAckedAt = Date.now();
+  try {
+    localStorage.setItem('sar_disclaimer_version', DISCLAIMER_VERSION);
+    localStorage.setItem('sar_disclaimer_accepted_at', new Date().toISOString());
+  } catch (e) { /* storage blocked — still close */ }
   document.getElementById('disclaimerModal')?.classList.remove('active');
   // A pending update supersedes What's New: the update modal shows the NEWER
   // version's notes, so showing last update's notes too would just stack modals.
@@ -10451,6 +13145,7 @@ function startApp() {
   // session exit cleanly?" check sees the prior flag before anything resets it.
   try { Diag.init(); Diag.bindTrigger(); } catch (_) {}
   checkDisclaimer();
+  initDisclaimerReprompt();
   initMap();
   resolveSectionalEdition();
   updateClock();
@@ -10519,7 +13214,8 @@ function startApp() {
       }
       if (event.data?.type === 'TILE_DOWNLOAD_COMPLETE') {
         const text = document.getElementById('tileProgressText');
-        if (text) text.textContent = `Download complete: ${event.data.total} tiles cached`;
+        const failed = +event.data.failed || 0;
+        if (text) text.textContent = `Download complete: ${event.data.total} tiles cached` + (failed ? ` · ${failed} failed (not cached)` : '');
         document.getElementById('btnDownloadTiles')?.removeAttribute('disabled');
         updateCacheStatus();
       }
@@ -10549,6 +13245,8 @@ function startApp() {
   restoreConfig();
   restoreFAACharts();
   setupTfrDropzone();
+  // Load installed offline OSM data packs and check for updates in background
+  if (typeof initOsmPacks === 'function') initOsmPacks();
   // Load bundled per-carrier cell coverage (no-op if the build hasn't been run)
   if (typeof loadCellCoverage === 'function') loadCellCoverage();
 
@@ -10988,11 +13686,15 @@ function downloadTilesForView() {
     },
     zooms,
     providers: getSelectedTileProviders(),
+    sectionalEdition: getStoredSectionalEdition(), // same ?ed= URL the layer requests
   });
 }
 
 function getSelectedTileProviders() {
-  const providers = ['basemap', 'basemap_labels']; // always include base map (Esri canvas base + labels)
+  // Always include the base map (Esri canvas base + labels) — the pair the
+  // CURRENT theme displays, or a light-theme user has no basemap offline.
+  const light = S.theme === 'light' || S.theme === 'light-map';
+  const providers = light ? ['basemap_light', 'basemap_light_labels'] : ['basemap', 'basemap_labels'];
   if (document.getElementById('cfgTileSat')?.checked) providers.push('satellite');
   if (document.getElementById('cfgTileTopo')?.checked) providers.push('topo');
   if (document.getElementById('cfgTileSectional')?.checked) providers.push('sectional');
@@ -11025,47 +13727,123 @@ async function _cacheViewRaster(kind, bounds) {
 // Pre-fetch + cache all vector layers (and optionally DEM/vegetation rasters) for
 // the CURRENT map view so they're available offline — independent of the SW tile
 // flow (which caches base/sat/topo/sectional/hillshade image tiles).
+// The fetchers report their outcome through markSection, not a return value, so
+// each job names the section (+ rollup sub-source) it marks.
+const CACHE_VIEW_JOBS = [
+  { label: 'FAA airspace', key: 'airspace', src: 'faa', run: (c, b) => fetchFAAairspace(b) },
+  { label: 'FAA obstacles', key: 'obstacles', src: 'dof', run: (c, b) => fetchFaaObstacles(b) },
+  { label: 'Wire hazards', key: 'obstacles', src: 'wire', run: (c, b) => fetchWireHazards(b) },
+  { label: 'Utility circuits', key: 'obstacles', src: 'utility', run: (c, b) => fetchUtilityWires(b) },
+  { label: 'Protected areas', key: 'obstacles', src: 'protected', run: (c, b) => fetchProtectedAreas(b) },
+  { label: 'Airports', key: 'airspace', src: 'airports', run: (c, b) => fetchNearbyAirports(c, b) },
+  { label: 'Land ownership', key: 'publicLands', run: (c, b) => fetchPublicLands(b) },
+  { label: 'Ground access', key: 'groundAccess', run: (c, b) => fetchGroundAccess(b) },
+  { label: 'Water', key: 'water', run: (c, b) => fetchWaterFeatures(b) },
+  { label: 'Fire', key: 'fireDanger', run: (c, b) => fetchFireDanger(c.lat, c.lng, b) },
+  { label: 'Hospitals', key: 'hospitals', run: (c, b) => fetchHospitals(b) },
+  { label: 'Trails', key: 'trails', run: (c, b) => fetchTrails(b) },
+];
+function _cacheViewSectionMeta(key, src) {
+  const m = S.sectionMeta && S.sectionMeta[key];
+  return m ? (src ? (m.sources && m.sources[src]) || null : m) : null;
+}
+// 'ok' | 'failed' | 'stale' (network failed, older offline copy kept) | 'skipped'
+// (the fetcher marked nothing — e.g. utility circuits outside coverage).
+function _cacheViewJobOutcome(job, before, settled) {
+  if (settled === 'rejected') return 'failed';
+  const m = _cacheViewSectionMeta(job.key, job.src);
+  if (!m || JSON.stringify(m) === before) return 'skipped';
+  if (m.status === 'live') return 'ok';
+  if (m.status === 'cached') return 'stale';
+  if (m.status === 'error') return 'failed';
+  return 'skipped';
+}
 async function cacheCurrentView() {
   if (!S.map) return;
-  const bounds = S.map.getBounds();
-  const center = bounds.getCenter();
+  // The fetchers commit what they load into the live state (map layers, panel,
+  // assessment). With an area drawn, fetching the viewport would replace that
+  // area's data with another place's — so cache the DRAWN area instead.
+  const areaDrawn = !!(S.areaCenter && S.areaBounds);
+  const bounds = areaDrawn ? S.areaBounds : S.map.getBounds();
+  const center = areaDrawn ? S.areaCenter : bounds.getCenter();
   const btn = document.getElementById('btnCacheView');
   const prog = document.getElementById('viewCacheProgress');
   if (btn) btn.setAttribute('disabled', 'true');
-  const jobs = [
-    fetchFAAairspace(bounds), fetchFaaObstacles(bounds), fetchWireHazards(bounds),
-    fetchUtilityWires(bounds),
-    fetchProtectedAreas(bounds), fetchNearbyAirports(center, bounds),
-    fetchPublicLands(bounds), fetchGroundAccess(bounds), fetchWaterFeatures(bounds),
-    fetchFireDanger(center.lat, center.lng, bounds), fetchHospitals(bounds),
-    fetchTrails(bounds),
-  ];
-  if (document.getElementById('cfgViewDEM')?.checked) jobs.push(_cacheViewRaster('dem', bounds));
-  if (document.getElementById('cfgViewCanopy')?.checked) jobs.push(_cacheViewRaster('canopy', bounds));
-  const total = jobs.length;
+  const before = CACHE_VIEW_JOBS.map(j => JSON.stringify(_cacheViewSectionMeta(j.key, j.src)));
+  const jobs = CACHE_VIEW_JOBS.map(j => { try { return j.run(center, bounds); } catch (e) { return Promise.reject(e); } });
+  const rasters = [];
+  if (document.getElementById('cfgViewDEM')?.checked) rasters.push({ label: 'DEM', p: _cacheViewRaster('dem', bounds) });
+  if (document.getElementById('cfgViewCanopy')?.checked) rasters.push({ label: 'Canopy', p: _cacheViewRaster('canopy', bounds) });
+  const all = jobs.concat(rasters.map(r => r.p));
+  const total = all.length;
   let done = 0;
   if (prog) prog.textContent = `Caching 0/${total}…`;
-  await Promise.all(jobs.map(j => Promise.resolve(j).catch(() => null).then(r => {
+  const settled = await Promise.all(all.map(j => Promise.resolve(j).then(
+    v => ({ s: 'fulfilled', v }), () => ({ s: 'rejected' })).then(r => {
     done++; if (prog) prog.textContent = `Caching ${done}/${total}…`; return r;
   })));
-  if (prog) prog.textContent = `Cached ${total} data sources for this view ✓ (add base tiles with "Download" above)`;
+  const ok = [], failed = [], stale = [];
+  CACHE_VIEW_JOBS.forEach((j, i) => {
+    const o = _cacheViewJobOutcome(j, before[i], settled[i].s);
+    if (o === 'ok') ok.push(j.label); else if (o === 'failed') failed.push(j.label); else if (o === 'stale') stale.push(j.label);
+  });
+  rasters.forEach((r, i) => {
+    const res = settled[jobs.length + i];
+    const v = res.v;
+    if (res.s === 'fulfilled' && v && !v.error && v.source !== 'no proxy') ok.push(r.label); else failed.push(r.label);
+  });
+  const counted = ok.length + failed.length + stale.length;
+  const where = areaDrawn ? 'the drawn area (clear the area to cache a different view)' : 'this view';
+  let msg;
+  if (!failed.length && !stale.length) {
+    msg = `Cached ${ok.length} data sources for ${where} ✓ (add base tiles with "Download" above)`;
+  } else {
+    msg = `Cached ${ok.length}/${counted} data sources for ${where}`
+      + (failed.length ? ` — FAILED: ${failed.join(', ')}` : '')
+      + (stale.length ? ` — not refreshed, older offline copy kept: ${stale.join(', ')}` : '')
+      + '. Check the connection and retry.';
+  }
+  if (prog) prog.textContent = msg;
+  // Same-area data was just re-committed — re-derive like a source retry does.
+  if (areaDrawn) { computeOpsData(); computeAssessment(); }
   if (btn) btn.removeAttribute('disabled');
   if (typeof updateCacheStatus === 'function') updateCacheStatus();
 }
 
 function clearAllCaches() {
+  let chartsDropped = 0;
   if (navigator.serviceWorker?.controller) {
     navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_TILE_CACHE' });
+    // The SW wipe deletes sar-tiles-v1, which holds the imported FAA chart
+    // tiles — drop the charts too, or their layers keep rendering blank tiles.
+    Object.keys(S.faaCharts || {}).forEach(id => {
+      const c = S.faaCharts[id];
+      if (S.map && c && c.layer && S.map.hasLayer(c.layer)) S.map.removeLayer(c.layer);
+      delete S.faaCharts[id];
+      delete S.mapLayers['chart_' + id];
+      chartsDropped++;
+    });
+    if (chartsDropped) { _saveFaaChartsState(); updateChartList(); if (S.map) buildLayerControl(); }
   }
   if (typeof clearApiCache === 'function') clearApiCache();
+  // Offline OSM data packs live in their own IndexedDB stores and are NOT wiped
+  // by clearAllCaches() — users remove individual packs via Delete.
+  const osmCount = Array.isArray(S._osmPacks) ? S._osmPacks.length : 0;
   const el = document.getElementById('cacheStatus');
-  if (el) el.textContent = 'Caches cleared';
+  if (el) {
+    const notes = [];
+    if (chartsDropped) notes.push(`${chartsDropped} imported chart${chartsDropped === 1 ? '' : 's'} removed — re-import to use`);
+    if (osmCount) notes.push(`${osmCount} offline OSM pack${osmCount === 1 ? '' : 's'} preserved`);
+    el.textContent = 'Caches cleared' + (notes.length ? ` (${notes.join('; ')})` : '');
+  }
+  _updateOsmPackCacheNote();
 }
 
 function updateCacheStatus() {
   if (navigator.serviceWorker?.controller) {
     navigator.serviceWorker.controller.postMessage({ type: 'GET_CACHE_SIZE' });
   }
+  _updateOsmPackCacheNote();
   // Request persistent storage (reduces eviction on mobile) + a direct estimate
   // fallback for when the Service Worker isn't controlling the page yet.
   try {
@@ -11096,6 +13874,9 @@ function enableNotifications() {
 }
 
 async function restoreConfig() {
+  // Response-time settings live in localStorage — fill their inputs first, so
+  // they show even when IndexedDB is unavailable.
+  if (typeof _syncResponseConfigInputs === 'function') _syncResponseConfigInputs();
   if (typeof getAppState !== 'function') return;
   const rpic = await getAppState('cfgRPIC');
   if (rpic) {
@@ -11103,9 +13884,22 @@ async function restoreConfig() {
     if (el) el.value = rpic;
   }
   const refreshInterval = await getAppState('refreshInterval');
-  if (refreshInterval !== null && refreshInterval !== undefined) {
+  {
+    // A fresh install has no stored value: the select's default ("Every 10
+    // min") must actually run, not just be displayed.
     const el = document.getElementById('cfgRefreshInterval');
-    if (el) { el.value = refreshInterval; setAutoRefresh(); }
+    if (el) {
+      if (refreshInterval !== null && refreshInterval !== undefined) el.value = refreshInterval;
+      setAutoRefresh();
+    }
+  }
+  // ADS-B on/off (saved by toggleAdsbPolling) — it used to reset to Enabled on every reload.
+  const adsbEnabled = await getAppState('cfgAdsbEnabled');
+  if (adsbEnabled === '0' || adsbEnabled === '1') {
+    const el = document.getElementById('cfgAdsbEnabled');
+    if (el) el.value = adsbEnabled;
+    S._adsbEnabled = adsbEnabled === '1';
+    if (!S._adsbEnabled) stopAdsbPolling(); // also paints the DISABLED panel
   }
   // Restore active profile. Migrate the legacy aircraft-dropdown selection to its
   // matching built-in profile for users upgrading from before the merge.
@@ -11123,6 +13917,12 @@ async function restoreConfig() {
   // Canopy / structure height source (localStorage) + the Terrain-tab caption.
   const canSrcEl = document.getElementById('cfgCanopySource');
   if (canSrcEl) canSrcEl.value = getCanopySourceSetting();
+  // Weather radar palette (localStorage).
+  const radarPalEl = document.getElementById('cfgRadarPalette');
+  if (radarPalEl) radarPalEl.value = getRadarPalette();
+  const radarSrcEl = document.getElementById('cfgRadarSource');
+  if (radarSrcEl) radarSrcEl.value = getRadarSourceSetting();
+  updateRadarLegend();
   if (typeof _updateCanopyCaption === 'function') _updateCanopyCaption();
   // Restore custom proxy URL (localStorage) + hint. Field stays empty when the
   // built-in default proxy is in use.
@@ -11249,6 +14049,26 @@ function parseKML(kmlText) {
     return;
   }
 
+  // Fewer than 3 distinct vertices (a 2-point LineString, a ring that closes on
+  // itself) is no polygon: every area-intersection check (TFR, NOTAM, smoke,
+  // land) needs >= 3 vertices and would silently answer "no overlap". One point
+  // → the point area; two → a padded rectangle around the segment.
+  let segmentBox = null;
+  if (shapeType === 'polygon') {
+    const distinct = coords.filter((p, i) => coords.findIndex(q => q[0] === p[0] && q[1] === p[1]) === i);
+    if (distinct.length === 1) {
+      shapeType = 'point';
+    } else if (distinct.length === 2) {
+      const padM = 500;
+      const [a, b] = distinct;
+      const midLat = (a[0] + b[0]) / 2;
+      const dLat = padM / 111320, dLng = padM / (111320 * Math.max(0.01, Math.cos(midLat * Math.PI / 180)));
+      segmentBox = [[Math.min(a[0], b[0]) - dLat, Math.min(a[1], b[1]) - dLng],
+                    [Math.max(a[0], b[0]) + dLat, Math.max(a[1], b[1]) + dLng]];
+      alert('The KML line has only two points, which does not outline an area. Using a rectangle 500 m around it as the operational area.');
+    }
+  }
+
   // Clear existing drawn items
   S.drawnItems.clearLayers();
 
@@ -11262,6 +14082,13 @@ function parseKML(kmlText) {
     S.drawnItems.addLayer(layer);
     S.map.fitBounds(layer.getBounds(), { padding: [40, 40] });
     processArea(layer, 'circle');
+  } else if (segmentBox) {
+    layer = L.rectangle(segmentBox, {
+      color: '#3d8bfd', weight: 2, fillColor: '#3d8bfd', fillOpacity: 0.08, dashArray: '6,4'
+    });
+    S.drawnItems.addLayer(layer);
+    S.map.fitBounds(layer.getBounds(), { padding: [40, 40] });
+    processArea(layer, 'rectangle');
   } else {
     // Remove duplicate closing point if present
     if (coords.length > 2) {
@@ -11342,7 +14169,7 @@ function _briefingTimeLines() {
 
 function buildBriefingText() {
   const sections = [
-    { name: 'WEATHER', fields: ['wxTemp','wxFeels','wxDew','wxHumidity','wxPressure','wxDensity','wxVis','wxCloud','wxCeiling','wxConditions','wxPrecip','wxLightning','wxUV','wxKp','wxIcing','wxFire','wxAQI'] },
+    { name: 'WEATHER', fields: ['wxTemp','wxFeels','wxDew','wxHumidity','wxPressure','wxDensity','wxVis','wxCloud','wxCeiling','wxObsVis','wxConditions','wxPrecip','wxLightning','wxUV','wxKp','wxIcing','wxFire','wxAQI'] },
     { name: 'WIND', fields: ['windMax','windGustMax','windDir','windImpact'] },
     { name: 'AIRSPACE', fields: ['airClass','airLAANC','airLAANCAlt','airNearAirport','airNearDist'] },
     { name: 'TERRAIN', fields: ['terrMin','terrMax','terrRange','terrLaunch','terrClass','terrSlope','terrPower','terrTowers','terrVeg','terrCell'] },
@@ -11352,7 +14179,7 @@ function buildBriefingText() {
   ];
 
   const lines = [];
-  lines.push('=== SAR UAS PRE-FLIGHT BRIEFING ===');
+  lines.push('=== UAS PREFLIGHT DEMO BRIEFING ===');
   _briefingTimeLines().forEach(l => lines.push(l));
   lines.push('');
 
@@ -11391,6 +14218,15 @@ function buildBriefingText() {
     lines.push('');
   }
 
+  // Response time — only when an estimate exists. No blank lines inside the
+  // block: the PDF splits sections on them.
+  const respLines = _briefingResponseLines();
+  if (respLines.length) {
+    lines.push('--- RESPONSE TIME ---');
+    respLines.forEach(l => lines.push(l));
+    lines.push('');
+  }
+
   lines.push('--- DISCLAIMER ---');
   lines.push(BRIEFING_DISCLAIMER);
 
@@ -11399,9 +14235,9 @@ function buildBriefingText() {
 
 // Rides on every briefing artifact that leaves the app (clipboard, email, PDF).
 const BRIEFING_DISCLAIMER =
-  'Advisory planning aid only - NOT an official FAA briefing. Data may be ' +
-  'incomplete or outdated; verify airspace, TFRs, NOTAMs and weather via ' +
-  'official sources (1800wxbrief.com) before flight.';
+  'Demonstration only - NOT an official FAA briefing and NOT for flight-safety ' +
+  'decisions. Data may be wrong, incomplete or outdated; get airspace, TFR, NOTAM ' +
+  'and weather information from authorized sources (1800wxbrief.com) before flight.';
 
 function copyBriefing() {
   if (!S.currentArea) return;
@@ -11451,12 +14287,11 @@ function generatePDFBriefing() {
 
   // Capture the map by compositing layers separately:
   // 1. html2canvas for tiles only (works correctly for <img> tiles)
-  // 2. Native SVG→Image→Canvas for vector overlays (avoids html2canvas SVG transform bugs)
+  // 2. Overlay-pane canvases / image overlays / SVG drawn natively
   // 3. Marker icons drawn from their screen positions
-  const mapEl = document.getElementById('map');
+  // (In 3D the WebGL canvas is read instead — see _captureBriefingMap.)
   setTimeout(() => {
-    _compositeMapCapture(mapEl).then(mapDataUrl => {
-      S._lastMapImage = mapDataUrl;
+    _captureBriefingMap().then(mapDataUrl => {
       _buildAndExportPDF(mapDataUrl, briefingText, sections, badgeColor, rpic, aircraft, assessBadge, assessText, dateStr, timeLocal, timeUTC, btn, now);
     }).catch(err => {
       console.warn('Map capture failed, generating PDF without map:', err);
@@ -11465,12 +14300,54 @@ function generatePDFBriefing() {
   }, 300);
 }
 
-// Composite map capture: renders tiles via html2canvas, SVG overlays natively,
+// The map image for a briefing, captured fresh every time (a cached image would
+// show whatever area/layers were on screen at an earlier capture). Resolves to
+// a data URL or null.
+function _captureBriefingMap() {
+  if (S.is3D && S.map3d) return _capture3dMap();
+  const mapEl = document.getElementById('map');
+  return mapEl ? _compositeMapCapture(mapEl) : Promise.resolve(null);
+}
+
+// The 3D map is created without preserveDrawingBuffer, so its WebGL canvas is
+// only readable in the frame it was drawn: read it from the 'render' event.
+function _capture3dMap() {
+  return new Promise((resolve, reject) => {
+    const m = S.map3d;
+    if (!m || typeof m.getCanvas !== 'function') return reject(new Error('3D map unavailable'));
+    let done = false;
+    // rAF never fires in a hidden tab — don't wedge the briefing on it.
+    const timer = setTimeout(() => { if (!done) { done = true; reject(new Error('3D render timed out')); } }, 3000);
+    m.once('render', () => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      try { resolve(m.getCanvas().toDataURL('image/jpeg', 0.90)); } catch (e) { reject(e); }
+    });
+    m.triggerRepaint();
+  });
+}
+
+// Can this image be drawn without tainting the capture canvas (which would make
+// toDataURL throw)? data:/blob:, same-origin and CORS-loaded images are clean.
+function _captureImgClean(img) {
+  const src = img.currentSrc || img.src || '';
+  if (!src || !img.complete || !img.naturalWidth) return false;
+  if (/^(data|blob):/i.test(src) || img.crossOrigin) return true;
+  try { return new URL(src, location.href).origin === location.origin; } catch (e) { return false; }
+}
+function _captureCanvasClean(cv) {
+  try { const c = cv.getContext && cv.getContext('2d'); if (c) c.getImageData(0, 0, 1, 1); return true; } catch (e) { return false; }
+}
+
+// Composite map capture: renders tiles via html2canvas, overlays natively,
 // and markers via screen position — avoids html2canvas SVG transform bugs entirely.
-async function _compositeMapCapture(mapEl) {
+// opts.noTiles: skip the tile layer (retry after a tainted capture).
+async function _compositeMapCapture(mapEl, opts) {
+  const noTiles = !!(opts && opts.noTiles);
   const mapRect = mapEl.getBoundingClientRect();
   const w = Math.round(mapRect.width);
   const h = Math.round(mapRect.height);
+  if (!w || !h) return null; // hidden map (e.g. 3D mode) — nothing to capture
   const scale = 2;
   const canvas = document.createElement('canvas');
   canvas.width = w * scale;
@@ -11478,12 +14355,16 @@ async function _compositeMapCapture(mapEl) {
   const ctx = canvas.getContext('2d');
   ctx.scale(scale, scale);
 
-  // Layer 1: Tiles via html2canvas (only the tile pane — html2canvas handles tiles correctly)
-  try {
+  // Layer 1: Tiles via html2canvas (only the tile pane — html2canvas handles tiles correctly).
+  // allowTaint:false — a tile server without CORS headers is skipped (blank
+  // there) instead of tainting the canvas, which made toDataURL throw.
+  ctx.fillStyle = '#0a0e14';
+  ctx.fillRect(0, 0, w, h);
+  if (!noTiles) try {
     const tileCanvas = await html2canvas(mapEl, {
       scale: scale,
       useCORS: true,
-      allowTaint: true,
+      allowTaint: false,
       logging: false,
       ignoreElements: (el) => {
         // Capture ONLY tiles — ignore overlays, markers, and UI controls
@@ -11499,41 +14380,41 @@ async function _compositeMapCapture(mapEl) {
                el.classList?.contains('leaflet-control-zoom');
       },
     });
-    ctx.drawImage(tileCanvas, 0, 0, w, h);
+    if (_captureCanvasClean(tileCanvas)) ctx.drawImage(tileCanvas, 0, 0, w, h);
+    else console.warn('Tile capture tainted — map image without base tiles');
   } catch(e) {
-    console.warn('Tile capture failed:', e);
-    // Fill with dark background as fallback
-    ctx.fillStyle = '#0a0e14';
-    ctx.fillRect(0, 0, w, h);
+    console.warn('Tile capture failed:', e); // dark background stays as the fallback
   }
 
-  // Layer 2: SVG overlays rendered natively (power lines, circles, swap radius)
-  const svgs = mapEl.querySelectorAll('.leaflet-overlay-pane svg');
-  for (const svg of svgs) {
+  // Layer 2: overlay pane in stacking (DOM) order. With preferCanvas:true the
+  // vectors are on <canvas>; canopy / viewshed / shadow rasters are <img>
+  // image overlays; any SVG-renderer layers stay <svg>.
+  const overlays = mapEl.querySelectorAll('.leaflet-overlay-pane canvas, .leaflet-overlay-pane img, .leaflet-overlay-pane svg');
+  for (const el of overlays) {
+    if (el.parentElement && el.parentElement.closest('svg')) continue; // part of an outer <svg>
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'svg') {
+      await _captureSvgOverlay(ctx, el, mapRect);
+      continue;
+    }
     try {
-      const svgRect = svg.getBoundingClientRect();
-      const clone = svg.cloneNode(true);
-      clone.style.transform = 'none';
-      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-      const svgStr = new XMLSerializer().serializeToString(clone);
-      const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const img = await new Promise((resolve, reject) => {
-        const i = new Image();
-        i.onload = () => resolve(i);
-        i.onerror = reject;
-        i.src = url;
-      });
-      const x = svgRect.left - mapRect.left;
-      const y = svgRect.top - mapRect.top;
-      ctx.drawImage(img, x, y, svgRect.width, svgRect.height);
-      URL.revokeObjectURL(url);
-    } catch(e) {
-      console.warn('SVG overlay capture failed:', e);
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      if (tag === 'img' ? !_captureImgClean(el) : !_captureCanvasClean(el)) continue;
+      const op = parseFloat(cs.opacity);
+      ctx.globalAlpha = Number.isFinite(op) ? op : 1;
+      // The rect already includes the pane / zoom-animation transforms.
+      ctx.drawImage(el, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
+    } catch (e) {
+      console.warn('Overlay capture failed:', e);
+    } finally {
+      ctx.globalAlpha = 1;
     }
   }
 
-  // Layer 3: Marker icons (airports, cell towers, heliports)
+  // Layer 3: Marker icons (airports, cell towers, heliports, observer pins)
   const markerPane = mapEl.querySelector('.leaflet-marker-pane');
   if (markerPane) {
     const markers = markerPane.querySelectorAll('.leaflet-marker-icon');
@@ -11541,6 +14422,11 @@ async function _compositeMapCapture(mapEl) {
       const mRect = marker.getBoundingClientRect();
       const x = mRect.left - mapRect.left;
       const y = mRect.top - mapRect.top;
+      if (marker.tagName.toLowerCase() === 'img') {
+        // Image icons (L.icon) — drawn when they cannot taint the capture.
+        try { if (_captureImgClean(marker)) ctx.drawImage(marker, x, y, mRect.width, mRect.height); } catch (e) {}
+        continue;
+      }
       const innerSvg = marker.querySelector('svg');
       if (innerSvg) {
         try {
@@ -11562,13 +14448,61 @@ async function _compositeMapCapture(mapEl) {
     }
   }
 
-  return canvas.toDataURL('image/jpeg', 0.90);
+  try {
+    return canvas.toDataURL('image/jpeg', 0.90);
+  } catch (e) {
+    // Something cross-origin still tainted the canvas: retry without base
+    // tiles rather than failing the whole briefing.
+    if (!noTiles) return _compositeMapCapture(mapEl, { noTiles: true });
+    throw e;
+  }
+}
+
+// One overlay-pane <svg> (SVG-renderer vectors) drawn natively.
+async function _captureSvgOverlay(ctx, svg, mapRect) {
+  try {
+    const svgRect = svg.getBoundingClientRect();
+    if (!svgRect.width || !svgRect.height) return;
+    const clone = svg.cloneNode(true);
+    clone.style.transform = 'none';
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    const svgStr = new XMLSerializer().serializeToString(clone);
+    const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = url;
+    });
+    const x = svgRect.left - mapRect.left;
+    const y = svgRect.top - mapRect.top;
+    ctx.drawImage(img, x, y, svgRect.width, svgRect.height);
+    URL.revokeObjectURL(url);
+  } catch(e) {
+    console.warn('SVG overlay capture failed:', e);
+  }
+}
+
+// Shown in place of the map when it could not be captured — never a silent gap.
+const BRIEFING_NO_MAP_HTML = '<div style="margin:10px 0;padding:8px;border:1px dashed #999;color:#666;font-size:11px;">Map image unavailable (capture failed) \u2014 attach a screenshot of the map if needed.</div>';
+
+// Split a rendered page of canvasHeightPx into per-page slices of at most
+// usableMm (pxPerMm = canvas px per PDF mm). Pure — slices never overlap.
+function briefingPdfSlices(canvasHeightPx, pxPerMm, usableMm) {
+  const out = [];
+  const step = Math.max(1, Math.floor(usableMm * pxPerMm));
+  for (let y = 0; y < canvasHeightPx; y += step) {
+    const hPx = Math.min(step, canvasHeightPx - y);
+    out.push({ yPx: y, hPx, hMm: hPx / pxPerMm });
+  }
+  return out;
 }
 
 function _buildAndExportPDF(mapDataUrl, briefingText, sections, badgeColor, rpic, aircraft, assessBadge, assessText, dateStr, timeLocal, timeUTC, btn, now) {
   const mapHtml = mapDataUrl
-    ? `<div style="margin-bottom:12px;border:1px solid #ccc;"><img src="${mapDataUrl}" style="width:100%;display:block;" /></div>`
-    : '';
+    ? `<div style="margin-bottom:12px;border:1px solid #ccc;"><img src="${_esc(mapDataUrl)}" style="width:100%;display:block;" /></div>`
+    : BRIEFING_NO_MAP_HTML;
 
   // Build an off-screen styled HTML div for rendering
   const container = document.createElement('div');
@@ -11577,11 +14511,11 @@ function _buildAndExportPDF(mapDataUrl, briefingText, sections, badgeColor, rpic
   container.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #111;padding-bottom:10px;margin-bottom:15px;">
       <div>
-        <h1 style="margin:0;font-size:20px;letter-spacing:2px;">SAR UAS PRE-FLIGHT BRIEFING</h1>
+        <h1 style="margin:0;font-size:20px;letter-spacing:2px;">UAS PREFLIGHT DEMO BRIEFING</h1>
         <div style="font-size:11px;color:#555;margin-top:4px;">SAR UAS Team</div>
       </div>
       <div style="text-align:right;">
-        <div style="font-size:18px;font-weight:bold;padding:4px 14px;border-radius:4px;background:${badgeColor};color:#fff;display:inline-block;">${assessBadge}</div>
+        <div style="font-size:18px;font-weight:bold;padding:4px 14px;border-radius:4px;background:${badgeColor};color:#fff;display:inline-block;">${_esc(assessBadge)}</div>
       </div>
     </div>
     <table style="width:100%;font-size:11px;margin-bottom:12px;border-collapse:collapse;">
@@ -11591,23 +14525,23 @@ function _buildAndExportPDF(mapDataUrl, briefingText, sections, badgeColor, rpic
         <td style="padding:3px 0;"><b>UTC:</b> ${timeUTC}Z</td>
       </tr>
       <tr>
-        <td style="padding:3px 0;"><b>RPIC:</b> ${rpic}</td>
-        <td style="padding:3px 0;"><b>Aircraft:</b> ${aircraft}</td>
-        <td style="padding:3px 0;"><b>Area:</b> ${document.getElementById('areaCenter')?.textContent || '--'}</td>
+        <td style="padding:3px 0;"><b>RPIC:</b> ${_esc(rpic)}</td>
+        <td style="padding:3px 0;"><b>Aircraft:</b> ${_esc(aircraft)}</td>
+        <td style="padding:3px 0;"><b>Area:</b> ${_esc(document.getElementById('areaCenter')?.textContent || '--')}</td>
       </tr>
     </table>
     <div style="margin-bottom:12px;padding:8px;background:#f0f0f0;border-left:4px solid ${badgeColor};font-size:12px;">
-      <b>Assessment: ${assessBadge}</b> \u2014 ${assessText}
+      <b>Assessment: ${_esc(assessBadge)}</b> \u2014 ${_esc(assessText)}
     </div>
     ${mapHtml}
     ${sections.map(s => {
       const lines = s.split('\n');
-      const title = lines[0];
-      const body = lines.slice(1).join('<br>');
+      const title = _esc(lines[0]);
+      const body = lines.slice(1).map(_esc).join('<br>');
       return `<div style="margin-bottom:10px;"><div style="font-size:13px;font-weight:bold;border-bottom:1px solid #ccc;padding-bottom:2px;margin-bottom:4px;">${title}</div><div style="font-size:11px;color:#333;">${body}</div></div>`;
     }).join('')}
     <div style="margin-top:20px;border-top:2px solid #111;padding-top:10px;">
-      <div style="font-size:10px;color:#7a5d00;background:#fff8e1;border-left:4px solid #f59e0b;padding:6px 8px;margin-bottom:10px;"><b>Advisory planning aid only — NOT an official FAA briefing.</b> Verify airspace, TFRs, NOTAMs and weather via official sources (1800wxbrief.com) before flight.</div>
+      <div style="font-size:10px;color:#7a5d00;background:#fff8e1;border-left:4px solid #f59e0b;padding:6px 8px;margin-bottom:10px;"><b>Demonstration only — NOT an official FAA briefing and NOT for flight-safety decisions.</b> Get airspace, TFR, NOTAM and weather information from authorized sources (1800wxbrief.com) before flight.</div>
       <div style="font-size:11px;color:#555;margin-bottom:15px;">I have reviewed this pre-flight briefing and accept responsibility for the safe conduct of this UAS operation.</div>
       <table style="width:100%;font-size:11px;">
         <tr>
@@ -11628,24 +14562,18 @@ function _buildAndExportPDF(mapDataUrl, briefingText, sections, badgeColor, rpic
     const pageHeight = 279.4; // letter height mm
     const margin = 10;
     const imgWidth = pageWidth - margin * 2;
-    const imgHeight = (canvas.height * imgWidth) / canvas.width;
-    const imgData = canvas.toDataURL('image/jpeg', 0.92);
-
-    let yOffset = margin;
-    let remainingHeight = imgHeight;
     const usableHeight = pageHeight - margin * 2;
 
-    // First page
-    pdf.addImage(imgData, 'JPEG', margin, yOffset, imgWidth, imgHeight);
-
-    // Add more pages if content overflows
-    remainingHeight -= usableHeight;
-    while (remainingHeight > 0) {
-      pdf.addPage();
-      yOffset -= usableHeight;
-      pdf.addImage(imgData, 'JPEG', margin, yOffset, imgWidth, imgHeight);
-      remainingHeight -= usableHeight;
-    }
+    // One canvas slice per page, placed inside the margins. Shifting the whole
+    // image up per page repeated 2 × margin of content at every page break
+    // and bled into the top/bottom margins.
+    briefingPdfSlices(canvas.height, canvas.width / imgWidth, usableHeight).forEach((sl, i) => {
+      const slice = document.createElement('canvas');
+      slice.width = canvas.width; slice.height = sl.hPx;
+      slice.getContext('2d').drawImage(canvas, 0, sl.yPx, canvas.width, sl.hPx, 0, 0, canvas.width, sl.hPx);
+      if (i) pdf.addPage();
+      pdf.addImage(slice.toDataURL('image/jpeg', 0.92), 'JPEG', margin, margin, imgWidth, sl.hMm);
+    });
 
     const ts = now.toISOString().split('T')[0];
     pdf.save(`SAR_Briefing_${ts}.pdf`);
@@ -11664,20 +14592,10 @@ function _buildAndExportPDF(mapDataUrl, briefingText, sections, badgeColor, rpic
 function shareBriefingEmail() {
   if (!S.currentArea) return alert('Draw an operational area first.');
 
-  // Use cached map image from PDF, or capture fresh via composite method
-  if (S._lastMapImage) {
-    _openEmailBriefingWindow(S._lastMapImage);
-  } else {
-    const mapEl = document.getElementById('map');
-    if (mapEl) {
-      _compositeMapCapture(mapEl).then(dataUrl => {
-        S._lastMapImage = dataUrl;
-        _openEmailBriefingWindow(dataUrl);
-      }).catch(() => _openEmailBriefingWindow(null));
-    } else {
-      _openEmailBriefingWindow(null);
-    }
-  }
+  // Always capture fresh: an image kept from an earlier PDF would show
+  // whatever area and layers were on screen back then.
+  _captureBriefingMap().then(dataUrl => _openEmailBriefingWindow(dataUrl))
+    .catch(() => _openEmailBriefingWindow(null));
 }
 
 function _openEmailBriefingWindow(mapDataUrl) {
@@ -11691,9 +14609,9 @@ function _openEmailBriefingWindow(mapDataUrl) {
   const timeStr = now.toLocaleTimeString('en-US', { hour12: false, timeZone: _localTZ() });
   const briefingText = buildBriefingText();
   const sections = briefingText.split('\n\n');
-  const mapHtml = mapDataUrl ? `<img src="${mapDataUrl}" style="width:100%;max-width:700px;border:1px solid #ccc;margin:10px 0;" />` : '';
+  const mapHtml = mapDataUrl ? `<img src="${_esc(mapDataUrl)}" style="width:100%;max-width:700px;border:1px solid #ccc;margin:10px 0;" />` : BRIEFING_NO_MAP_HTML;
 
-  const html = `<!DOCTYPE html><html><head><title>SAR Briefing - ${dateStr}</title>
+  const html = `<!DOCTYPE html><html><head><title>SAR Briefing - ${_esc(dateStr)}</title>
     <style>body{font-family:Arial,sans-serif;max-width:750px;margin:20px auto;padding:0 20px;color:#111;font-size:13px;line-height:1.5}
     h1{font-size:20px;letter-spacing:2px;margin:0}
     .badge{display:inline-block;padding:4px 14px;border-radius:4px;color:#fff;font-weight:bold;font-size:16px}
@@ -11701,19 +14619,19 @@ function _openEmailBriefingWindow(mapDataUrl) {
     .sig-line{border-top:1px solid #333;padding-top:25px;width:45%;display:inline-block;margin-right:5%}
     @media print{body{margin:0;font-size:11px}}</style></head><body>
     <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #111;padding-bottom:10px;margin-bottom:15px;">
-      <div><h1>SAR UAS PRE-FLIGHT BRIEFING</h1><div style="font-size:11px;color:#555;">SAR UAS Team</div></div>
-      <div><span class="badge" style="background:${badgeColor}">${assessBadge}</span></div>
+      <div><h1>UAS PREFLIGHT DEMO BRIEFING</h1><div style="font-size:11px;color:#555;">SAR UAS Team</div></div>
+      <div><span class="badge" style="background:${badgeColor}">${_esc(assessBadge)}</span></div>
     </div>
     <table style="width:100%;font-size:12px;margin-bottom:10px;"><tr>
-      <td><b>Date:</b> ${dateStr}</td><td><b>Local:</b> ${timeStr}</td><td><b>RPIC:</b> ${rpic}</td><td><b>Aircraft:</b> ${aircraft}</td>
+      <td><b>Date:</b> ${dateStr}</td><td><b>Local:</b> ${timeStr}</td><td><b>RPIC:</b> ${_esc(rpic)}</td><td><b>Aircraft:</b> ${_esc(aircraft)}</td>
     </tr></table>
     <div style="padding:8px;background:#f0f0f0;border-left:4px solid ${badgeColor};margin-bottom:12px;">
-      <b>Assessment: ${assessBadge}</b> \u2014 ${assessText}
+      <b>Assessment: ${_esc(assessBadge)}</b> \u2014 ${_esc(assessText)}
     </div>
     ${mapHtml}
-    ${sections.map(s => { const lines = s.split('\n'); return `<div class="section"><div class="section-title">${lines[0]}</div><div>${lines.slice(1).join('<br>')}</div></div>`; }).join('')}
+    ${sections.map(s => { const lines = s.split('\n'); return `<div class="section"><div class="section-title">${_esc(lines[0])}</div><div>${lines.slice(1).map(_esc).join('<br>')}</div></div>`; }).join('')}
     <div style="margin-top:20px;border-top:2px solid #111;padding-top:10px;">
-      <div style="font-size:10px;color:#7a5d00;background:#fff8e1;border-left:4px solid #f59e0b;padding:6px 8px;margin-bottom:10px;"><b>Advisory planning aid only — NOT an official FAA briefing.</b> Verify airspace, TFRs, NOTAMs and weather via official sources (1800wxbrief.com) before flight.</div>
+      <div style="font-size:10px;color:#7a5d00;background:#fff8e1;border-left:4px solid #f59e0b;padding:6px 8px;margin-bottom:10px;"><b>Demonstration only — NOT an official FAA briefing and NOT for flight-safety decisions.</b> Get airspace, TFR, NOTAM and weather information from authorized sources (1800wxbrief.com) before flight.</div>
       <div style="font-size:11px;color:#555;margin-bottom:15px;">I have reviewed this pre-flight briefing and accept responsibility for the safe conduct of this UAS operation.</div>
       <span class="sig-line">RPIC Signature</span><span class="sig-line">Date / Time</span>
     </div>
@@ -11759,17 +14677,17 @@ async function loadFAAChart(input) {
 
   try {
     const collarMargin = parseFloat(document.getElementById('chartCollarMargin')?.value || '3') / 100;
+    // Re-importing the same chart: remove the old version BEFORE writing the
+    // new tiles. Both share one URL namespace, so removing afterwards (as this
+    // used to) deleted the tiles just written and left a blank chart.
+    const preId = sanitizeChartName(file.name);
+    if (S.faaCharts[preId]) await removeChart(preId);
     const result = await processVFRChart(file, (msg, pct) => {
       if (bar) bar.style.width = pct + '%';
       if (text) text.textContent = msg;
-    }, { collarMargin });
+    }, { collarMargin, chartId: preId });
 
     const chartId = result.chartId;
-
-    // If re-importing same chart, remove old version first
-    if (S.faaCharts[chartId]) {
-      await removeChart(chartId);
-    }
 
     // Create chart-specific tile layer
     const layer = new L.TileLayer.FAAChart({
@@ -11879,7 +14797,7 @@ async function restoreFAACharts() {
   const keys = await cache.keys();
 
   for (const info of charts) {
-    const prefix = 'local-tiles.sar-preflight/faa-sectional-' + info.chartId;
+    const prefix = 'local-tiles.sar-preflight/faa-sectional-' + info.chartId + '/'; // '/' — 'los-angeles' must not match 'los-angeles-tac'
     const hasTiles = keys.some(r => r.url.includes(prefix));
     if (!hasTiles) continue;
 
@@ -11900,6 +14818,7 @@ async function restoreFAACharts() {
   }
 
   updateChartList();
+  if (S.map) buildLayerControl(); // restored charts must appear under Map Layers
 }
 
 // Remove a single imported chart and its cached tiles
@@ -11915,7 +14834,7 @@ async function removeChart(chartId) {
   if ('caches' in window) {
     const cache = await caches.open('sar-tiles-v1');
     const keys = await cache.keys();
-    const prefix = 'local-tiles.sar-preflight/faa-sectional-' + chartId;
+    const prefix = 'local-tiles.sar-preflight/faa-sectional-' + chartId + '/'; // '/' — never another chart's tiles
     for (const req of keys) {
       if (req.url.includes(prefix)) await cache.delete(req);
     }
@@ -11951,8 +14870,8 @@ function updateChartList() {
   el.innerHTML = ids.map(id => {
     const c = S.faaCharts[id];
     return '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-secondary);padding:2px 0;">' +
-      '<span>' + c.chartName + '</span>' +
-      '<button class="btn btn-ghost" onclick="removeChart(\'' + id + '\')" style="padding:2px 6px;font-size:9px;">Remove</button>' +
+      '<span>' + _esc(c.chartName) + '</span>' +
+      '<button class="btn btn-ghost" data-chart-id="' + _esc(id) + '" onclick="removeChart(this.dataset.chartId)" style="padding:2px 6px;font-size:9px;">Remove</button>' +
       '</div>';
   }).join('');
 }
@@ -12180,12 +15099,12 @@ async function showMissionLogs() {
       const assessColor = log.assessment?.level === 'GO' ? 'var(--accent-green)' : log.assessment?.level === 'CAUTION' ? 'var(--accent-amber)' : 'var(--accent-red)';
       html += `<tr style="border-bottom:1px solid var(--border);">` +
         `<td style="padding:6px;color:var(--text-secondary);">${date}</td>` +
-        `<td style="padding:6px;">${log.rpic || '--'}</td>` +
-        `<td style="padding:6px;color:${assessColor};font-weight:600;">${assessmentLabelForLog(log.assessment)}</td>` +
+        `<td style="padding:6px;">${_esc(log.rpic || '--')}</td>` +
+        `<td style="padding:6px;color:${assessColor};font-weight:600;">${_esc(assessmentLabelForLog(log.assessment))}</td>` +
         `<td style="padding:6px;color:var(--text-secondary);">${loc}</td>` +
-        `<td style="padding:6px;">${log.aircraft || '--'}</td>` +
-        `<td style="padding:6px;color:var(--text-muted);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${(log.notes || '').replace(/"/g, '&quot;')}">${log.notes || '--'}</td>` +
-        `<td style="padding:6px;"><button class="btn btn-ghost" style="padding:2px 6px;font-size:9px;color:var(--accent-red);" onclick="deleteMissionLogEntry(${log.id || log.timestamp})">DEL</button></td></tr>`;
+        `<td style="padding:6px;">${_esc(log.aircraft || '--')}</td>` +
+        `<td style="padding:6px;color:var(--text-muted);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${_esc(log.notes || '')}">${_esc(log.notes || '--')}</td>` +
+        `<td style="padding:6px;"><button class="btn btn-ghost" style="padding:2px 6px;font-size:9px;color:var(--accent-red);" onclick="deleteMissionLogEntry(${Number(log.id || log.timestamp)})">DEL</button></td></tr>`;
     });
     html += '</table>';
     list.innerHTML = html;
@@ -12210,20 +15129,18 @@ async function exportMissionLogsAsCSV() {
   const logs = await getMissionLogs();
   if (!logs || logs.length === 0) return alert('No logs to export.');
   const headers = ['Date', 'RPIC', 'Aircraft', 'Assessment', 'Lat', 'Lng', 'Area Type', 'Wind (mph)', 'Visibility', 'Temp (F)', 'SOP Profile', 'NWS Alerts', 'Wire Hazards', 'Notes'];
+  // `??` not `||`: a logged 0 mph / 0 °F / 0 mi is a real reading, not a blank.
   const rows = logs.map(l => [
     l.timestamp ? new Date(l.timestamp).toISOString() : '',
-    l.rpic || '', l.aircraft || '', assessmentLabelForLog(l.assessment),
-    l.areaCenter?.lat?.toFixed(5) || '', l.areaCenter?.lng?.toFixed(5) || '',
-    l.areaType || '', l.wx?.windSpeed || '', l.wx?.visibility || '',
-    l.wx?.temp || '', l.sopProfile || '', l.nwsAlerts || 0, l.wireHazards || 0,
-    (l.notes || '').replace(/"/g, '""'),
+    l.rpic, l.aircraft, assessmentLabelForLog(l.assessment),
+    l.areaCenter?.lat?.toFixed(5), l.areaCenter?.lng?.toFixed(5),
+    l.areaType, l.wx?.windSpeed, l.wx?.visibility,
+    l.wx?.temp, l.sopProfile, l.nwsAlerts ?? 0, l.wireHazards ?? 0,
+    l.notes,
   ]);
   let csv = headers.join(',') + '\n';
-  rows.forEach(r => { csv += r.map(v => `"${v}"`).join(',') + '\n'; });
-  const blob = new Blob([csv], { type: 'text/csv' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a'); a.href = url; a.download = `SAR_Mission_Logs_${new Date().toISOString().split('T')[0]}.csv`; a.click();
-  URL.revokeObjectURL(url);
+  rows.forEach(r => { csv += r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',') + '\n'; });
+  downloadBlob(new Blob([csv], { type: 'text/csv' }), `SAR_Mission_Logs_${new Date().toISOString().split('T')[0]}.csv`);
 }
 
 // ============================================================
@@ -12303,7 +15220,13 @@ function setCanopySource(v) {
   if (sel && sel.value !== val) sel.value = val;
   _updateCanopyCaption();
   if (S._canopyEditing) return; // the edit canvas owns the grid until SAVE/cancel
-  const wanted = S._overlayWanted && S._overlayWanted.canopy;
+  // A first load still in flight counts as wanted (renderRasterOverlay only
+  // sets the flag when it lands); either way the old-dataset load is dropped.
+  const wanted = (S._overlayWanted && S._overlayWanted.canopy) || S._canopyLoading;
+  S._canopyLoadGen = (S._canopyLoadGen || 0) + 1;
+  S._canopyLoading = false;
+  // The previous dataset's failure must not linger in the data-source list.
+  if (S.dataSourceErrors) clearDataSourceError('Canopy (NAIP-CHM)');
   S.canopy = null;
   if (wanted && typeof loadCanopyForView === 'function') loadCanopyForView();
   else if (S.map && typeof buildLayerControl === 'function') buildLayerControl();
@@ -12643,7 +15566,9 @@ async function _fetchChmv2Raster(base, grid) {
     try {
       const res = await _fetchCanopyFromProxy(base, grid);
       if (res && res.canopy) {
-        if (typeof cacheRaster === 'function') cacheRaster('canopy', cacheKey, Object.assign({ canopyArr: res.canopy, cloudFrac: res.cloudFrac || 0 }, _rasterGridRef(grid)));
+        // A PARTIAL grid (some tiles failed) is not cached: read back later it
+        // would serve the missing tiles as bare earth labeled CACHED.
+        if (!(res.tilesFailed > 0) && typeof cacheRaster === 'function') cacheRaster('canopy', cacheKey, Object.assign({ canopyArr: res.canopy, cloudFrac: res.cloudFrac || 0 }, _rasterGridRef(grid)));
         if (res.tilesFailed > 0) recordDataSourceError('Canopy', new Error(`${res.tilesFailed} of ${res.tilesTotal} canopy tiles failed to load (proxy/data-service errors)`));
         else clearDataSourceError('Canopy');
         const ed = await _applyCanopyEdits(grid, res.canopy);
@@ -12674,7 +15599,8 @@ async function _fetchNaipChmRaster(base, grid) {
     try {
       const res = await _fetchNaipChmFromProxy(base, grid);
       if (res && res.canopy) {
-        if (typeof cacheRaster === 'function') cacheRaster('canopy', cacheKey, Object.assign({ canopyArr: res.canopy, structures: true }, _rasterGridRef(grid)));
+        // Partial grids (a quarter-quad failed / absent) are not cached as complete.
+        if (!(res.tilesFailed > 0) && typeof cacheRaster === 'function') cacheRaster('canopy', cacheKey, Object.assign({ canopyArr: res.canopy, structures: true }, _rasterGridRef(grid)));
         if (res.tilesFailed > 0) recordDataSourceError('Canopy', new Error(`${res.tilesFailed} of ${res.tilesTotal} NAIP-CHM quarter-quads did not load (${S._canopyTileError || 'no coverage / proxy error'})`));
         else clearDataSourceError('Canopy');
         const ed = await _applyCanopyEdits(grid, res.canopy);
@@ -12901,8 +15827,10 @@ async function _fetchCanopyFromProxy(base, grid) {
         // blockSize: see CANOPY_COG_BLOCK_BYTES — MUST stay explicit.
         const tiff = await GeoTIFF.fromUrl(url, { blockSize: CANOPY_COG_BLOCK_BYTES });
         tileGrid = await _cogTileToGrid(tiff, grid);
+        if (tileGrid === null) { lastErr = null; break; } // no pixel overlap (quadkey seam) — not an error, nothing to retry
       } catch (e) { tileGrid = null; lastErr = e; } // missing tile / CORS / transient
     }
+    if (!tileGrid && !lastErr) { loaded++; continue; } // read fine, just none of our cells
     if (!tileGrid) {
       failed++;
       // Record WHY. This catch used to swallow the error entirely, so every
@@ -13143,6 +16071,11 @@ function _syncOpacitySliders(v, ...ids) {
     if (el && el.value !== String(v)) el.value = v;
   }
 }
+// Read an opacity slider: 0 is a legitimate value (`|| default` snapped it back).
+function _sliderOpacity(id, dflt) {
+  const v = parseFloat((document.getElementById(id) || {}).value);
+  return Number.isFinite(v) ? v : dflt;
+}
 function setCanopyOpacity(v) {
   const o = parseFloat(v);
   if (S.mapLayers.canopy && S.mapLayers.canopy.setOpacity) S.mapLayers.canopy.setOpacity(o);
@@ -13169,6 +16102,9 @@ async function toggleCanopyOverlay(on) {
   if (!on) {
     if (S._overlayWanted) S._overlayWanted.canopy = false;
     if (S.mapLayers.canopy && S.map.hasLayer(S.mapLayers.canopy)) S.map.removeLayer(S.mapLayers.canopy);
+    // A load still in flight must not re-attach the overlay the user just unchecked.
+    if (S._canopyLoading) { S._canopyLoading = false; setStatus('canopyStatus', '', ''); }
+    S._canopyLoadGen = (S._canopyLoadGen || 0) + 1;
     if (S.is3D && typeof sync3d === 'function') sync3d();
     buildLayerControl();
     return;
@@ -13186,9 +16122,11 @@ async function toggleCanopyOverlay(on) {
     const b = S.canopy.grid.bounds;
     const c2 = S.map.getCenter();
     if (c2.lat <= b.north && c2.lat >= b.south && c2.lng >= b.west && c2.lng <= b.east) {
-      if (!S.map.hasLayer(S.mapLayers.canopy)) S.map.addLayer(S.mapLayers.canopy);
       if (!S._overlayWanted) S._overlayWanted = {};
       S._overlayWanted.canopy = true;
+      // Attach through the mobile display-size cap (a deep-zoomed re-show
+      // must not create the giant stretched element the cap exists to avoid).
+      _applyOverlayZoomCap();
       buildLayerControl();
       if (S.is3D && typeof sync3d === 'function') sync3d();
       return;
@@ -13200,6 +16138,10 @@ async function toggleCanopyOverlay(on) {
 async function loadCanopyForView() {
   if (!S.map) return;
   if (S._canopyEditing) return; // grid must not change mid-edit
+  // Generation: a newer load, toggling the overlay off, or a source switch
+  // supersedes this one — its late result must not re-attach the overlay.
+  const gen = S._canopyLoadGen = (S._canopyLoadGen || 0) + 1;
+  S._canopyLoading = true;
   trackFetchStart('Canopy');
   setStatus('canopyStatus', 'loading', 'Fetching...');
   try {
@@ -13227,6 +16169,7 @@ async function loadCanopyForView() {
     const grid = makeGrid(center.lat, center.lng, halfWidthM, resM);
     try { Diag.note('canopy.start', { z: S.map.getZoom(), cols: grid.cols, rows: grid.rows, halfKm: Math.round(halfWidthM / 100) / 10 }); } catch (_) {}
     const { canopyFlat, source, tilesFailed, tilesLoaded, tilesTotal, cloudFrac } = await fetchCanopyRaster(grid);
+    if (gen !== S._canopyLoadGen) return; // superseded / unchecked / source switched
     if (S._canopyEditing) return; // user entered edit mode while this load was in flight — don't fight the edit canvas
     if (!canopyFlat) {
       setStatus('canopyStatus', 'error', source === 'no proxy' ? 'NO PROXY' : 'NO DATA');
@@ -13244,7 +16187,7 @@ async function loadCanopyForView() {
       buildLayerControl(); // revert the row the user just checked
       return;
     }
-    const op = parseFloat((document.getElementById('canopyOpacity') || {}).value) || CANOPY_OVERLAY_OPACITY;
+    const op = _sliderOpacity('canopyOpacity', CANOPY_OVERLAY_OPACITY);
     renderRasterOverlay('canopy', canopyGridToRGBA(grid, canopyFlat), grid, op);
     try { if (S.canopy && S.canopy.canopyFlat && S.canopy.canopyFlat.byteLength) Diag.free('canopyFlat', S.canopy.canopyFlat.byteLength); } catch (_) {}
     S.canopy = { grid, source, canopyFlat, cloudFrac: cloudFrac || 0 }; // retain pixels for GeoTIFF export
@@ -13266,6 +16209,7 @@ async function loadCanopyForView() {
     markSection('canopy', { status: 'live', updatedAt: Date.now(), error: null });
     buildLayerControl();
   } catch (e) {
+    if (gen !== S._canopyLoadGen) return; // a newer load / toggle-off owns the state now
     console.error('Canopy overlay error:', e);
     recordDataSourceError('Canopy', e);
     setStatus('canopyStatus', 'error', 'ERROR');
@@ -13273,6 +16217,7 @@ async function loadCanopyForView() {
     if (S._overlayWanted) S._overlayWanted.canopy = false;
     buildLayerControl(); // revert the row the user just checked
   } finally {
+    if (gen === S._canopyLoadGen) S._canopyLoading = false;
     trackFetchEnd('Canopy');
   }
 }
@@ -13304,6 +16249,7 @@ async function startCanopyEdit() {
   if (S._canopyEditing || !S.map) return;
   if (S.is3D && typeof _exit3D === 'function') _exit3D();
   if (typeof cancelViewshedPick === 'function') cancelViewshedPick();
+  if (typeof cancelResponsePick === 'function') cancelResponsePick();
   if (S.drawHandler) { S.drawHandler.disable(); S.drawHandler = null; clearDrawBtns(); }
   if (!S.canopy || !S.canopy.canopyFlat) await loadCanopyForView();
   if (!S.canopy || !S.canopy.canopyFlat) {
@@ -13362,7 +16308,7 @@ function exitCanopyEdit(force) {
   _canopyEditBarSync(); // hides the toolbar
   // Restore the normal canopy overlay from app state (reflects edits iff saved).
   if (S.canopy && S.canopy.canopyFlat) {
-    const op = parseFloat((document.getElementById('canopyOpacity') || {}).value) || CANOPY_OVERLAY_OPACITY;
+    const op = _sliderOpacity('canopyOpacity', CANOPY_OVERLAY_OPACITY);
     renderRasterOverlay('canopy', canopyGridToRGBA(S.canopy.grid, S.canopy.canopyFlat), S.canopy.grid, op);
   }
   buildLayerControl();
@@ -13528,6 +16474,7 @@ async function canopyEditSave() {
     const n = ce.sessionOps.length;
     ce.sessionOps = [];
     ce.undoStack = [];
+    ce._undoBytes = 0; // the byte budget tracks undoStack — reset with it
     const masks = ops.filter(o => o && o.t === 'mask').length;
     try { Diag.note('canopyEdit.save', { ops: n, total: ops.length, bytes, masks }); } catch (_) {}
     setStatus('canopyStatus', 'cached', 'EDITED');
@@ -13574,12 +16521,20 @@ function _canopyEditCanvasCreate() {
   const canvas = document.createElement('canvas');
   canvas.id = 'canopyEditCanvas';
   canvas.style.cssText = 'position:absolute;top:0;left:0;pointer-events:none;';
-  canvas.style.opacity = parseFloat((document.getElementById('canopyOpacity') || {}).value) || CANOPY_OVERLAY_OPACITY;
+  canvas.style.opacity = _sliderOpacity('canopyOpacity', CANOPY_OVERLAY_OPACITY);
   (pane || S.map.getContainer()).appendChild(canvas);
   ce.canvas = canvas;
   ce._onMapMove = () => _canopyEditRedraw();
-  ce._onZoomStart = () => { if (ce.canvas) ce.canvas.style.visibility = 'hidden'; };
-  ce._onZoomEnd = () => { if (ce.canvas) { ce.canvas.style.visibility = ''; _canopyEditRedraw(); } };
+  // The VEG preview canvas (created later, same pane) is container-anchored
+  // too: hide it with the edit canvas or it smears during the zoom animation.
+  ce._onZoomStart = () => {
+    if (ce.canvas) ce.canvas.style.visibility = 'hidden';
+    if (ce.vegCanvas) ce.vegCanvas.style.visibility = 'hidden';
+  };
+  ce._onZoomEnd = () => {
+    if (ce.vegCanvas) ce.vegCanvas.style.visibility = '';
+    if (ce.canvas) { ce.canvas.style.visibility = ''; _canopyEditRedraw(); }
+  };
   S.map.on('move resize', ce._onMapMove);
   S.map.on('zoomstart', ce._onZoomStart);
   S.map.on('zoomend', ce._onZoomEnd);
@@ -13893,13 +16848,15 @@ function _uiYield() {
 }
 
 // Completed VEG polygon (routed from onCanopyEditPolygon). Keep it on the map
-// with draggable vertices while the preview is live, then sample.
+// as a FIXED outline while the preview is live, then sample. No vertex
+// handles: the imagery mosaic, the preview and the baked op all come from the
+// ring as drawn, so a dragged vertex would show one area and apply another —
+// CANCEL and redraw to change it.
 function onCanopyVegPolygon(layer) {
   const ce = S.canopyEdit;
   if (!ce) return;
   layer.setStyle({ color: '#22c55e', weight: 2, fillColor: '#22c55e', fillOpacity: 0.08, dashArray: '6,4' });
   layer.addTo(S.map);
-  if (layer.editing && layer.editing.enable) layer.editing.enable();
   ce.polyLayer = layer;
   S.map.getContainer().style.cursor = '';
   const ring = (layer.getLatLngs()[0] || []).map(p => [p.lat, p.lng]);
@@ -14230,6 +17187,10 @@ async function toggleShadowOverlay(on) {
   if (!on) {
     if (S._overlayWanted) S._overlayWanted.shadow = false;
     if (S.mapLayers.shadow && S.map.hasLayer(S.mapLayers.shadow)) S.map.removeLayer(S.mapLayers.shadow);
+    // Neither an in-flight DEM load nor a pending scrub re-render may re-attach it.
+    clearTimeout(S._shadowTimeTimer);
+    if (S._shadowLoading) { S._shadowLoading = false; setStatus('shadowStatus', '', ''); }
+    S._shadowLoadGen = (S._shadowLoadGen || 0) + 1;
     if (S.is3D && typeof sync3d === 'function') sync3d();
     buildLayerControl();
     return;
@@ -14250,6 +17211,8 @@ async function toggleShadowOverlay(on) {
 
 async function loadShadowForView() {
   if (!S.map) return;
+  const gen = S._shadowLoadGen = (S._shadowLoadGen || 0) + 1; // newer load / toggle-off supersedes
+  S._shadowLoading = true;
   trackFetchStart('Sun shadow');
   setStatus('shadowStatus', 'loading', 'Fetching...');
   try {
@@ -14264,6 +17227,7 @@ async function loadShadowForView() {
     const resM = Math.max(WORK_RES_M, (2 * halfWidthM) / MAX_GRID);
     const grid = makeGrid(center.lat, center.lng, halfWidthM, resM);
     const dem = await fetch3DEPDEM(grid);
+    if (gen !== S._shadowLoadGen) return; // unchecked or superseded while fetching
     if (!dem.demFlat) {
       setStatus('shadowStatus', 'error', 'NO DEM');
       if (S._overlayWanted) S._overlayWanted.shadow = false;
@@ -14274,12 +17238,14 @@ async function loadShadowForView() {
     _renderShadowForTime();
     buildLayerControl();
   } catch (e) {
+    if (gen !== S._shadowLoadGen) return;
     console.error('Sun shadow overlay error:', e);
     recordDataSourceError('Sun shadow', e);
     setStatus('shadowStatus', 'error', 'ERROR');
     if (S._overlayWanted) S._overlayWanted.shadow = false;
     buildLayerControl(); // revert the row the user just checked
   } finally {
+    if (gen === S._shadowLoadGen) S._shadowLoading = false;
     trackFetchEnd('Sun shadow');
   }
 }
@@ -14295,7 +17261,7 @@ function _renderShadowForTime() {
   S.shadow.mask = mask;
   S.shadow.sun = sun;
   S.shadow.timeMs = t.getTime();
-  const op = parseFloat((document.getElementById('shadowOpacity') || {}).value) || SHADOW_OVERLAY_OPACITY;
+  const op = _sliderOpacity('shadowOpacity', SHADOW_OVERLAY_OPACITY);
   renderRasterOverlay('shadow', shadowMaskToRGBA(grid, mask), grid, op);
   const night = !(sun.elevation > 0);
   setStatus('shadowStatus', 'live', night ? 'NIGHT' : `SUN ${Math.round(sun.azimuth)}° ↑${Math.round(sun.elevation)}°`);
@@ -14317,7 +17283,10 @@ function _renderShadowForTime() {
 function _updateShadowForTime() {
   if (!S.shadow || !S._overlayWanted || !S._overlayWanted.shadow) return;
   clearTimeout(S._shadowTimeTimer);
-  S._shadowTimeTimer = setTimeout(_renderShadowForTime, 120);
+  S._shadowTimeTimer = setTimeout(() => {
+    // Re-check: the overlay may have been unchecked during the debounce.
+    if (S.shadow && S._overlayWanted && S._overlayWanted.shadow) _renderShadowForTime();
+  }, 120);
 }
 
 // ============================================================
@@ -14465,9 +17434,10 @@ const VLOS_RING_STYLE = { color: '#5ec522', weight: 1.5, dashArray: '5,7', fillC
 function startViewshedPick() {
   if (S._canopyEditing) return; // observer pick is disabled in canopy edit mode
   if (S.is3D && typeof _exit3D === 'function') _exit3D(); // observer pick is a 2D map tap
-  // Mutually exclusive with the draw tools.
+  // Mutually exclusive with the draw tools and the response-time map picks.
   if (S.drawHandler) { S.drawHandler.disable(); S.drawHandler = null; }
   clearDrawBtns();
+  if (S._responsePicking && typeof cancelResponsePick === 'function') cancelResponsePick();
   S._viewshedPicking = true;
   document.getElementById('vsPickBtnMap')?.classList.add('active');
   document.getElementById('vsPickBtn')?.classList.add('active');
@@ -14635,6 +17605,7 @@ function _addObserverMarker(rec) {
     _renderObserverRings(); // ring follows the marker immediately, before the recompute
     setActiveViewshed(r.id);
     runViewshed(r.id);
+    if (typeof _scheduleResponseEstimate === 'function') _scheduleResponseEstimate(); // new destination
   });
   if (m.on) m.on('click', () => {
     if (S._viewshedPicking) return; // pick-mode click places a NEW observer
@@ -14681,6 +17652,7 @@ function onViewshedMapClick(latlng) {
   renderObserverList();
   buildLayerControl(); // the Observers row appears with the first observer, even if the compute fails
   runViewshed(rec.id);
+  if (typeof _scheduleResponseEstimate === 'function') _scheduleResponseEstimate(); // route to the new observer
 }
 
 function _vsProgress(frac) {
@@ -14707,7 +17679,7 @@ function _renderVisibleViewsheds() {
     return;
   }
   const comp = compositeViewsheds(computed, undefined, { activeId: S.activeViewshedId });
-  const op = parseFloat((document.getElementById('vsOpacity') || {}).value) || VIEWSHED_OVERLAY_OPACITY;
+  const op = _sliderOpacity('vsOpacity', VIEWSHED_OVERLAY_OPACITY);
   renderRasterOverlay('viewshed', viewshedMaskToRGBA(comp.grid, comp.mask), comp.grid, op);
   if (r) {
     const rec = computed.find(x => x.id === S.activeViewshedId) || computed[computed.length - 1];
@@ -14796,13 +17768,24 @@ function removeViewshed(id) {
   _renderVisibleViewsheds(); // repaint the composite without the removed mask
   renderObserverList();
   buildLayerControl();
+  if (typeof _scheduleResponseEstimate === 'function') _scheduleResponseEstimate();
 }
 
 function clearAllViewsheds() {
   if (S.observerView) exitObserverView();
   if (S.mapLayers.observers) S.mapLayers.observers.clearLayers();
   if (S.mapLayers.viewshed && S.map && S.map.hasLayer(S.mapLayers.viewshed)) S.map.removeLayer(S.mapLayers.viewshed);
-  if (typeof clearViewsheds === 'function') clearViewsheds(_currentAreaKey());
+  // Drop the overlay for good: with _overlayWanted.viewshed still true the next
+  // zoomend (_applyOverlayZoomCap) re-added it and 3D kept draping it.
+  if (S._overlayWanted) S._overlayWanted.viewshed = false;
+  S.mapLayers.viewshed = null;
+  if (S._raster3d) delete S._raster3d.viewshed;
+  if (S.is3D && typeof sync3d === 'function') sync3d();
+  // Only THIS area's stored records. clearViewsheds(null) wipes every area, so
+  // with no area drawn delete the listed records one by one instead.
+  const ak = _currentAreaKey();
+  if (ak != null && typeof clearViewsheds === 'function') clearViewsheds(ak);
+  if (typeof deleteViewshed === 'function') (S.viewsheds || []).forEach(r => { if (r && r.id != null) deleteViewshed(r.id); });
   (S.viewsheds || []).forEach(r => { r._deleted = true; r._pendingRecompute = false; });
   S._vsRestoreSeq = (S._vsRestoreSeq || 0) + 1; // a pending restore must not re-add them
   S.viewsheds = [];
@@ -14813,6 +17796,7 @@ function clearAllViewsheds() {
   const pb = document.getElementById('vsProgressBar'); if (pb) pb.style.width = '0';
   renderObserverList();
   buildLayerControl();
+  if (typeof _scheduleResponseEstimate === 'function') _scheduleResponseEstimate();
 }
 
 // Render the observer list UI (one row per record).
@@ -15099,7 +18083,7 @@ function _loadMaplibre() {
 
 // Vector layers mirrored into 3D: everything the popup aggregation covers,
 // minus live ADS-B (Phase 3 — needs per-poll updates + altitude placement).
-const VEC3D_SKIP = new Set([...AGG_SKIP_LAYERS, 'adsb_aircraft', 'parcels']); // parcels: thousands of view-driven polygons — not mirrored into 3D
+const VEC3D_SKIP = new Set([...AGG_SKIP_LAYERS, 'adsb_aircraft', 'parcels', 'response_route']); // parcels: thousands of view-driven polygons — not mirrored into 3D
 
 // Walk a Leaflet layer tree and emit neutral geometry records for the 3D
 // mirror. A popup bound on a group (L.geoJSON wrapper) is inherited by its
@@ -15264,11 +18248,12 @@ function collect3dState() {
     rasters.push({ id, url: info.url, bounds: info.bounds, opacity: op });
   });
   // Current radar frame (if the radar layer is toggled on in 2D).
-  let radarUrl = null;
+  let radarUrl = null, radarMaxZoom;
   if (S.radarAnim && S.radarAnim.layers && S.radarAnim.layers.length) {
     const frame = S.radarAnim.layers[S.radarAnim.index];
-    if (frame && S.map.hasLayer(frame) && frame.options && frame.options.opacity > 0 && frame._url) {
-      radarUrl = frame._url;
+    if (frame && S.map.hasLayer(frame) && frame.options && frame.options.opacity > 0) {
+      const src = _radar3dSource(frame);
+      if (src) { radarUrl = src.url; radarMaxZoom = src.maxzoom; }
     }
   }
   // Terrain hillshade tracks the scene light (sun/moon) direction.
@@ -15283,6 +18268,7 @@ function collect3dState() {
     overlays: { slope: active('slope'), streets: active('streets') },
     rasters,
     radarUrl,
+    radarMaxZoom,
     vectors: collect3dVectorGroups(),
     exaggeration: TERRAIN_EXAGGERATION,
     lightAzimuth: shade ? shade.azimuth : undefined,
@@ -15325,7 +18311,25 @@ function _vert3dMakeLayer() {
     id: VERT3D_LAYER_ID,
     type: 'custom',
     renderingMode: '3d',
+    // Every setStyle(…, {diff:true}) in _sync3dNow drops this custom layer
+    // (build3dStyle doesn't list it) and _ensureVert3dLayer re-adds it, so
+    // onAdd runs again: free what the previous onAdd created first, or each
+    // sync leaks 8 buffers + 3 programs on the GPU.
+    _freeGl(gl) {
+      if (!gl || this._gl !== gl) { this._gl = null; return; } // other/lost context: nothing ours to free
+      for (const k of ['lineBuffer', 'quadBuffer', 'trailBuffer', 'planeTriBuffer', 'planeLineBuffer',
+        'triOpaqueBuffer', 'triCanopyBuffer', 'triCanopyIndexBuffer']) {
+        if (this[k]) { try { gl.deleteBuffer(this[k]); } catch (_) {} this[k] = null; }
+      }
+      for (const k of ['lineProg', 'quadProg', 'triProg']) {
+        if (this[k]) { try { gl.deleteProgram(this[k]); } catch (_) {} this[k] = null; }
+      }
+      this._gl = null;
+    },
+    onRemove(map, gl) { this._freeGl(gl); },
     onAdd(map, gl) {
+      this._freeGl(gl);
+      this._gl = gl;
       const compile = (type, src) => {
         const sh = gl.createShader(type);
         gl.shaderSource(sh, src);
@@ -15334,9 +18338,14 @@ function _vert3dMakeLayer() {
       };
       const link = (vs, fs) => {
         const p = gl.createProgram();
-        gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
-        gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+        const v = compile(gl.VERTEX_SHADER, vs);
+        const f = compile(gl.FRAGMENT_SHADER, fs);
+        gl.attachShader(p, v);
+        gl.attachShader(p, f);
         gl.linkProgram(p);
+        // Shaders are only needed until link: release them now.
+        gl.detachShader(p, v); gl.detachShader(p, f);
+        gl.deleteShader(v); gl.deleteShader(f);
         return p;
       };
       const fs = 'precision mediump float;varying vec3 v_color;void main(){gl_FragColor=vec4(v_color,1.0);}';
@@ -15829,8 +18838,8 @@ function _startCanopy3dBuild(src) {
     () => build.cancelled || !S.map3d)
     .then(result => {
       if (S._canopy3dBuild === build) S._canopy3dBuild = null;
-      _canopy3dProgressHide();
-      if (!result) return; // cancelled
+      if (!S._canopy3dBuild) _canopy3dProgressHide(); // don't hide a newer build's bar
+      if (!result || build.cancelled) return; // cancelled
       S._canopy3dCache = { src, verts: result.verts, indices: result.indices, missing: result.missing, anchor: result.anchor };
       if (S.is3D) _updateVert3dVerts();
       // Some vertices sampled not-yet-loaded terrain: show the mesh now, but
@@ -15851,7 +18860,7 @@ function _startCanopy3dBuild(src) {
     })
     .catch(err => {
       if (S._canopy3dBuild === build) S._canopy3dBuild = null;
-      _canopy3dProgressHide();
+      if (!S._canopy3dBuild) _canopy3dProgressHide();
       console.warn('3D canopy build failed:', err);
     });
 }
@@ -15871,6 +18880,9 @@ function _abortCanopy3dBuild() {
   const b = S._canopy3dBuild;
   if (!b) return;
   b.cancelled = true;
+  // Release the single-flight slot now: the cancelled build only notices at
+  // its next chunk, and a quick 3D re-entry must be able to start a new one.
+  S._canopy3dBuild = null;
   _canopy3dProgressHide();
 }
 
@@ -16108,21 +19120,25 @@ function _attachObserverInput() {
   let last = null;
   const down = (e) => {
     if (!S.observerView) return;
-    last = { x: e.clientX, y: e.clientY };
+    // One pointer drives the look: a second finger / palm touch must not
+    // interleave its positions with the first (it whipped the camera). A new
+    // PRIMARY pointer still takes over, so a lost pointerup can't lock input.
+    if (last && last.id !== e.pointerId && e.isPrimary !== true) return;
+    last = { x: e.clientX, y: e.clientY, id: e.pointerId };
     S.observerView.dragPx = 0;
     try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* mouse w/o capture */ }
   };
   const move = (e) => {
-    if (!last || !S.observerView) return;
+    if (!last || !S.observerView || e.pointerId !== last.id) return;
     const dx = e.clientX - last.x, dy = e.clientY - last.y;
-    last = { x: e.clientX, y: e.clientY };
+    last = { x: e.clientX, y: e.clientY, id: last.id };
     S.observerView.dragPx += Math.abs(dx) + Math.abs(dy);
     const look = applyLookDrag(S.observerView.pitch, S.observerView.bearing, dx, dy);
     S.observerView.pitch = look.pitch;
     S.observerView.bearing = look.bearing;
     _applyObserverLook();
   };
-  const up = () => { last = null; };
+  const up = (e) => { if (last && e && e.pointerId !== last.id) return; last = null; };
   const wheel = (e) => {
     if (!S.observerView) return;
     e.preventDefault();
@@ -16206,6 +19222,7 @@ function _enter3D() {
   // Drop tools that depend on 2D map clicks.
   if (S.drawHandler) { S.drawHandler.disable(); S.drawHandler = null; clearDrawBtns(); }
   if (typeof cancelViewshedPick === 'function') cancelViewshedPick();
+  if (typeof cancelResponsePick === 'function') cancelResponsePick();
   container.classList.add('mode-3d');
   S.is3D = true;
   const c = S.map.getCenter();
@@ -16288,12 +19305,1329 @@ function _exit3D() {
   try { Diag.note('3d.exit', {}); } catch (_) {}
 }
 
+// ============================================================
+// RESPONSE TIME ESTIMATE
+// How long it takes to reach each observer: equipment loading + road drive +
+// forest/OHV-road drive + chain-control delay + hike-in (pure model in
+// sar-preflight-core.js). A logistics estimate — it never feeds the
+// advisories banner (no computeAssessment, no recordDataSourceError).
+//
+// Sources: FOSSGIS Valhalla (routing, POST — the service worker ignores
+// non-GET), Open-Meteo (weather at points along the route), Caltrans QuickMap
+// through the data proxy's /caltrans/ route (chain controls + closures), NWS
+// alerts at points along the route, USFS MVUM (access flags), 3DEP (hike
+// ascent). Every await is followed by _requestCurrent(tok).
+//
+// Privacy: the start point (device location or saved base) and the
+// destinations are sent to the routing service, so nothing is sent until the
+// user has agreed once (settings.consent).
+// ============================================================
+const RESPONSE_CFG_KEY = 'sar_response_cfg';
+const RESPONSE_REQ_TIMEOUT_MS = 25000;
+const RESPONSE_DEBOUNCE_MS = 1500;
+const RESPONSE_ROUTE_COLORS = { road: '#22d3ee', forest: '#f59e0b', hike: '#e879f9' };
+const RESPONSE_QUICKMAP_URL = 'https://quickmap.dot.ca.gov/';
+const RESPONSE_CAVEAT = 'Estimate only: free-flow routing with no live traffic; construction and county-road closures are not covered; MVUM is a legal designation, not road condition.';
+const VALHALLA_TRACE_ATTRS = ['edge.names', 'edge.length', 'edge.speed', 'edge.road_class', 'edge.surface',
+  'edge.unpaved', 'edge.use', 'edge.begin_shape_index', 'edge.end_shape_index', 'shape'];
+const RESPONSE_CFG_INPUTS = {
+  loadMin: 'cfgRespLoad', rainPct: 'cfgRespRain', snowMaxMph: 'cfgRespSnow', chainDelayMin: 'cfgRespChain',
+  forestMph: 'cfgRespForest', trailMph: 'cfgRespTrail', offTrailMph: 'cfgRespOffTrail', driveAdjustPct: 'cfgRespAdjust',
+};
+
+// --- Settings (one localStorage blob; never read from the inputs) ---
+
+function getResponseSettings() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(RESPONSE_CFG_KEY) || 'null'); } catch (_) { raw = null; }
+  return normalizeResponseSettings(raw);
+}
+
+function _saveResponseSettings(s) {
+  try { localStorage.setItem(RESPONSE_CFG_KEY, JSON.stringify(normalizeResponseSettings(s))); } catch (_) { /* private mode */ }
+}
+
+function _syncResponseConfigInputs(s) {
+  if (typeof document === 'undefined') return;
+  s = s || getResponseSettings();
+  Object.keys(RESPONSE_CFG_INPUTS).forEach(k => {
+    const el = document.getElementById(RESPONSE_CFG_INPUTS[k]);
+    if (el) el.value = s[k];
+  });
+  const auto = document.getElementById('cfgRespAuto');
+  if (auto) auto.checked = !!s.auto;
+  const baseEl = document.getElementById('cfgRespBase');
+  if (baseEl && !baseEl.matches(':focus')) baseEl.value = s.base ? s.base.label : '';
+  const hint = document.getElementById('cfgRespBaseHint');
+  if (hint) {
+    hint.style.color = '';
+    hint.textContent = s.base
+      ? `Saved: ${s.base.label} (${s.base.lat.toFixed(5)}, ${s.base.lng.toFixed(5)})`
+      : 'No base saved — the estimate needs this device\'s location.';
+  }
+}
+
+// Config-tab handler for one numeric / boolean setting. Re-evaluates the
+// estimate from stored route data — no request.
+function saveResponseSetting(key, value) {
+  const s = getResponseSettings();
+  s[key] = value;
+  const n = normalizeResponseSettings(s);
+  _saveResponseSettings(n);
+  _syncResponseConfigInputs(n);
+  recomputeResponseForHour();
+  return n;
+}
+
+// Resolve the saved base ONCE, on Save: coordinates synchronously, otherwise
+// one geocoder lookup (submit-only — never per keystroke).
+async function saveResponseBase(raw) {
+  const hint = typeof document !== 'undefined' ? document.getElementById('cfgRespBaseHint') : null;
+  const text = String(raw == null ? '' : raw).trim();
+  const s = getResponseSettings();
+  if (!text) {
+    s.base = null;
+    _saveResponseSettings(s); _syncResponseConfigInputs(s);
+    return null;
+  }
+  let base = null;
+  const p = parseCoordinateInput(text);
+  if (p) base = { label: text, lat: p.lat, lng: p.lng };
+  else {
+    if (hint) { hint.style.color = ''; hint.textContent = 'Looking up…'; }
+    const anchor = searchAnchor();
+    const r = await _fetchGeocode(text, anchor, null);
+    const recs = (r && r.data) ? rankGeocodeResults(normalizeGeocodeResults(r.data), anchor) : [];
+    if (!recs.length) {
+      if (hint) {
+        hint.style.color = 'var(--accent-red)';
+        hint.textContent = (r && r.error) ? `Could not look that up (${r.error}). Base not changed.` : 'No match for that place. Base not changed.';
+      }
+      return null;
+    }
+    base = { label: recs[0].displayName, lat: recs[0].lat, lng: recs[0].lng };
+  }
+  s.base = base;
+  _saveResponseSettings(s); _syncResponseConfigInputs(getResponseSettings());
+  renderResponse();
+  return base;
+}
+
+// --- Routing client: one module-level queue, at most 1 request per second ---
+// (A superseded run starts its successor at once, so the limiter cannot live
+// on the request token.)
+let _valhallaChain = Promise.resolve();
+let _valhallaLastAt = 0;
+let _valhallaMinIntervalMs = VALHALLA_MIN_INTERVAL_MS;
+function _setValhallaInterval(ms) { _valhallaMinIntervalMs = ms; _valhallaLastAt = 0; } // tests
+
+function _valhallaPost(path, body, signal) {
+  const run = async () => {
+    if (signal && signal.aborted) throw _abortError();
+    const wait = _valhallaLastAt + _valhallaMinIntervalMs - Date.now();
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    if (signal && signal.aborted) throw _abortError();
+    _valhallaLastAt = Date.now();
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    let timedOut = false;
+    const onAbort = () => { if (ctl) ctl.abort(); };
+    if (signal && ctl) signal.addEventListener('abort', onAbort, { once: true });
+    const timer = ctl ? setTimeout(() => { timedOut = true; ctl.abort(); }, RESPONSE_REQ_TIMEOUT_MS) : null;
+    try {
+      const res = await fetch(VALHALLA_BASE_URL + path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body), signal: ctl ? ctl.signal : signal,
+      });
+      let j = null;
+      try { j = await res.json(); } catch (_) { j = null; }
+      if (!res.ok) {
+        const info = valhallaError(j, res.status);
+        const e = new Error(info.message); e.valhalla = info;
+        throw e;
+      }
+      if (!j) throw new Error('routing answer is not valid JSON');
+      return j;
+    } catch (e) {
+      if (timedOut && !(signal && signal.aborted)) {
+        throw new Error(`no answer from the routing service within ${Math.round(RESPONSE_REQ_TIMEOUT_MS / 1000)} s`);
+      }
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && ctl) signal.removeEventListener('abort', onAbort);
+    }
+  };
+  const p = _valhallaChain.then(run, run);
+  _valhallaChain = p.then(() => {}, () => {});
+  return p;
+}
+
+// Session memo of routed legs (bounded). IndexedDB holds routes only as a
+// LABELLED fallback for when routing fails.
+function _responseMemo() { if (!S._responseMemo) S._responseMemo = new Map(); return S._responseMemo; }
+function _responseMemoSet(key, v) {
+  const m = _responseMemo();
+  m.set(key, v);
+  if (m.size > 40) m.delete(m.keys().next().value);
+}
+
+function _driveUsable(d) { return !!(d && (d.status === 'ok' || d.status === 'cached') && d.coords && d.coords.length > 1); }
+
+function _finishDrive(d, target) {
+  d.cum = polylineCumKm(d.coords);
+  const end = d.coords[d.coords.length - 1];
+  d.roadEnd = { lat: end[0], lng: end[1] };
+  d.snapM = haversine(end[0], end[1], target.lat, target.lng) * 1000;
+  d.stretches = routeHighwayStretches(d.segments);
+  d.inCA = routeTouchesCalifornia(d.coords);
+  return d;
+}
+
+// One drive leg: /route, then /trace_attributes on that route's own shape for
+// per-edge surface + road class. A failed or oversized trace is a normal
+// path: the route's maneuver-level unpaved flag is used instead (slower,
+// never faster) and the drive is marked surfaceDetail:false.
+async function _routeDrive(start, target, signal) {
+  const key = responseRouteKey('auto', start, target);
+  // A COPY of the memo entry: the condition loaders write per-run results
+  // (haz, mvum) onto the drive, and the memo's object is also held by the
+  // estimate on screen — mutating it in place wiped that estimate's chain
+  // controls and closures whenever a refresh was aborted or failed.
+  const memo = _responseMemo().get(key);
+  if (memo) return Object.assign({}, memo);
+  try {
+    const rj = await _valhallaPost('/route', {
+      locations: [{ lat: start.lat, lon: start.lng }, { lat: target.lat, lon: target.lng }],
+      costing: 'auto', units: 'kilometers',
+    }, signal);
+    const leg = valhallaRouteLeg(rj);
+    if (!leg) throw new Error('routing answer was not a route');
+    let coords = leg.coords, segments = null, surfaceDetail = false;
+    try {
+      const tj = await _valhallaPost('/trace_attributes', {
+        encoded_polyline: leg.shape, shape_match: 'map_snap', costing: 'auto',
+        filters: { attributes: VALHALLA_TRACE_ATTRS, action: 'include' },
+      }, signal);
+      const t = valhallaEdgesToSegments(tj);
+      if (t && Math.abs(t.km - leg.km) <= Math.max(0.5, leg.km * 0.05)) { coords = t.coords; segments = t.segments; surfaceDetail = true; }
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+    }
+    if (!segments) segments = valhallaManeuversToSegments(leg);
+    const drive = _finishDrive({ key, status: 'ok', coords, km: leg.km, sec: leg.sec, segments, surfaceDetail, at: Date.now() }, target);
+    _responseMemoSet(key, drive);
+    if (typeof cacheApiResponse === 'function') {
+      cacheApiResponse('response_route', key, { coords, km: leg.km, sec: leg.sec, segments, surfaceDetail, at: drive.at });
+    }
+    return Object.assign({}, drive);
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
+    const info = e && e.valhalla;
+    if (info && (info.noRoad || info.noRoute)) {
+      return { key, status: 'noroad', error: info.noRoad ? 'no road found near this point' : 'no drivable route found' };
+    }
+    const msg = (e && e.message) || String(e);
+    let c = null;
+    if (typeof getCachedApiResponse === 'function') {
+      try { c = await getCachedApiResponse('response_route', key); } catch (_) { c = null; }
+    }
+    if (c && c.data && Array.isArray(c.data.coords) && c.data.coords.length > 1 && Array.isArray(c.data.segments)) {
+      return _finishDrive(Object.assign({}, c.data, { key, status: 'cached', cachedAt: c.timestamp, error: msg }), target);
+    }
+    return { key, status: 'error', error: msg };
+  }
+}
+
+// Hike leg from the road end to the observer: a pedestrian route (trails),
+// then the straight-line gap from where that route ends. No trail near the
+// observer, or a routing failure, leaves a straight off-trail line.
+async function _routeHike(drive, dest, settings, signal) {
+  const from = drive.roadEnd;
+  const gapKm = haversine(from.lat, from.lng, dest.lat, dest.lng);
+  if (gapKm * 1000 <= RESPONSE_AT_ROAD_M) return { status: 'atroad', gapM: gapKm * 1000 };
+  const key = `ped|${from.lat.toFixed(5)},${from.lng.toFixed(5)}|${dest.lat.toFixed(5)},${dest.lng.toFixed(5)}`;
+  let routed = _responseMemo().get(key) || null, routeError = null;
+  if (!routed) {
+    try {
+      const pj = await _valhallaPost('/route', {
+        locations: [{ lat: from.lat, lon: from.lng }, { lat: dest.lat, lon: dest.lng }],
+        costing: 'pedestrian', units: 'kilometers',
+      }, signal);
+      const leg = valhallaRouteLeg(pj);
+      if (leg) {
+        const end = leg.coords[leg.coords.length - 1];
+        routed = { trailKm: leg.km, offTrailKm: haversine(end[0], end[1], dest.lat, dest.lng), coords: leg.coords };
+        _responseMemoSet(key, routed);
+      } else routeError = 'trail routing answer was not a route';
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      // "No path / no edge nearby" is an answer (there is no trail), not a failure.
+      if (!(e && e.valhalla && (e.valhalla.noRoad || e.valhalla.noRoute))) routeError = (e && e.message) || String(e);
+    }
+  }
+  const plan = chooseHikePlan(gapKm, routed, settings);
+  const line = plan.mode === 'trail' ? routed.coords.concat([[dest.lat, dest.lng]]) : [[from.lat, from.lng], [dest.lat, dest.lng]];
+  return { status: 'ok', gapM: gapKm * 1000, routed, routeError, line, ascentM: null };
+}
+
+// --- Start + destinations ---
+
+function _geoPermissionState() {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.permissions || !navigator.permissions.query) return Promise.resolve('unknown');
+    return navigator.permissions.query({ name: 'geolocation' }).then(p => p.state, () => 'unknown');
+  } catch (_) { return Promise.resolve('unknown'); }
+}
+
+function _getPositionOnce(timeoutMs) {
+  return new Promise(resolve => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return resolve(null);
+    let done = false;
+    const fin = v => { if (!done) { done = true; clearTimeout(guard); resolve(v); } };
+    const guard = setTimeout(() => fin(null), timeoutMs + 1000);
+    try {
+      navigator.geolocation.getCurrentPosition(pos => fin(pos), () => fin(null),
+        { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 30000 });
+    } catch (_) { fin(null); }
+  });
+}
+
+// Device fix under 5 min old → a silent position request (only when the
+// permission is already granted, or the caller is a user gesture) → an older
+// fix (≤ 30 min) → the saved base → null.
+async function _resolveResponseStart(settings, allowPrompt) {
+  const now = Date.now();
+  const gps = f => ({ kind: 'gps', lat: f.lat, lng: f.lng, at: f.at, accM: f.accM, label: 'GPS location' });
+  const fix = S.deviceFix;
+  if (fix && now - fix.at <= RESPONSE_FIX_FRESH_MS) return gps(fix);
+  const perm = await _geoPermissionState();
+  if (perm !== 'denied' && (allowPrompt || perm === 'granted')) {
+    const pos = await _getPositionOnce(8000);
+    if (pos) { _noteDeviceFix(pos); if (S.deviceFix) return gps(S.deviceFix); }
+  }
+  if (fix && now - fix.at <= DEVICE_FIX_MAX_AGE_MS) return gps(fix);
+  if (settings.base) return { kind: 'base', lat: settings.base.lat, lng: settings.base.lng, at: null, accM: null, label: settings.base.label };
+  return null;
+}
+
+function _responseStaging() {
+  const st = S._responseStaging;
+  return (st && st.areaKey === _currentAreaKey()) ? st : null;
+}
+
+// A start the user set by tapping the map, for the current area only. It is
+// used INSTEAD of the device location and the saved base — a tapped point is
+// a deliberate choice, so no position request is made while one is set.
+function _responseManualStart() {
+  const st = S._responseStart;
+  return (st && st.areaKey === _currentAreaKey() && Number.isFinite(st.lat) && Number.isFinite(st.lng)) ? st : null;
+}
+
+// Every observer of the current area (active first, capped). With a staging
+// point the vehicle parks there and each observer gets a hike leg from it;
+// with no observers the estimate is drive-only (staging point, else the road
+// nearest the area centre).
+function _responsePlan() {
+  const st = _responseStaging();
+  const obs = (S.viewsheds || []).filter(r => r && !r._deleted && r.observer
+    && Number.isFinite(+r.observer.lat) && Number.isFinite(+r.observer.lng));
+  obs.sort((a, b) => (b.id === S.activeViewshedId ? 1 : 0) - (a.id === S.activeViewshedId ? 1 : 0));
+  const dests = [];
+  if (!obs.length) {
+    if (st) dests.push({ id: 'staging', name: 'Staging point', kind: 'staging', lat: st.lat, lng: st.lng, target: { lat: st.lat, lng: st.lng }, hike: false });
+    else if (S.areaCenter) dests.push({ id: 'auto', name: 'Road nearest area centre', kind: 'auto', lat: S.areaCenter.lat, lng: S.areaCenter.lng,
+      target: { lat: S.areaCenter.lat, lng: S.areaCenter.lng }, hike: false });
+  } else {
+    obs.forEach((r, i) => {
+      const lat = +r.observer.lat, lng = +r.observer.lng;
+      dests.push({ id: r.id, name: r.name || 'Observer', kind: 'observer', lat, lng,
+        target: st ? { lat: st.lat, lng: st.lng } : { lat, lng }, hike: true, skipped: i >= RESPONSE_MAX_DESTS });
+    });
+  }
+  return { dests, staging: st };
+}
+
+function _responseHasData(r) {
+  return !!(r && r.dests && r.dests.some(d => d.sum && d.sum.ok));
+}
+
+// --- Conditions along the route(s) ---
+
+// Runs one condition request (fetch + body read) with a time limit. Without
+// one a stalled connection held the whole estimate on "Checking conditions…"
+// after routing had already answered. Running out of time is an ordinary
+// Error (the loader's failure path); the caller's own abort stays AbortError.
+function _responseTimed(run, outer, ms) {
+  ms = ms || RESPONSE_REQ_TIMEOUT_MS;
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  if (ctl && outer) {
+    if (outer.aborted) ctl.abort();
+    else if (outer.addEventListener) outer.addEventListener('abort', () => ctl.abort(), { once: true });
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (ctl) ctl.abort();
+      reject(new Error(`no answer within ${Math.round(ms / 1000)} s`));
+    }, ms);
+    Promise.resolve().then(() => run(ctl ? ctl.signal : outer))
+      .then(v => { clearTimeout(timer); resolve(v); }, e => { clearTimeout(timer); reject(e); });
+  });
+}
+
+async function _loadRouteWeather(resp, drives, signal) {
+  if (!drives.length) return;
+  const lists = drives.map(d => samplePolyline(d.coords, RESPONSE_WX_STEP_KM, RESPONSE_WX_MAX_POINTS));
+  const merged = mergeSamplePoints(lists, RESPONSE_WX_MERGE_KM, RESPONSE_WX_MAX_TOTAL);
+  try {
+    const url = 'https://api.open-meteo.com/v1/forecast?latitude=' + merged.points.map(p => p.lat.toFixed(4)).join(',')
+      + '&longitude=' + merged.points.map(p => p.lng.toFixed(4)).join(',')
+      + '&hourly=rain,showers,snowfall,snow_depth,weather_code'
+      + `&forecast_hours=${RESPONSE_WX_HOURS}&timeformat=unixtime&timezone=GMT`;
+    const { res, j } = await _responseTimed(async sig => {
+      const res = await fetch(url, { signal: sig });
+      if (!res.ok) {
+        let reason = '';
+        try { const b = await res.json(); if (b && b.reason) reason = ': ' + b.reason; } catch (_) { /* non-JSON */ }
+        throw new Error('HTTP ' + res.status + reason);
+      }
+      let j;
+      try { j = await res.json(); } catch (_) { throw new Error('response is not valid JSON'); }
+      return { res, j };
+    }, signal);
+    if (j && !Array.isArray(j) && j.error) throw new Error(j.reason || 'API error');
+    const parsed = parseRouteWeather(j, merged.points.length);
+    if (!parsed) throw new Error('response malformed');
+    // The SW answers Open-Meteo network-first: an offline-fallback body is a
+    // dated forecast, labelled cached — never stamped "now".
+    const sw = _swCacheStamp(res);
+    const byDrive = {};
+    drives.forEach((d, i) => {
+      byDrive[d.key] = lists[i].map((s, k) => Object.assign({ alongKm: s.alongKm }, parsed[merged.maps[i][k]]));
+    });
+    resp.wx = { status: sw ? 'cached' : 'ok', cachedAt: sw ? sw.cachedAt : null, at: Date.now(), byDrive, error: null, points: merged.points.length };
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    resp.wx = { status: 'error', error: (e && e.message) || String(e), byDrive: {} };
+  }
+}
+
+// Caltrans QuickMap through the data proxy. Zero placemarks only means "none
+// active" when the body really is a KML document: an undeployed /caltrans/
+// route falls through to another upstream and answers something else.
+async function _loadRouteCaltrans(resp, drives, signal) {
+  drives.forEach(d => { d.haz = null; });
+  if (!drives.some(d => d.inCA)) { resp.caltrans = { status: 'na' }; return; }
+  try {
+    const base = getCanopyProxyBase();
+    if (!base) throw new Error('no data proxy configured');
+    const get = file => _responseTimed(async sig => {
+      const res = await _proxyFetch(base + '/caltrans/' + file, { signal: sig });
+      // A Worker without the /caltrans/ route sends the path to its default
+      // upstream, which answers 403 / 404.
+      if (res.status === 403 || res.status === 404) throw new Error(`HTTP ${res.status} — the data proxy has no /caltrans/ route yet`);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const recs = parseQuickmapKml(await res.text());
+      if (!recs) throw new Error('answer was not a Caltrans KML (data proxy needs the /caltrans/ route)');
+      return recs;
+    }, signal);
+    const [cc, chin] = await Promise.allSettled([get('v2_cc.kml'), get('v2_chin.kml')]);
+    if (cc.status !== 'fulfilled') throw cc.reason;
+    const records = cc.value.concat(chin.status === 'fulfilled' ? chin.value : []);
+    const newest = quickmapNewestUpdateMs(records);
+    resp.caltrans = {
+      status: 'ok', records, at: Date.now(), updatedMs: newest,
+      chinOk: chin.status === 'fulfilled',
+      stale: newest != null && (Date.now() - newest) > RESPONSE_CALTRANS_STALE_MS,
+    };
+    drives.forEach(d => { d.haz = d.inCA ? summarizeRouteHazards(matchRouteHazards(records, d.coords, d.cum, d.stretches)) : null; });
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    resp.caltrans = { status: 'error', error: (e && e.message) || String(e) };
+  }
+}
+
+// NWS alerts at points along the longest route (+ the other routes' ends).
+// Results live ONLY on the response record: the area's own alert state and
+// the banner are untouched.
+async function _loadRouteAlerts(resp, drives, signal) {
+  if (!drives.length) return;
+  const main = drives.slice().sort((a, b) => b.km - a.km)[0];
+  const step = Math.min(RESPONSE_ALERT_STEP_KM, Math.max(0.5, main.km / 2));
+  const lists = [samplePolyline(main.coords, step, RESPONSE_ALERT_MAX_POINTS)]
+    .concat(drives.filter(d => d !== main).map(d => [{ lat: d.roadEnd.lat, lng: d.roadEnd.lng }]));
+  const merged = mergeSamplePoints(lists, 5, RESPONSE_ALERT_MAX_POINTS + 2);
+  const pts = merged.points;
+  // Positions are judged in MERGED-point indices: merging points within 5 km
+  // renumbers them, so the main list's own indices (and its length) say
+  // nothing about which merged point is the start or a destination.
+  const mainMap = merged.maps[0] || [];
+  const startIdx = mainMap.length ? mainMap[0] : -1;
+  const destIdx = new Set();
+  if (mainMap.length) destIdx.add(mainMap[mainMap.length - 1]);
+  merged.maps.slice(1).forEach(m => { if (m.length) destIdx.add(m[m.length - 1]); });
+  const results = await Promise.allSettled(pts.map(p => _responseTimed(async sig => {
+    const res = await fetch(`https://api.weather.gov/alerts/active?point=${p.lat.toFixed(4)},${p.lng.toFixed(4)}`, { signal: sig });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const sw = _swCacheStamp(res);
+    const data = await res.json();
+    if (!data || !Array.isArray(data.features)) throw new Error('malformed');
+    return { alerts: _mapNwsAlertFeatures(data.features), sw };
+  }, signal)));
+  if (signal && signal.aborted) return;
+  const byId = new Map();
+  let live = 0, cached = 0;
+  results.forEach((r, i) => {
+    if (r.status !== 'fulfilled') return;
+    if (r.value.sw) cached++; else live++;
+    r.value.alerts.forEach(a => {
+      const e = byId.get(a.id) || Object.assign({}, a, { points: [] });
+      e.points.push(i);
+      byId.set(a.id, e);
+    });
+  });
+  const where = a => {
+    const set = new Set(a.points);
+    if (set.size >= pts.length) return 'entire route';
+    const parts = [];
+    if (set.has(startIdx)) parts.push('at start');
+    if ([...set].some(i => i !== startIdx && !destIdx.has(i))) parts.push('en route');
+    if ([...set].some(i => destIdx.has(i))) parts.push('at destination');
+    return parts.join(', ');
+  };
+  const alerts = [...byId.values()].map(a => Object.assign(a, { where: where(a) }));
+  resp.alerts = { alerts, pointsLive: live, pointsCached: cached, pointsTotal: pts.length, at: Date.now() };
+}
+
+// MVUM roads for the bbox of the forest pieces → access flags per drive.
+// Flags only: MVUM never changes a segment's kind or speed.
+async function _loadRouteMvum(resp, drives, signal) {
+  drives.forEach(d => { d.mvum = null; });
+  const withForest = drives.filter(d => d.segments.some(s => s.kind === 'forest'));
+  if (!withForest.length) { resp.mvum = { status: 'none' }; return; }
+  let s = 90, w = 180, n = -90, e = -180;
+  withForest.forEach(d => d.segments.forEach(sg => {
+    if (sg.kind !== 'forest') return;
+    for (let i = Math.max(0, sg.i0 | 0); i <= Math.min(d.coords.length - 1, sg.i1 | 0); i++) {
+      const p = d.coords[i];
+      if (p[0] < s) s = p[0]; if (p[0] > n) n = p[0]; if (p[1] < w) w = p[1]; if (p[1] > e) e = p[1];
+    }
+  }));
+  if (n < s || n - s > 0.6 || e - w > 0.8) { resp.mvum = { status: 'skipped', error: 'forest-road section too long to check' }; return; }
+  try {
+    const b = { getSouthWest: () => ({ lat: s, lng: w }), getNorthEast: () => ({ lat: n, lng: e }) };
+    const qopts = { pad: 0.003, maxAllowableOffset: 0.00005, geometryPrecision: 5 };
+    const svc = 'arcx/rest/services/EDW/EDW_MVUM_01/MapServer';
+    const key = 'resp_' + _bboxCacheKey(b);
+    // Layer 1 = MVUM roads, layer 2 = MVUM motorized trails (jeep / OHV routes
+    // — e.g. the Barrett Lake trail is only in this one).
+    const [roads, trails] = await Promise.all([
+      _fetchGeoJsonLayer('mvum_roads', key, _govArcgisUrl('/usfs/', svc, '1', b, '*', qopts), { signal }),
+      _fetchGeoJsonLayer('mvum_trails', key, _govArcgisUrl('/usfs/', svc, '2', b, '*', qopts), { signal }),
+    ]);
+    if ((roads && roads.error === 'aborted') || (trails && trails.error === 'aborted')) return;
+    const okR = !!(roads && roads.features), okT = !!(trails && trails.features);
+    if (!okR && !okT) {
+      resp.mvum = { status: 'error', error: (roads && roads.error) || (trails && trails.error) || 'unavailable' };
+      return;
+    }
+    const feats = (okR ? roads.features : [])
+      .concat(okT ? trails.features.map(f => Object.assign({}, f, { __mvumTrail: true })) : []);
+    const now = new Date();
+    const tz = (S.wx && S.wx.missionTz) || undefined; // season day in the mission zone, not the device's
+    withForest.forEach(d => { d.mvum = matchMvumRoads(feats, d.coords, d.segments, now, tz); });
+    const cached = (okR && roads.fromCache) || (okT && trails.fromCache);
+    resp.mvum = { status: cached ? 'cached' : 'ok', at: Date.now(),
+      // One layer missing, or a capped answer: the list may be short.
+      incomplete: !okR || !okT || !!(okR && roads.truncated) || !!(okT && trails.truncated) };
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    resp.mvum = { status: 'error', error: (err && err.message) || String(err) };
+  }
+}
+
+// Ascent of every hike line in ONE elevation request (it builds a GET URL, so
+// the total is kept under ~50 points).
+async function _loadHikeAscents(resp, dests, signal) {
+  const hikes = dests.filter(d => d.hikeRec && d.hikeRec.status === 'ok');
+  if (!hikes.length) return;
+  const per = Math.max(3, Math.min(16, Math.floor(48 / hikes.length)));
+  const lists = hikes.map(d => samplePolyline(d.hikeRec.line, 0.1, per));
+  const pts = [].concat(...lists).map(p => ({ latitude: p.lat, longitude: p.lng }));
+  try {
+    const r = await _fetchElevationGrid(pts, signal);
+    let o = 0;
+    hikes.forEach((d, i) => {
+      const k = lists[i].length;
+      d.hikeRec.ascentM = ascentFromElevations(r.elevationsM.slice(o, o + k));
+      o += k;
+    });
+  } catch (e) {
+    hikes.forEach(d => { d.hikeRec.ascentM = null; }); // flat estimate, labelled
+  }
+}
+
+// --- Orchestration ---
+
+// opts.userGesture: the caller is a tap (UPDATE / the consent button), so a
+// location prompt is allowed and the start is resolved afresh. Auto runs
+// (area drawn, observer changed) keep a recent start and never prompt.
+async function fetchResponseEstimate(opts) {
+  opts = opts || {};
+  if (!S.areaCenter) return;
+  const settings = getResponseSettings();
+  if (!settings.consent) { renderResponse(); return; }
+  const ak = _currentAreaKey();
+  if (S._responseTimer) { clearTimeout(S._responseTimer); S._responseTimer = null; }
+  const tok = _beginRequest('response');
+  trackFetchStart('Response Time');
+  setStatus('responseStatus', 'loading', 'Locating…');
+  try {
+    const prev = (S.response && S.response.areaKey === ak) ? S.response : null;
+    const ps = prev && prev.start;
+    let start;
+    const manual = _responseManualStart();
+    if (manual) start = { kind: 'manual', lat: manual.lat, lng: manual.lng, at: null, accM: null, label: 'Start point set on the map' };
+    else if (!opts.userGesture && ps && ps.kind === 'gps' && (Date.now() - ps.at) <= DEVICE_FIX_MAX_AGE_MS) start = ps;
+    else start = await _resolveResponseStart(settings, !!opts.userGesture);
+    if (!_requestCurrent(tok)) return;
+
+    const plan = _responsePlan();
+    if (!start || !plan.dests.length) {
+      S.response = { areaKey: ak, sig: null, start: null, needStart: !start, staging: plan.staging, dests: [], drives: {} };
+      delete S.sectionMeta.response;
+      setStatus('responseStatus', '', '');
+      renderResponse(); renderResponseRouteLayer(); renderSectionMeta('response');
+      return;
+    }
+    // A failure must never label ANOTHER start/destination set's numbers
+    // "stale": prior data only counts for the same signature.
+    const sig = [responseRouteKey('s', start, start), plan.staging ? `${plan.staging.lat},${plan.staging.lng}` : '-']
+      .concat(plan.dests.map(d => `${d.id}:${d.lat.toFixed(5)},${d.lng.toFixed(5)}`)).join('|');
+    if (!prev || prev.sig !== sig) delete S.sectionMeta.response;
+
+    const resp = { areaKey: ak, sig, start, staging: plan.staging, dests: plan.dests, drives: {},
+      wx: null, caltrans: null, alerts: null, mvum: null, computedAt: null };
+    const active = plan.dests.filter(d => !d.skipped);
+    const targets = [];
+    active.forEach(d => {
+      d.driveKey = responseRouteKey('auto', start, d.target);
+      if (!targets.some(t => t.key === d.driveKey)) targets.push({ key: d.driveKey, target: d.target });
+    });
+    for (let i = 0; i < targets.length; i++) {
+      setStatus('responseStatus', 'loading', targets.length > 1 ? `Routing ${i + 1}/${targets.length}…` : 'Routing…');
+      const drive = await _routeDrive(start, targets[i].target, tok.signal);
+      if (!_requestCurrent(tok)) return;
+      resp.drives[targets[i].key] = drive;
+    }
+    for (const d of active) {
+      const drive = resp.drives[d.driveKey];
+      d.hikeRec = null;
+      if (!d.hike || !_driveUsable(drive)) continue;
+      setStatus('responseStatus', 'loading', 'Routing hike…');
+      d.hikeRec = await _routeHike(drive, d, settings, tok.signal);
+      if (!_requestCurrent(tok)) return;
+    }
+
+    setStatus('responseStatus', 'loading', 'Checking conditions…');
+    const used = Object.keys(resp.drives).map(k => resp.drives[k]);
+    const usable = used.filter(_driveUsable);
+    await Promise.all([
+      _loadRouteWeather(resp, usable, tok.signal),
+      _loadRouteCaltrans(resp, usable, tok.signal),
+      _loadRouteAlerts(resp, usable, tok.signal),
+      _loadRouteMvum(resp, usable, tok.signal),
+      _loadHikeAscents(resp, active, tok.signal),
+    ]);
+    if (!_requestCurrent(tok)) return;
+
+    // Routing failed outright on top of this same start/destinations' earlier
+    // answer: keep that answer on screen, flagged stale by markSection.
+    const failed = used.filter(d => d.status === 'error');
+    if (used.length && failed.length === used.length && prev && prev.sig === sig && _responseHasData(prev)) {
+      markSection('response', { status: 'error', error: failed[0].error });
+      _syncStatusFromMeta('responseStatus', 'response');
+      return;
+    }
+    resp.computedAt = Date.now();
+    S.response = resp;
+    recomputeResponseForHour();
+    renderResponseRouteLayer();
+    _markResponseSection(resp);
+  } catch (e) {
+    if (!_requestCurrent(tok)) return;
+    console.error('Response estimate error:', e);
+    markSection('response', { status: 'error', error: (e && e.message) || String(e) });
+    _syncStatusFromMeta('responseStatus', 'response');
+  } finally {
+    trackFetchEnd('Response Time');
+  }
+}
+
+// Section freshness from the routed legs. "No road found" is an ANSWER, not a
+// failure. Some legs failed → partial (the rows say which); all failed →
+// error, and the cells read UNKNOWN (or stale, via markSection).
+function _markResponseSection(resp) {
+  const used = Object.keys(resp.drives).map(k => resp.drives[k]);
+  if (!used.length) return;
+  const failed = used.filter(d => d.status === 'error');
+  const cached = used.filter(d => d.status === 'cached');
+  if (failed.length === used.length) {
+    markSection('response', { status: 'error', error: failed[0].error });
+  } else if (failed.length) {
+    markSection('response', { status: 'error', partial: true, error: `${failed.length} of ${used.length} routes failed — ${failed[0].error}` });
+  } else if (cached.length) {
+    markSection('response', { status: 'cached', updatedAt: null, error: cached[0].error || null,
+      cachedAt: cached.reduce((m, d) => (d.cachedAt != null && (m == null || d.cachedAt < m)) ? d.cachedAt : m, null) });
+  } else {
+    markSection('response', { status: 'live', updatedAt: Date.now(), error: null });
+  }
+  _syncStatusFromMeta('responseStatus', 'response');
+}
+
+// The consent button: the one place that agrees to send the start point and
+// destinations to the routing service.
+function startResponseEstimate() {
+  const s = getResponseSettings();
+  s.consent = true;
+  _saveResponseSettings(s);
+  return fetchResponseEstimate({ userGesture: true });
+}
+
+// Area drawn / refreshed. Called after restoreViewsheds() resolves so the
+// observer list is in place. Runs only after consent, and only when the
+// Config switch is on.
+async function autoResponseEstimate() {
+  if (!S.areaCenter) return;
+  const ak = _currentAreaKey();
+  if (S.response && S.response.areaKey !== ak) { S.response = null; renderResponseRouteLayer(); }
+  // The staging point and a tapped start belong to one area: keep this area's,
+  // else restore the ones saved for it (a different area's are never used).
+  const restore = async (prop, stateKey) => {
+    if (S[prop] && S[prop].areaKey === ak) return;
+    S[prop] = null;
+    if (typeof getAppState !== 'function') return;
+    try {
+      const st = await getAppState(stateKey);
+      if (st && st.areaKey === ak && _currentAreaKey() === ak && Number.isFinite(st.lat) && Number.isFinite(st.lng)) S[prop] = st;
+    } catch (_) { /* optional */ }
+  };
+  await restore('_responseStaging', 'responseStaging');
+  await restore('_responseStart', 'responseStart');
+  const settings = getResponseSettings();
+  if (!settings.consent || !settings.auto) { renderResponse(); renderResponseRouteLayer(); return; }
+  return fetchResponseEstimate({});
+}
+
+// Observer added / moved / removed: one debounced re-run. Unchanged legs come
+// from the session memo, so only the new one is routed.
+function _scheduleResponseEstimate() {
+  if (typeof window === 'undefined' || !S.areaCenter) return;
+  const s = getResponseSettings();
+  if (!s.consent || !s.auto) return;
+  if (S._responseTimer) clearTimeout(S._responseTimer);
+  S._responseTimer = setTimeout(() => { S._responseTimer = null; fetchResponseEstimate({}); }, RESPONSE_DEBOUNCE_MS);
+}
+
+function _resetResponse() {
+  if (S._responseTimer) { clearTimeout(S._responseTimer); S._responseTimer = null; }
+  S.response = null;
+  S._responseStaging = null;
+  S._responseStart = null;
+  cancelResponsePick();
+  if (S.mapLayers && S.mapLayers.response_route) S.mapLayers.response_route.clearLayers();
+  renderResponse();
+}
+
+// --- Map picks: the staging point and the start point (one map tap each) ---
+// Neither tap touches the operational area: weather, terrain and every other
+// tab stay with the drawn area.
+
+const RESPONSE_PICKS = {
+  staging: { btn: 'respStagingBtn', status: 'TAP MAP · STAGING POINT' },
+  start: { btn: 'respStartBtn', status: 'TAP MAP · START POINT' },
+};
+
+function _armResponsePick(which) {
+  if (S._canopyEditing || !S.areaCenter) return;
+  if (S.is3D && typeof _exit3D === 'function') _exit3D();
+  if (S._viewshedPicking) cancelViewshedPick();
+  if (S.drawHandler) { S.drawHandler.disable(); S.drawHandler = null; }
+  clearDrawBtns();
+  if (S._responsePicking) cancelResponsePick(); // one pick at a time
+  S._responsePicking = which;
+  if (S.map) S.map.getContainer().style.cursor = 'crosshair';
+  document.getElementById(RESPONSE_PICKS[which].btn)?.classList.add('active');
+  setStatus('responseStatus', 'loading', RESPONSE_PICKS[which].status);
+}
+
+function startResponseStagingPick() { _armResponsePick('staging'); }
+function startResponseStartPick() { _armResponsePick('start'); }
+
+function cancelResponsePick() {
+  if (!S._responsePicking) return;
+  S._responsePicking = false;
+  if (S.map && S.map.getContainer) S.map.getContainer().style.cursor = '';
+  if (typeof document !== 'undefined') {
+    Object.keys(RESPONSE_PICKS).forEach(k => document.getElementById(RESPONSE_PICKS[k].btn)?.classList.remove('active'));
+  }
+  // Put the status pill back: the section's own state, or blank when it has none yet.
+  if (S.sectionMeta && S.sectionMeta.response) _syncStatusFromMeta('responseStatus', 'response');
+  else setStatus('responseStatus', '', '');
+}
+
+// The armed map tap, from any of the three click paths.
+function onResponseMapPick(latlng) {
+  if (S._responsePicking === 'start') onResponseStartClick(latlng);
+  else onResponseStagingClick(latlng);
+}
+
+function onResponseStagingClick(latlng) {
+  cancelResponsePick();
+  if (!latlng || !S.areaCenter) return;
+  S._responseStaging = { areaKey: _currentAreaKey(), lat: latlng.lat, lng: latlng.lng };
+  if (typeof saveAppState === 'function') saveAppState('responseStaging', S._responseStaging);
+  renderResponse();
+  fetchResponseEstimate({});
+}
+
+function clearResponseStaging() {
+  S._responseStaging = null;
+  if (typeof saveAppState === 'function') saveAppState('responseStaging', null);
+  renderResponse();
+  fetchResponseEstimate({});
+}
+
+// Start point: stored on this device only, for this area. Nothing is sent by
+// the tap itself — the estimate that follows still needs consent.
+function onResponseStartClick(latlng) {
+  cancelResponsePick();
+  if (!latlng || !S.areaCenter) return;
+  S._responseStart = { areaKey: _currentAreaKey(), lat: latlng.lat, lng: latlng.lng };
+  if (typeof saveAppState === 'function') saveAppState('responseStart', S._responseStart);
+  renderResponse();
+  renderResponseRouteLayer(); // show the marker at once, estimate or not
+  fetchResponseEstimate({});
+}
+
+// Back to the device location, else the saved base.
+function clearResponseStart() {
+  S._responseStart = null;
+  if (typeof saveAppState === 'function') saveAppState('responseStart', null);
+  renderResponse();
+  renderResponseRouteLayer();
+  fetchResponseEstimate({});
+}
+
+// --- Evaluation for the selected hour (no request) ---
+
+// Departure = the time bar's selected hour (NOW at index 0).
+function _responseDepartMs() {
+  const idx = S.timeIdx || 0;
+  const t = (idx && S.wx && S.wx.hourly && S.wx.hourly.time) ? Date.parse(S.wx.hourly.time[idx]) : NaN;
+  return Number.isFinite(t) ? t : Date.now();
+}
+
+function recomputeResponseForHour() {
+  const r = S.response;
+  if (!r || !r.dests || r.areaKey !== _currentAreaKey()) { renderResponse(); return; }
+  const settings = getResponseSettings();
+  const departMs = _responseDepartMs();
+  r.departMs = departMs;
+  r.forecastHour = !!(S.timeIdx || 0);
+  r.dests.forEach(d => {
+    const drive = d.driveKey ? r.drives[d.driveKey] : null;
+    d.est = null; d.hikePlan = null; d.hikeMin = null;
+    if (d.skipped) { d.sum = null; return; }
+    if (!_driveUsable(drive)) {
+      d.sum = summarizeResponseDest({ routeStatus: drive ? drive.status : 'error', est: null }, settings);
+      return;
+    }
+    const samples = (r.wx && r.wx.byDrive) ? r.wx.byDrive[d.driveKey] : null;
+    d.est = computeDriveEstimate(drive.segments, samples, departMs + settings.loadMin * 60000, settings);
+    const h = d.hikeRec;
+    let hikeDegraded = false;
+    if (h && h.status === 'ok') {
+      d.hikePlan = chooseHikePlan(h.gapM / 1000, h.routed, settings);
+      d.hikeMin = hikeTimeMin({ trailKm: d.hikePlan.trailKm, offTrailKm: d.hikePlan.offTrailKm, ascentM: h.ascentM }, settings);
+      hikeDegraded = h.ascentM == null || !!h.routeError;
+    } else if (h && h.status === 'atroad') d.hikeMin = 0;
+    const haz = drive.haz;
+    const chain = {
+      status: !drive.inCA ? 'na' : ((r.caltrans && r.caltrans.status === 'ok') ? 'ok' : 'unverified'),
+      on: haz ? haz.chainOn.length : 0, may: haz ? haz.chainMay.length : 0,
+      closedOn: haz ? haz.closedOn.length : 0, closedMay: haz ? haz.closedMay.length : 0,
+    };
+    const accessClosed = !!(drive.mvum && drive.mvum.roads.some(x => x.flags.closedNow));
+    d.sum = summarizeResponseDest({
+      routeStatus: drive.status, est: d.est, hikeMin: d.hike ? d.hikeMin : null, hikeDegraded,
+      chain, surfaceDetail: drive.surfaceDetail, accessClosed,
+    }, settings);
+    d.chainStatus = chain.status;
+  });
+  renderResponse();
+}
+
+// --- Rendering ---
+
+function _respClock(ms) {
+  return new Date(ms).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: _localTZ() });
+}
+
+function _responsePrimary(r) {
+  if (!r || !r.dests || !r.dests.length) return null;
+  return r.dests.find(d => d.id === r.primaryId && !d.skipped)
+    || r.dests.find(d => d.id === S.activeViewshedId && !d.skipped)
+    || r.dests.find(d => d.sum && d.sum.ok) || r.dests[0];
+}
+
+function selectResponseDest(id) {
+  if (!S.response) return;
+  S.response.primaryId = id;
+  renderResponse();
+  reapplyStaleCells();
+}
+
+// One line per Caltrans match: "R-2 · Eastbound US 50 at Fred's Place".
+function _respHazardLabel(m) {
+  const head = m.kind === 'chain' ? m.level : (m.kind === 'closure' ? 'CLOSED' : (m.kind === 'truck' ? 'Trucks ' + m.level : 'Info'));
+  return `${head} · ${m.title || 'highway'}${m.location ? ' at ' + m.location : ''}`;
+}
+
+function _respChainText(r, d, drive, settings) {
+  if (!drive.inCA) return { text: 'n/a — route is outside California (Caltrans data only)', level: null };
+  const c = r.caltrans;
+  if (!c || c.status !== 'ok') {
+    return { text: `UNVERIFIED — check QuickMap${c && c.error ? ' (' + c.error + ')' : ''}`, level: 'amber' };
+  }
+  const haz = drive.haz || { chainOn: [], chainMay: [], closedOn: [], closedMay: [], info: [], truck: [] };
+  const list = (arr, n) => arr.slice(0, n).map(_respHazardLabel).join('; ') + (arr.length > n ? ` (+${arr.length - n} more)` : '');
+  const parts = [];
+  let level = 'green';
+  if (haz.closedOn.length) { parts.push(`CLOSED on route — verify: ${list(haz.closedOn, 2)}`); level = 'red'; }
+  if (haz.chainOn.length) { parts.push(`Chain control on route (+${Math.round(settings.chainDelayMin)} min): ${list(haz.chainOn, 2)}`); if (level !== 'red') level = 'amber'; }
+  if (haz.closedMay.length) { parts.push(`Possible closure near route — verify: ${list(haz.closedMay, 2)}`); if (level !== 'red') level = 'amber'; }
+  if (haz.chainMay.length && !haz.chainOn.length) { parts.push(`May apply (+${Math.round(settings.chainDelayMin)} min if so): ${list(haz.chainMay, 2)}`); if (level !== 'red') level = 'amber'; }
+  if (!parts.length) parts.push('None on route');
+  const asOf = `Caltrans QuickMap, checked ${_respClock(c.at)}`;
+  const notes = [asOf];
+  if (c.stale) { notes.push('feed may be stale — last updated ' + new Date(c.updatedMs).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: _localTZ() })); if (level === 'green') level = 'amber'; }
+  if (!c.chinOk) { notes.push('highway-information feed unavailable'); if (level === 'green') level = 'amber'; }
+  if (r.forecastHour) notes.push('current status, not a forecast');
+  return { text: `${parts.join(' · ')} (${notes.join('; ')})`, level };
+}
+
+function _respWxText(r, d, settings) {
+  const e = d.est;
+  const w = r.wx;
+  if (!w || w.status === 'error' || !e.wxKnown) {
+    const why = (!w || w.status === 'error')
+      ? (w && w.error ? ` (${w.error})` : '')
+      : ' (departure is beyond the 48 h forecast)';
+    return { text: `UNKNOWN — drive time not adjusted for weather${why}`, level: 'amber' };
+  }
+  const mi = v => (v < 10 ? v.toFixed(1) : String(Math.round(v))) + ' mi';
+  const parts = [];
+  if (e.rainMi > 0.05) parts.push(`rain on ${mi(e.rainMi)} (−${Math.round(settings.rainPct)} % speed)`);
+  if (e.snowMi > 0.05) parts.push(`snow falling on ${mi(e.snowMi)} (≤ ${Math.round(settings.snowMaxMph)} mph)`);
+  if (e.groundSnowMi > 0.05) parts.push(`snow on the ground on ${mi(e.groundSnowMi)} off-highway (≤ ${Math.round(settings.snowMaxMph)} mph)`);
+  let level = parts.length ? 'amber' : 'green';
+  let text = parts.length ? parts.join(' · ') : 'No rain or snow forecast along the route';
+  text += ` · departing ${_respClock(r.departMs)}`;
+  if (w.status === 'cached') { text += ` (cached forecast${w.cachedAt ? ' from ' + _respClock(w.cachedAt) : ', age unknown'})`; level = 'amber'; }
+  if (e.depthUnknown) text += ' · snow depth unavailable';
+  return { text, level };
+}
+
+function _respAccessText(r, drive) {
+  const forestKm = drive.segments.reduce((a, s) => a + (s.kind === 'forest' ? s.km : 0), 0);
+  if (!(forestKm > 0.05)) return { text: 'No forest roads on route', level: null };
+  const m = r.mvum;
+  if (!m || m.status === 'error' || m.status === 'skipped') {
+    return { text: `MVUM status unverified${m && m.error ? ' (' + m.error + ')' : ''}`, level: 'amber' };
+  }
+  const mv = drive.mvum;
+  if (!mv || !mv.roads.length) {
+    if (m.incomplete) return { text: 'MVUM status unverified (part of the MVUM data is unavailable)', level: 'amber' };
+    return { text: 'Unpaved road, not on the MVUM (county, private or outside a National Forest)', level: 'amber' };
+  }
+  let level = null;
+  const rows = mv.roads.slice(0, 3).map(x => {
+    const f = x.flags, bits = [];
+    if (f.trail) bits.push('motorized trail (4WD / high clearance)');
+    else if (f.highClearance) bits.push('high clearance');
+    if (f.closedNow) { bits.push(`seasonal — open ${f.datesOpen || 'dates unknown'}, CLOSED now`); level = 'red'; }
+    else if (f.partlyRestricted) bits.push(`seasonal limits for some vehicles (open ${f.datesOpen || 'dates unknown'}) — verify`);
+    else if (f.seasonal) bits.push(`seasonal — open ${f.datesOpen || 'dates unknown'}`);
+    if (!bits.length) bits.push('open to passenger vehicles');
+    if ((f.highClearance || f.partlyRestricted) && level !== 'red') level = 'amber';
+    return `${f.label}: ${bits.join(', ')}`;
+  });
+  let text = rows.join(' · ') + (mv.roads.length > 3 ? ` (+${mv.roads.length - 3} more)` : '');
+  if (mv.matched < mv.sampled * 0.8) { text += ' · part of the unpaved section is not an MVUM route'; if (!level) level = 'amber'; }
+  if (m.status === 'cached') text += ' (cached MVUM data)';
+  if (m.incomplete) { text += ' (MVUM list incomplete)'; if (!level) level = 'amber'; }
+  return { text, level };
+}
+
+function _respHikeText(d) {
+  if (!d.hike) return { text: 'n/a — no observer placed (drive only)', level: null };
+  const h = d.hikeRec;
+  if (!h) return { text: '--', level: null };
+  if (h.status === 'atroad') return { text: 'At road — no hike', level: 'green' };
+  const p = d.hikePlan || { trailKm: 0, offTrailKm: h.gapM / 1000 };
+  const bits = [];
+  if (p.trailKm > 0.01) bits.push(`${formatMilesKm(p.trailKm)} trail`);
+  if (p.offTrailKm > 0.01) bits.push(`${formatMilesKm(p.offTrailKm)} off-trail`);
+  let text = `${formatDurationMin(d.hikeMin)} · ${bits.join(' + ')}`;
+  let level = null;
+  if (h.ascentM != null) text += ` · +${Math.round(h.ascentM * 3.28084).toLocaleString()} ft`;
+  else { text += ' · climb unknown (flat estimate)'; level = 'amber'; }
+  if (h.routeError) { text += ' · trail routing unavailable (straight-line estimate)'; level = 'amber'; }
+  return { text, level };
+}
+
+function _respStartText(r) {
+  const s = r.start;
+  if (!s) return { text: '--', level: null };
+  if (s.kind === 'manual') return { text: `Start point set on the map (${s.lat.toFixed(5)}, ${s.lng.toFixed(5)})`, level: null };
+  if (s.kind === 'base') return { text: `Saved base: ${s.label}`, level: null };
+  const ageMin = Math.max(0, Math.round((Date.now() - s.at) / 60000));
+  const acc = s.accM != null ? `, ±${Math.round(s.accM)} m` : '';
+  return { text: `GPS fix ${_respClock(s.at)} (${ageMin < 1 ? 'just now' : ageMin + ' min ago'}${acc})`, level: ageMin > 5 ? 'amber' : null };
+}
+
+function _respTotalText(d, r) {
+  const s = d.sum;
+  let text = `${formatDurationMin(s.totalMin)} to ${d.name}`;
+  if (r.departMs) text += ` · ETA ${_respClock(r.departMs + s.totalMin * 60000)}`;
+  if (s.closed) text = 'CLOSED — verify · if open: ' + text;
+  else if (s.closedMay) text += ' · possible closure, verify';
+  if (s.chainMayMin > 0) text += ` (+${Math.round(s.chainMayMin)} min if a chain control applies)`;
+  return text;
+}
+
+function _renderResponsePrompt(settings, r) {
+  const el = document.getElementById('respPrompt');
+  if (!el) return;
+  if (!S.areaCenter) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  if (!settings.consent) {
+    el.style.display = '';
+    el.innerHTML = `<div style="font-size:11px;color:var(--text-secondary);line-height:1.5;">Estimating sends your <b>start point</b> (this device's location, the base saved in Config, or a start point you set on the map) and the destination points to a public routing service (FOSSGIS Valhalla, openstreetmap.de). Nothing is sent until you tap the button; after that it runs when an area is drawn (switch off in Config → Response Time).</div>`
+      + `<button class="btn btn-primary" onclick="startResponseEstimate()" style="padding:5px 12px;font-size:11px;margin-top:8px;">Estimate Response Time</button>`;
+    return;
+  }
+  if (r && r.needStart) {
+    el.style.display = '';
+    el.innerHTML = `<div style="font-size:11px;color:var(--accent-amber);line-height:1.5;">No start location. Tap UPDATE to use this device's location, tap Set Start Point below and then the map, or save a base location in Config → Response Time.</div>`;
+    return;
+  }
+  el.style.display = 'none'; el.innerHTML = '';
+}
+
+function renderResponse() {
+  if (typeof document === 'undefined' || !document.getElementById('respTotal')) return;
+  const settings = getResponseSettings();
+  const cur = S.response && S.response.areaKey === _currentAreaKey() ? S.response : null;
+  setText('respLoad', formatDurationMin(settings.loadMin));
+  _renderResponsePrompt(settings, cur);
+
+  const stBtn = document.getElementById('respStagingClear');
+  if (stBtn) stBtn.style.display = _responseStaging() ? '' : 'none';
+  const stNote = document.getElementById('respStagingNote');
+  if (stNote) {
+    const st = _responseStaging();
+    stNote.textContent = st ? `Staging point set (${st.lat.toFixed(5)}, ${st.lng.toFixed(5)}) — the vehicle parks here.` : '';
+  }
+  const ms = _responseManualStart();
+  const msBtn = document.getElementById('respStartClear');
+  if (msBtn) msBtn.style.display = ms ? '' : 'none';
+  const msNote = document.getElementById('respStartNote');
+  if (msNote) {
+    msNote.textContent = ms
+      ? `Start point set (${ms.lat.toFixed(5)}, ${ms.lng.toFixed(5)}) — used instead of this device's location and the saved base, for this area only.`
+      : '';
+  }
+
+  const list = document.getElementById('respDestList');
+  const alertsEl = document.getElementById('respAlertList');
+  const cellIds = sectionCellsFor('response');
+  if (!cur || !cur.dests.length) {
+    cellIds.forEach(id => { setText(id, '--'); setColor(id, null); });
+    if (list) list.innerHTML = '';
+    if (alertsEl) alertsEl.innerHTML = '';
+    return;
+  }
+  const r = cur;
+  const p = _responsePrimary(r);
+  const drive = p && p.driveKey ? r.drives[p.driveKey] : null;
+  const st = _respStartText(r);
+  setText('respStart', st.text); setColor('respStart', st.level);
+
+  const put = (id, v) => { setText(id, v.text); setColor(id, v.level); };
+  if (p && p.sum && p.sum.ok && _driveUsable(drive)) {
+    setText('respTotal', _respTotalText(p, r)); setColor('respTotal', p.sum.level);
+    const e = p.est;
+    let road = `${formatDurationMin(e.roadMin)} · ${formatMilesKm(e.roadMi * RESPONSE_KM_PER_MI)}`;
+    if (e.roadMin - e.baseRoadMin > 0.5) road += ` (dry: ${formatDurationMin(e.baseRoadMin)})`;
+    if (drive.status === 'cached') road += ' (cached route)';
+    setText('respRoad', road); setColor('respRoad', drive.status === 'cached' ? 'amber' : null);
+    let forest = e.forestMi > 0.03
+      ? `${formatDurationMin(e.forestMin)} · ${formatMilesKm(e.forestMi * RESPONSE_KM_PER_MI)} at ${Math.round(settings.forestMph)} mph`
+        + (e.forestMin - e.baseForestMin > 0.5 ? ` (dry: ${formatDurationMin(e.baseForestMin)})` : '')
+      : 'None on route';
+    if (!drive.surfaceDetail) forest += ' · surface detail unavailable (estimated conservatively)';
+    setText('respForest', forest); setColor('respForest', drive.surfaceDetail ? null : 'amber');
+    put('respHike', _respHikeText(p));
+    put('respChains', _respChainText(r, p, drive, settings));
+    put('respWx', _respWxText(r, p, settings));
+    put('respAccess', _respAccessText(r, drive));
+  } else if (drive && drive.status === 'noroad') {
+    setText('respTotal', `NO ROAD FOUND for ${p.name} — ${drive.error}`); setColor('respTotal', 'red');
+    ['respRoad', 'respForest', 'respHike', 'respChains', 'respWx', 'respAccess'].forEach(id => { setText(id, '--'); setColor(id, null); });
+  } else if (p && !p.skipped) {
+    // This destination's route failed: its cells are unknown here. Decided
+    // from the destination itself, not S.sectionMeta.response.partial — this
+    // render runs BEFORE _markResponseSection sets that flag, and markSection
+    // skips its own blanking for a partial patch, so the previous values
+    // stayed on screen. (A same-signature total failure keeps the earlier
+    // answer and never reaches here.)
+    markCellsUnknown(cellIds.filter(id => id !== 'respStart'));
+  }
+
+  if (list) {
+    list.innerHTML = r.dests.map(d => {
+      const dv = d.driveKey ? r.drives[d.driveKey] : null;
+      const isP = p && d.id === p.id;
+      let total, sub, cls;
+      if (d.skipped) { total = 'not estimated'; sub = `limit ${RESPONSE_MAX_DESTS} destinations per run`; cls = ''; }
+      else if (d.sum && d.sum.ok) {
+        total = (d.sum.closed ? 'CLOSED · ' : '') + formatDurationMin(d.sum.totalMin);
+        sub = responseBreakdownText(d.sum) + ` · ${formatMilesKm(d.est.totalMi * RESPONSE_KM_PER_MI)} drive`
+          + (d.sum.chainMayMin > 0 ? ` · +${Math.round(d.sum.chainMayMin)} min if a chain control applies` : '');
+        cls = d.sum.level;
+      } else if (dv && dv.status === 'noroad') { total = 'NO ROAD FOUND'; sub = dv.error; cls = 'red'; }
+      else { total = 'UNKNOWN'; sub = (dv && dv.error) ? 'routing failed — ' + dv.error : 'routing failed'; cls = 'red'; }
+      return `<div class="resp-dest-row${isP ? ' active' : ''}" onclick="selectResponseDest('${_esc(d.id)}')">`
+        + `<div class="resp-dest-head"><span class="resp-dest-name">${_esc(d.name)}</span><span class="resp-dest-total ${cls}">${_esc(total)}</span></div>`
+        + `<div class="resp-dest-sub">${_esc(sub)}</div></div>`;
+    }).join('');
+  }
+  _renderResponseAlerts(r, alertsEl);
+}
+
+function _renderResponseAlerts(r, el) {
+  if (!el) return;
+  const a = r.alerts;
+  const card = (color, title, tag, body) => `<div class="notam-card" style="border-left:3px solid var(--accent-${color});">
+      <div class="notam-header"><span class="notam-id" style="color:var(--accent-${color});">${title}</span>
+      <span class="notam-type" style="color:var(--accent-${color});">${tag}</span></div>
+      <div class="notam-body">${body}</div></div>`;
+  if (!a) { el.innerHTML = ''; return; }
+  const answered = a.pointsLive + a.pointsCached;
+  if (!answered) {
+    el.innerHTML = card('red', 'ROUTE WARNINGS UNKNOWN', 'Unverified', 'The NWS alert check failed at every point along the route. Check weather.gov before leaving.');
+    return;
+  }
+  let head = '';
+  if (a.pointsLive < a.pointsTotal) {
+    head = card('amber', `INCOMPLETE — ${a.pointsLive} of ${a.pointsTotal} points checked live`, 'Unverified',
+      'Warnings elsewhere on the route may be missing' + (a.pointsCached ? ` (${a.pointsCached} point${a.pointsCached > 1 ? 's' : ''} answered from an offline copy)` : '') + '. Check weather.gov before leaving.');
+  }
+  const note = r.forecastHour ? ' Warnings are current status, not a forecast for the selected hour.' : '';
+  if (!a.alerts.length) {
+    el.innerHTML = head + (head ? '' : card('green', 'NO ACTIVE WARNINGS ALONG ROUTE', 'Clear',
+      `No NWS weather alerts at ${a.pointsTotal} points along the route (checked ${_respClock(a.at)}).${note}`));
+    return;
+  }
+  el.innerHTML = head + a.alerts.map(x => _nwsAlertCardHtml(x, x.where)).join('');
+}
+
+// --- Map layer ---
+
+// One group, S.mapLayers.response_route: road solid, forest road dashed, hike
+// dotted, plus the start, road-end and Caltrans markers. Skipped by the
+// generic export harvest and the 3D mirror (EXPORT_SKIP_LAYERS / VEC3D_SKIP):
+// the route reveals the start location, so export goes through its own
+// checkbox (_exportResponseRecords).
+function renderResponseRouteLayer() {
+  if (typeof L === 'undefined' || !L.layerGroup || !L.polyline) return;
+  if (!S.mapLayers.response_route) { S.mapLayers.response_route = L.layerGroup(); S._responseLayerShown = false; }
+  const g = S.mapLayers.response_route;
+  g.clearLayers();
+  const r = S.response && S.response.areaKey === _currentAreaKey() ? S.response : null;
+  const add = l => { g.addLayer(l); return l; };
+  let startDrawn = false;
+  if (r) {
+    const drawn = {};
+    r.dests.forEach(d => {
+      const drive = d.driveKey ? r.drives[d.driveKey] : null;
+      if (!_driveUsable(drive)) return;
+      const title = `Route to ${_esc(d.name)}`;
+      const total = d.sum && d.sum.ok ? `<br><b>${_esc(formatDurationMin(d.sum.totalMin))}</b> — ${_esc(responseBreakdownText(d.sum))}` : '';
+      if (!drawn[drive.key]) {
+        drawn[drive.key] = true;
+        drive.segments.forEach(sg => {
+          const pts = drive.coords.slice(Math.max(0, sg.i0 | 0), Math.min(drive.coords.length, (sg.i1 | 0) + 1));
+          if (pts.length < 2) return;
+          const forest = sg.kind === 'forest';
+          add(L.polyline(pts, forest
+            ? { color: RESPONSE_ROUTE_COLORS.forest, weight: 4, opacity: 0.95, dashArray: '8,7' }
+            : { color: RESPONSE_ROUTE_COLORS.road, weight: 4, opacity: 0.9 }))
+            .bindPopup(`<b style="color:${forest ? RESPONSE_ROUTE_COLORS.forest : RESPONSE_ROUTE_COLORS.road}">${title}</b><br>`
+              + `${forest ? 'Forest / unpaved road' : 'Road'}${sg.name ? ': ' + _esc(sg.name) : ''} · ${_esc(formatMilesKm(sg.km))}${total}`
+              + `<br><span style="font-size:10px;opacity:0.6">Routing © OpenStreetMap contributors (FOSSGIS Valhalla) — estimate only</span>`);
+        });
+        if (L.circleMarker) {
+          add(L.circleMarker([drive.roadEnd.lat, drive.roadEnd.lng], { radius: 6, color: '#0b1220', weight: 2, fillColor: RESPONSE_ROUTE_COLORS.road, fillOpacity: 1 }))
+            .bindPopup(`<b style="color:${RESPONSE_ROUTE_COLORS.road}">Road end</b><br>Vehicle stops here for ${_esc(d.name)}${total}`);
+          const haz = drive.haz;
+          if (haz) {
+            haz.closedOn.concat(haz.closedMay).forEach(m => add(L.circleMarker([m.lat, m.lng], { radius: 7, color: '#fff', weight: 2, fillColor: '#ef4444', fillOpacity: 1 }))
+              .bindPopup(`<b style="color:#ef4444">${_esc(_respHazardLabel(m))}</b><br>${_esc(m.text || '')}${m.rel === 'mayApply' ? '<br><i>Near the route — verify</i>' : ''}<br><span style="font-size:10px;opacity:0.6">Caltrans QuickMap — verify before leaving</span>`));
+            haz.chainOn.concat(haz.chainMay).forEach(m => add(L.circleMarker([m.lat, m.lng], { radius: 6, color: '#fff', weight: 2, fillColor: '#f59e0b', fillOpacity: 1 }))
+              .bindPopup(`<b style="color:#f59e0b">${_esc(_respHazardLabel(m))}</b><br>${_esc(m.text || '')}${m.effective ? '<br>Effective from ' + _esc(m.effective) : ''}${m.rel === 'mayApply' ? '<br><i>May apply to this route — verify</i>' : ''}<br><span style="font-size:10px;opacity:0.6">Caltrans QuickMap — verify before leaving</span>`));
+          }
+        }
+      }
+      const h = d.hikeRec;
+      if (h && h.status === 'ok' && h.line && h.line.length > 1) {
+        const plan = d.hikePlan || { trailKm: 0, offTrailKm: h.gapM / 1000 };
+        const line = (plan.trailKm > 0 && h.routed) ? h.routed.coords.concat([[d.lat, d.lng]]) : [[drive.roadEnd.lat, drive.roadEnd.lng], [d.lat, d.lng]];
+        add(L.polyline(line, { color: RESPONSE_ROUTE_COLORS.hike, weight: 3, opacity: 0.95, dashArray: '2,7' }))
+          .bindPopup(`<b style="color:${RESPONSE_ROUTE_COLORS.hike}">Hike to ${_esc(d.name)}</b><br>${_esc(_respHikeText(d).text)}`);
+      }
+    });
+    if (r.start && L.circleMarker && Object.keys(drawn).length) {
+      add(L.circleMarker([r.start.lat, r.start.lng], { radius: 6, color: '#0b1220', weight: 2, fillColor: '#fff', fillOpacity: 1 }))
+        .bindPopup(`<b>Response start</b><br>${_esc(_respStartText(r).text)}`);
+      startDrawn = true;
+    }
+    const st = _responseStaging();
+    if (st && L.circleMarker) {
+      add(L.circleMarker([st.lat, st.lng], { radius: 7, color: RESPONSE_ROUTE_COLORS.road, weight: 3, fillColor: '#0b1220', fillOpacity: 1 }))
+        .bindPopup('<b>Staging point</b><br>The vehicle parks here; hike legs start from the nearest road point.');
+    }
+  }
+  // A start point set on the map shows where it was tapped even with no route
+  // yet (before the first estimate, or when routing from it failed).
+  const ms = _responseManualStart();
+  if (ms && !startDrawn && L.circleMarker) {
+    add(L.circleMarker([ms.lat, ms.lng], { radius: 6, color: '#0b1220', weight: 2, fillColor: '#fff', fillOpacity: 1 }))
+      .bindPopup(`<b>Response start</b><br>Start point set on the map (${ms.lat.toFixed(5)}, ${ms.lng.toFixed(5)})`);
+  }
+  // Shown the first time it has something to draw (the group can be created
+  // empty, e.g. while waiting for a start location); afterwards the layer
+  // control owns its visibility.
+  if (!S._responseLayerShown && g.getLayers().length && S.map && S.map.addLayer) {
+    S.map.addLayer(g);
+    S._responseLayerShown = true;
+  }
+  if (typeof buildLayerControl === 'function' && S.map && document.getElementById('layerList')) buildLayerControl();
+}
+
+// --- Briefing + export ---
+
+function _briefingResponseLines() {
+  const r = S.response && S.response.areaKey === _currentAreaKey() ? S.response : null;
+  if (!r || !r.dests || !r.dests.some(d => d.sum)) return [];
+  const settings = getResponseSettings();
+  const out = [];
+  const tzName = ms => new Date(ms).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: _localTZ(), timeZoneName: 'short' });
+  // The start is never identified: no coordinates, and not the saved base's
+  // label either — a geocoded label is a street address, and briefings get shared.
+  const start = r.start.kind === 'base' ? 'saved base location'
+    : r.start.kind === 'manual' ? 'start point set on the map'
+    : `GPS location (fix ${tzName(r.start.at)})`;
+  out.push(`  Start: ${start} | Departure: ${tzName(r.departMs || Date.now())}${r.forecastHour ? ' (selected forecast hour)' : ' (now)'} | Equipment loading: ${Math.round(settings.loadMin)} min`);
+  r.dests.forEach(d => {
+    const drive = d.driveKey ? r.drives[d.driveKey] : null;
+    if (d.skipped) { out.push(`  ${d.name}: not estimated (limit ${RESPONSE_MAX_DESTS} destinations)`); return; }
+    if (!d.sum || !d.sum.ok || !_driveUsable(drive)) {
+      out.push(`  ${d.name}: ${drive && drive.status === 'noroad' ? 'NO ROAD FOUND — ' + drive.error : 'UNKNOWN — routing failed' + (drive && drive.error ? ' (' + drive.error + ')' : '')}`);
+      return;
+    }
+    const e = d.est;
+    out.push(`  ${d.name}: ${d.sum.closed ? 'CLOSED — verify; if open: ' : ''}${formatDurationMin(d.sum.totalMin)} total, ETA ${tzName((r.departMs || Date.now()) + d.sum.totalMin * 60000)}`
+      + ` — ${responseBreakdownText(d.sum)} | ${formatMilesKm(e.roadMi * RESPONSE_KM_PER_MI)} road`
+      + (e.forestMi > 0.03 ? `, ${formatMilesKm(e.forestMi * RESPONSE_KM_PER_MI)} forest road at ${Math.round(settings.forestMph)} mph` : '')
+      + (d.sum.chainMayMin > 0 ? ` | +${Math.round(d.sum.chainMayMin)} min if a chain control applies` : ''));
+    out.push(`    Chain controls / closures: ${_respChainText(r, d, drive, settings).text}`);
+    out.push(`    Route weather: ${_respWxText(r, d, settings).text}`);
+    if (d.hike) out.push(`    Hike-in: ${_respHikeText(d).text}`);
+    const acc = _respAccessText(r, drive);
+    if (acc.text !== 'No forest roads on route') out.push(`    Forest road access: ${acc.text}`);
+    if (drive.status === 'cached') out.push('    Route is a cached copy — routing service unavailable.');
+    if (!drive.surfaceDetail) out.push('    Road surface detail unavailable — unpaved sections estimated conservatively.');
+  });
+  const a = r.alerts;
+  if (!a || !(a.pointsLive + a.pointsCached)) out.push('  Warnings along route: UNKNOWN — NWS alert check failed');
+  else {
+    const inc = a.pointsLive < a.pointsTotal ? ` (INCOMPLETE — ${a.pointsLive} of ${a.pointsTotal} points checked live)` : '';
+    if (!a.alerts.length) out.push(`  Warnings along route: none active${inc}`);
+    else a.alerts.forEach(x => out.push(`  Warning along route${inc}: ${x.event} (${x.severity})${x.where ? ' — ' + x.where : ''}${x.headline ? ' — ' + x.headline : ''}`));
+  }
+  out.push(`  ${RESPONSE_CAVEAT} Routing © OpenStreetMap contributors.`);
+  return out;
+}
+
+// Route geometry for the KML / GeoJSON export — only behind its own checkbox
+// (#expResponse, off by default): the line starts at the responder's location.
+function _exportResponseRecords() {
+  const r = S.response && S.response.areaKey === _currentAreaKey() ? S.response : null;
+  const recs = [];
+  if (!r || !r.dests) return recs;
+  const settings = getResponseSettings();
+  const drawn = {};
+  r.dests.forEach(d => {
+    const drive = d.driveKey ? r.drives[d.driveKey] : null;
+    if (!_driveUsable(drive) || !d.sum || !d.sum.ok) return;
+    const desc = [
+      `${formatDurationMin(d.sum.totalMin)} total — ${responseBreakdownText(d.sum)}`,
+      `Chain controls / closures: ${_respChainText(r, d, drive, settings).text}`,
+      `Route weather: ${_respWxText(r, d, settings).text}`,
+      d.hike ? `Hike-in: ${_respHikeText(d).text}` : '',
+      RESPONSE_CAVEAT, 'Routing © OpenStreetMap contributors (FOSSGIS Valhalla).',
+    ].filter(Boolean).join('\n');
+    if (!drawn[drive.key]) {
+      drawn[drive.key] = true;
+      // Consecutive segments of one kind become one line.
+      let run = null;
+      const flush = () => { if (run && run.coords.length > 1) recs.push({ kind: 'line', styleId: run.forest ? 'responseForest' : 'responseRoad',
+        name: `Route to ${d.name} — ${run.forest ? 'forest road' : 'road'}`, description: desc, coords: run.coords }); run = null; };
+      drive.segments.forEach(sg => {
+        const forest = sg.kind === 'forest';
+        const pts = drive.coords.slice(Math.max(0, sg.i0 | 0), Math.min(drive.coords.length, (sg.i1 | 0) + 1));
+        if (!run || run.forest !== forest) { flush(); run = { forest, coords: [] }; }
+        pts.forEach(p => run.coords.push(p));
+      });
+      flush();
+      recs.push({ kind: 'point', styleId: 'responseRoad', name: `Road end — ${d.name}`, description: desc, lat: drive.roadEnd.lat, lng: drive.roadEnd.lng });
+    }
+    const h = d.hikeRec;
+    if (h && h.status === 'ok') {
+      const plan = d.hikePlan || { trailKm: 0 };
+      const line = (plan.trailKm > 0 && h.routed) ? h.routed.coords.concat([[d.lat, d.lng]]) : [[drive.roadEnd.lat, drive.roadEnd.lng], [d.lat, d.lng]];
+      recs.push({ kind: 'line', styleId: 'responseHike', name: `Hike to ${d.name}`, description: `Hike-in: ${_respHikeText(d).text}`, coords: line });
+    }
+  });
+  return recs;
+}
+
 // --- CJS export for Node/Vitest ---
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    RESPONSE_CFG_KEY, RESPONSE_CAVEAT, getResponseSettings, saveResponseSetting, saveResponseBase, _syncResponseConfigInputs,
+    _valhallaPost, _setValhallaInterval, _routeDrive, _routeHike, _resolveResponseStart, _responsePlan,
+    fetchResponseEstimate, startResponseEstimate, autoResponseEstimate, _scheduleResponseEstimate, _resetResponse,
+    recomputeResponseForHour, renderResponse, renderResponseRouteLayer, selectResponseDest, _responseDepartMs,
+    startResponseStagingPick, cancelResponsePick, onResponseStagingClick, clearResponseStaging,
+    startResponseStartPick, onResponseStartClick, clearResponseStart, onResponseMapPick, _responseManualStart,
+    _briefingResponseLines, _exportResponseRecords, _mapNwsAlertFeatures, _nwsAlertCardHtml,
     S, Diag, setText, setColor, setStatus, switchTab, togglePanel,
-    showUpdateModal, dismissUpdateModal, _changelogEntriesHtml, showChangelog, showUpdateBanner, acceptDisclaimer,
+    showUpdateModal, dismissUpdateModal, _changelogEntriesHtml, showChangelog, showUpdateBanner, acceptDisclaimer, onDisclaimerAckChange,
     checkDisclaimer, showDisclaimer, DISCLAIMER_VERSION, BRIEFING_DISCLAIMER,
+    DISCLAIMER_REPROMPT_MS, disclaimerRepromptDue, maybeRepromptDisclaimer, initDisclaimerReprompt,
+    metarStationPlan, METAR_NEAREST_STATIONS, METAR_MAX_AIRPORTS, METAR_ICAO_RE, combineMetarReadings, metarSourcesText, metarSourceLabel,
     checkDeployedVersion, applyUpdate, fetchLatestVersion, _swRefreshShell, _swAwaitActivated,
     showUpdateModalIfNewer, _updateApplyStatus, _updateBannerHtml, _cachedShellVersion, _verifyShellFresh,
     getCanopyProxyBase, getCustomProxy, saveCanopyProxy, DEFAULT_DATA_PROXY, fetch3DEPDEM, fetchCanopyRaster, _cogTileToGrid,
@@ -16303,6 +20637,11 @@ if (typeof module !== 'undefined' && module.exports) {
     notifyProxyRateLimited, _proxyFetch, _swCacheStamp, _freshPatch, invalidateAreaRequests, _beginRequest, _requestCurrent, _setDataArea, _dataIsForArea, _readArcgisGeoJson, PROTECTED_LAYER_LABELS, _assessBadgeColor, renderAssessProfile, openLimitsProfileConfig, toggleAssessmentCollapsed, _setAssessCollapsed, restoreAssessCollapsed, ASSESS_COLLAPSED_KEY, sendFeedback, openFeedback, closeFeedback,
     fetchFAAairspace, faaAirspaceUnavailableLayers, FAA_AIRSPACE_LAYER_LABELS, fetchFireDanger,
     UNKNOWN_CELL_TEXT, SECTION_CELLS, sectionCellsFor, markCellsUnknown, renderFireDangerUnknown,
+    UPDATING_CELL_TEXT, markCellsUpdating, _settleUpdatingCells, _settleSectionUpdating, DATA_SOURCE_SECTION,
+    _sourceAnswered, _noteSourceAnswer, _noneCell,
+    AREA_BLANK_SECTIONS, _areaKeyOf, _blankSectionCells, _resetPanelForNewArea, _dropWeatherState, _refreshDerivedForTerrain,
+    AREA_DERIVED_CELLS, AREA_DATA_LAYERS, AREA_AWAIT_LABELS, _dropAreaData, _renderAssessmentLoading,
+    _areaAwaits, _areaAwaitingLabels, _areaAnswered, _fetchTimed, WX_TIMEOUT_MS, ELEV_TIMEOUT_MS,
     NOTAM_MANUAL_UPDATE_CAUTION, renderNotamManualNotice,
     STALE_CELL_SUFFIX, markCellsStale, reapplyStaleCells, renderFireDangerStale, refreshPanelForHour,
     analyticsOptedOut, initUsageAnalytics, setAnalyticsOptOut, _shouldLoadAnalytics,
@@ -16342,6 +20681,10 @@ if (typeof module !== 'undefined' && module.exports) {
     fetchFaaObstacles, renderObstacleLayer, updateObstacleDisplay,
     renderAirportMarkers, fetchNWSAlerts, renderNWSAlertCards, renderNWSAlertPolygons,
     renderForecastChart, fetchRadar,
+    RADAR_PALETTE_KEY, getRadarPalette, setRadarPalette, _radarLut, _recolorRadarCtx, _radarTileLayerClass,
+    _makeRadarTileLayer, _radar3dSource, _parseRadar3dUrl, _radarFrameKey, updateRadarLegend, updateRadarSourceLabel,
+    RADAR_SOURCE_KEY, getRadarSourceSetting, setRadarSource, _renderRadarTile, _noteRadarTile, _radarBackgroundRefresh,
+    NWS_TILE_FAIL_LIMIT, RADAR_REFRESH_MS,
     radarToggle, radarStep, updateRadarTime,
     openExport, closeExport, doExport, doExportGeoJson, getKMLCoords, populateExportModal,
     downloadBlob, exportRasterGeoTiff, exportRasterKmz, gatherVisibleLayerFolders, buildSunWindFolders,
@@ -16386,9 +20729,15 @@ if (typeof module !== 'undefined' && module.exports) {
     importKML, handleKMLFile, parseKML,
     copyBriefing, buildBriefingText,
     generatePDFBriefing, shareBriefingEmail, openInSARTopo,
+    _captureBriefingMap, _capture3dMap, _compositeMapCapture, briefingPdfSlices, _buildAndExportPDF, _openEmailBriefingWindow,
+    clearAllCaches, _updateTimeBar, resolveSectionalEdition, CACHE_VIEW_JOBS, _cacheViewJobOutcome,
     recordDataSourceError, clearDataSourceError, retryFailedSource, retryAllFailed, showDataSourceStatus,
+    dataSourceRows, DATA_SOURCE_LIST, toggleDataSourceList,
     setAutoRefresh, loadFAAChart, removeChart, clearAllCharts, updateChartList, restoreFAACharts,
     fetchFireDanger, renderFirePerimeters, renderFireDangerCard,
+    _nfdrsPercentile, avalancheWarningActive, _avalanchePopup, fetchWireHazards, _renderOsmWireElements, restoreConfig,
+    trackFetchStart, trackFetchEnd, _nwsAlertCardHtml, _fetchGeoJsonLayer, _fetchCanopyFromProxy, _fetchChmv2Raster,
+    _commitAqi, ADSB_FETCH_TIMEOUT_MS,
     fetchNearbyAirports,
     initTimeBar, hideTimeBar,
     renderTerrainFeatures, renderLZMarkers,
@@ -16414,5 +20763,11 @@ if (typeof module !== 'undefined' && module.exports) {
     onCanopyVegPolygon, startCanopyVegSample, _canopyVegOpts, _canopyVegRethreshold,
     setCanopyVegDirection, setCanopyVegHeight, setCanopyVegSensitivity, toggleCanopyVegSmooth,
     canopyVegApply, canopyVegCancel, _canopyVegTeardown,
+    // Offline OSM Data Packs (US) & 10 extra map layers
+    OSM_EXTRA_LAYER_IDS, OSM_POLES_MAX_POINTS, OSM_POPUP_ATTRIB,
+    _osmPackManifestUrls, _invalidateOsmPacksCache, _loadInstalledOsmPacks, _queryInstalledOsmPacks,
+    _osmDecodedCoords, _osmElevFt, _formatOsmVoltage, _renderOsmExtraLayers, fetchOsmExtraLayers,
+    renderOsmPackUI, renderOsmPackSelect, refreshOsmPackManifests, downloadOsmPack, downloadSelectedOsmPack,
+    removeOsmPack, importOsmPackFile, initOsmPacks, _updateOsmPackCacheNote,
   };
 }

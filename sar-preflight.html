@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>SAR UAS Pre-Flight Intelligence</title>
+<title>UAS Preflight Demo</title>
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#06b6d4">
 <link rel="icon" type="image/svg+xml" href="icons/icon-192.svg">
@@ -295,7 +295,16 @@ body {
   background: rgba(10,14,20,0.9); border: 1px solid var(--border);
   border-radius: 6px; padding: 4px 8px; backdrop-filter: blur(8px);
   transform: scale(0.75); transform-origin: bottom left;
+  flex-wrap: wrap; max-width: 250px;
 }
+.radar-legend {
+  flex-basis: 100%; display: flex; align-items: center; gap: 4px; padding: 2px 0 1px;
+  font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.5px; color: var(--text-muted);
+}
+.radar-legend .rl-bar { flex: 1; min-width: 40px; height: 7px; border-radius: 2px; }
+.radar-legend .rl-lbl + .rl-bar + .rl-lbl { margin-left: 6px; }
+.radar-src { font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.5px; color: var(--accent-cyan); margin-left: 4px; }
+.radar-src.fallback { color: var(--accent-amber); }
 
 /* Canopy edit mode — bottom-center toolbar over the map */
 .canopy-edit-bar {
@@ -556,6 +565,9 @@ body {
 .assessment-badge { flex-shrink: 0; }
 .assess-body { flex: 1; min-width: 0; }
 .assess-profile { margin-top: 4px; font-size: 10px; color: var(--text-muted); }
+/* Always first in the advisories; not an advisory (never counted in the badge). */
+.assess-demo { margin-bottom: 4px; font-family: var(--font-mono); font-size: 10px; font-weight: 600; color: var(--accent-amber); cursor: pointer; }
+.assessment-banner.collapsed .assess-demo { display: none; } /* the footer carries the same line */
 .assess-profile .assess-profile-link {
   background: none; border: none; padding: 0; cursor: pointer; font: inherit;
   color: var(--text-primary); text-decoration: underline dotted; text-underline-offset: 2px;
@@ -690,6 +702,7 @@ select.api-input { cursor: pointer; }
   font-weight: 500; cursor: pointer; border: 1px solid var(--border); transition: all 0.15s;
 }
 .btn-primary { background: var(--accent-blue); border-color: var(--accent-blue); color: #fff; }
+.btn:disabled, .btn[disabled] { opacity: 0.4; cursor: not-allowed; }
 .btn-primary:hover { background: #2d7bf0; }
 .btn-ghost { background: transparent; color: var(--text-secondary); }
 .btn-ghost:hover { color: var(--text-primary); border-color: var(--text-secondary); }
@@ -775,6 +788,40 @@ select.api-input { cursor: pointer; }
   font-size: 12px; padding: 1px 4px; border-radius: 3px;
 }
 .vs-obs-actions button:hover { background: var(--bg-elevated); color: var(--text-primary); }
+/* Response Time Estimate — one row per destination */
+.resp-dest-row {
+  padding: 5px 8px; margin: 3px 0; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--bg-secondary); cursor: pointer;
+}
+.resp-dest-row.active { border-color: var(--accent-cyan); background: var(--bg-tertiary); }
+.resp-dest-head { display: flex; align-items: baseline; gap: 8px; font-size: 12px; }
+.resp-dest-name { flex: 1; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resp-dest-total { font-family: var(--font-mono); font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+.resp-dest-total.green { color: var(--accent-green); }
+.resp-dest-total.amber { color: var(--accent-amber); }
+.resp-dest-total.red { color: var(--accent-red); }
+.resp-dest-sub { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); margin-top: 2px; line-height: 1.4; }
+.resp-note { font-size: 10px; color: var(--text-muted); line-height: 1.4; }
+#respStagingBtn.active, #respStartBtn.active { border-color: var(--accent-cyan); color: var(--accent-cyan); }
+/* Offline OSM Data Packs UI + permanent peak labels */
+.osm-pack-row {
+  display: flex; align-items: center; gap: 6px; padding: 5px 8px; margin: 4px 0;
+  border: 1px solid var(--border); border-radius: 4px; background: var(--bg-tertiary);
+  font-size: 11px;
+}
+.osm-pack-meta { flex: 1; min-width: 0; }
+.osm-pack-name { font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.osm-pack-sub { font-family: var(--font-mono); font-size: 9px; color: var(--text-muted); margin-top: 1px; }
+.osm-pack-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.osm-peak-tooltip {
+  background: rgba(10, 14, 20, 0.78); border: 1px solid rgba(45, 212, 191, 0.45);
+  border-radius: 3px; color: #ccfbf1; font-family: var(--font-mono); font-size: 10px;
+  font-weight: 600; padding: 1px 5px; white-space: nowrap; box-shadow: none;
+}
+.osm-peak-tooltip::before { display: none; }
+[data-theme="light"] .osm-peak-tooltip {
+  background: rgba(255, 255, 255, 0.88); color: #0f766e; border-color: rgba(15, 118, 110, 0.45);
+}
 
 @media (max-width: 900px) {
   html, body { overflow-x: hidden; width: 100%; }
@@ -817,7 +864,7 @@ select.api-input { cursor: pointer; }
 <body>
 
 <div class="header">
-  <div class="header-logo">SAR PREFLIGHT<span> // UAS INTEL</span><span id="appVersionLabel" style="font-size:9px;color:var(--text-muted);margin-left:6px;letter-spacing:0;">—</span></div>
+  <div class="header-logo">UAS PREFLIGHT<span> // DEMO</span><span id="appVersionLabel" style="font-size:9px;color:var(--text-muted);margin-left:6px;letter-spacing:0;">—</span></div>
   <button class="header-btn header-hamburger" onclick="toggleHeaderMenu()">&#9776;</button>
   <div class="header-actions" id="headerActions">
     <button class="header-btn" id="btnPanel" onclick="togglePanel()">DATA PANEL</button>
@@ -953,6 +1000,11 @@ select.api-input { cursor: pointer; }
       <button class="draw-btn" id="radarPlayBtn" onclick="radarToggle()" title="Play/Pause">&#9654;</button>
       <button class="draw-btn" onclick="radarStep(1)" title="Next">&raquo;</button>
       <span style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);" id="radarTime">--</span>
+      <span class="radar-src" id="radarSource"></span>
+      <span class="radar-legend" id="radarLegend" title="Light → heavy. The rain/snow split is an estimate (NWS: MRMS precipitation type; RainViewer: its own) and can be off near the snow line; sleet and freezing rain are not shown separately. Source and colors: Config → Weather radar.">
+        <span class="rl-lbl" data-label="rain">RAIN</span><span class="rl-bar" data-kind="rain"></span>
+        <span class="rl-lbl" data-label="snow">SNOW</span><span class="rl-bar" data-kind="snow"></span>
+      </span>
     </div>
     <div class="timebar" id="timeBar">
       <div class="timebar-info">
@@ -977,6 +1029,7 @@ select.api-input { cursor: pointer; }
     <div class="assessment-banner" id="assessmentBanner" style="display:none;">
       <span class="assessment-badge go" id="assessBadge">NOMINAL</span>
       <div class="assess-body">
+        <div class="assess-demo" id="assessDemo" onclick="showDisclaimer()" title="Tap to read the full disclaimer">&#9888; Demonstration only &mdash; not for flight-safety decisions &mdash; use authorized sources</div>
         <span id="assessText">All conditions nominal</span>
         <div class="assess-profile" id="assessProfile"></div>
       </div>
@@ -1049,6 +1102,7 @@ select.api-input { cursor: pointer; }
             <div class="data-cell"><div class="data-label">Cloud Cover</div><div class="data-value" id="wxCloud">--%</div></div>
             <div class="data-cell"><div class="data-label">Cloud Ceiling</div><div class="data-value sm" id="wxCeiling">-- ft</div></div>
             <div class="data-cell"><div class="data-label">Flight Category</div><div class="data-value" id="wxFlightCat">--</div></div>
+            <div class="data-cell"><div class="data-label">Observed Visibility</div><div class="data-value sm" id="wxObsVis">--</div></div>
             <div class="data-cell"><div class="data-label">Conditions</div><div class="data-value sm" id="wxConditions">--</div></div>
           </div>
         </div>
@@ -1439,6 +1493,44 @@ select.api-input { cursor: pointer; }
 
       <!-- Ops Tab -->
       <div id="tab-ops" class="tab-panel" style="display:none;">
+        <div class="data-section" id="responseSection">
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-cyan)"></div>Response Time Estimate <span class="fetch-status" id="responseStatus"></span></div>
+          <div class="section-meta" id="meta_response"></div>
+          <div class="api-config" id="respPrompt" style="display:none;"></div>
+          <div class="data-grid">
+            <div class="data-cell full"><div class="data-label">Total (loading + drive + hike)</div><div class="data-value" id="respTotal">--</div></div>
+            <div class="data-cell full"><div class="data-label">Start</div><div class="data-value sm" id="respStart">--</div></div>
+            <div class="data-cell"><div class="data-label">Road Drive</div><div class="data-value sm" id="respRoad">--</div></div>
+            <div class="data-cell"><div class="data-label">Forest / OHV Road</div><div class="data-value sm" id="respForest">--</div></div>
+            <div class="data-cell"><div class="data-label">Hike-in</div><div class="data-value sm" id="respHike">--</div></div>
+            <div class="data-cell"><div class="data-label">Equipment Loading</div><div class="data-value sm" id="respLoad">--</div></div>
+            <div class="data-cell full"><div class="data-label">Chain Controls / Closures (Caltrans)</div><div class="data-value sm" id="respChains">--</div></div>
+            <div class="data-cell full"><div class="data-label">Weather Along Route</div><div class="data-value sm" id="respWx">--</div></div>
+            <div class="data-cell full"><div class="data-label">Forest Road Access (MVUM)</div><div class="data-value sm" id="respAccess">--</div></div>
+          </div>
+          <div class="api-config" style="padding-top:8px;">
+            <div class="data-label">Destinations — one per observer (tap a row to show its details above)</div>
+            <div id="respDestList"></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+              <button class="btn btn-ghost" id="respStartBtn" onclick="startResponseStartPick()" style="padding:4px 10px;font-size:10px;">Set Start Point</button>
+              <button class="btn btn-ghost" id="respStartClear" onclick="clearResponseStart()" style="padding:4px 10px;font-size:10px;display:none;">Clear Start Point</button>
+              <button class="btn btn-ghost" id="respStagingBtn" onclick="startResponseStagingPick()" style="padding:4px 10px;font-size:10px;">Set Staging Point</button>
+              <button class="btn btn-ghost" id="respStagingClear" onclick="clearResponseStaging()" style="padding:4px 10px;font-size:10px;display:none;">Clear Staging Point</button>
+            </div>
+            <div class="resp-note" id="respStartNote" style="margin-top:4px;"></div>
+            <div class="resp-note" id="respStagingNote" style="margin-top:4px;"></div>
+            <div class="resp-note" style="margin-top:4px;"><b>Start:</b> this device's location, else the base saved in Config. To start from somewhere else, tap Set Start Point and then the map: that point is used instead, for this area only. It does not move the operational area, so weather and terrain stay with the area you drew.</div>
+            <div class="resp-note" style="margin-top:4px;"><b>Staging:</b> with no staging point the drive ends at the road nearest each observer. Set one (tap the button, then the map) when you will park somewhere else: the drive goes there and each observer gets a hike leg from it. Speeds, delays and the saved base location are in Config &rarr; Response Time.</div>
+          </div>
+          <div class="api-config" style="padding-top:8px;">
+            <div class="data-label">Weather Warnings Along Route (NWS)</div>
+            <div id="respAlertList" style="margin-top:4px;"></div>
+          </div>
+          <div class="api-config" style="padding-top:8px;">
+            <div class="resp-note">Estimate only: free-flow routing with no live traffic; construction and county-road closures are not covered; chain controls and warnings are current status; MVUM is a legal designation, not road condition. Verify on <a href="https://quickmap.dot.ca.gov/" target="_blank" rel="noopener" style="color:var(--accent-cyan);">Caltrans QuickMap</a> before leaving.</div>
+            <div class="resp-note" style="margin-top:4px;">Routing by <a href="https://valhalla1.openstreetmap.de/" target="_blank" rel="noopener" style="color:var(--accent-cyan);">FOSSGIS Valhalla</a> &middot; &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener" style="color:var(--accent-cyan);">OpenStreetMap</a> contributors &middot; <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener" style="color:var(--accent-cyan);">fix the map</a></div>
+          </div>
+        </div>
         <div class="data-section">
           <div class="data-section-title"><div class="indicator" style="background:var(--accent-cyan)"></div>Battery Performance Estimate</div>
           <div class="data-grid">
@@ -1483,7 +1575,7 @@ select.api-input { cursor: pointer; }
             <div id="appVersionDisplay" style="font-family:var(--font-mono);font-size:13px;color:var(--accent-cyan);margin-top:4px;">—</div>
             <button class="btn btn-ghost" onclick="showChangelog(false)" style="padding:4px 10px;font-size:10px;margin-top:6px;">What's New / Changelog</button>
             <button class="btn btn-ghost" onclick="showDisclaimer()" style="padding:4px 10px;font-size:10px;margin-top:6px;">View Disclaimer</button>
-            <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:6px;">Advisory planning aid only &mdash; not an official FAA briefing. Licensed under <a href="https://github.com/TheCoderPerson/SAR-Preflight/blob/master/LICENSE" target="_blank" rel="noopener" style="color:var(--accent-cyan);">Apache-2.0</a>; provided &ldquo;AS IS&rdquo;, without warranty of any kind.</div>
+            <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:6px;">Demonstration only &mdash; not an official FAA briefing and not for flight-safety decisions. Licensed under <a href="https://github.com/TheCoderPerson/SAR-Preflight/blob/master/LICENSE" target="_blank" rel="noopener" style="color:var(--accent-cyan);">Apache-2.0</a>; provided &ldquo;AS IS&rdquo;, without warranty of any kind.</div>
           </div>
           <div class="api-config">
             <button class="btn btn-primary" id="btnCheckUpdates" onclick="checkForUpdates()" style="padding:5px 12px;font-size:11px;">Check for Updates</button>
@@ -1533,6 +1625,22 @@ select.api-input { cursor: pointer; }
             </div>
           </div>
           <div class="api-config">
+            <div class="data-label">Weather radar source</div>
+            <select class="api-input" id="cfgRadarSource" onchange="setRadarSource(this.value)">
+              <option value="auto" selected>Auto: NWS (NOAA MRMS) in the US, RainViewer elsewhere or if NWS is down (default)</option>
+              <option value="rainviewer">RainViewer only</option>
+            </select>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;"><b>NWS</b> radar is NOAA's Multi-Radar/Multi-Sensor (MRMS) mosaic, the data behind radar.weather.gov: a new image about every 2 minutes and NOAA's own precipitation type (rain, snow, hail). It covers the lower 48, Alaska, Hawaii, Puerto Rico/Caribbean and Guam, chosen by the operational area (or the map center). Outside those, or whenever NWS fails, the app uses <b>RainViewer</b> (worldwide, 10-minute frames) and the radar panel's source tag turns amber. The radar checks for a newer image every 5 minutes while you are viewing the latest frame.</div>
+          </div>
+          <div class="api-config">
+            <div class="data-label">Weather radar colors</div>
+            <select class="api-input" id="cfgRadarPalette" onchange="setRadarPalette(this.value)">
+              <option value="classic" selected>Classic: green rain, blue snow (default)</option>
+              <option value="served">As served by the radar source (NWS standard colors / RainViewer Universal Blue)</option>
+            </select>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;"><b>Classic</b> repaints each radar image on this device: rain green → yellow → red → magenta, snow light → dark blue, so the rain/snow line stands out. On NWS radar the snow comes from MRMS precipitation type; on RainViewer, from RainViewer's own rain/snow split. Both are estimates and can be off near the snow line; sleet and freezing rain are not shown separately. <b>As served</b> shows the source's own colors: NWS draws rain and snow alike (blue/gray for very light echoes), RainViewer draws light rain and snow in similar blues.</div>
+          </div>
+          <div class="api-config">
             <div class="data-label">Buildings in 3D view</div>
             <select class="api-input" id="cfgBuildings3d" onchange="setBuildings3dMode(this.value)">
               <option value="auto" selected>Auto — 3D buildings on desktop, flat footprints on phones/tablets</option>
@@ -1556,6 +1664,61 @@ select.api-input { cursor: pointer; }
               <button class="btn btn-ghost" onclick="saveCanopyProxy(document.getElementById('cfgCanopyProxy').value)">Save</button>
             </div>
             <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;"><b>Leave blank to use the built-in default proxy</b> — the app works out of the box. Enter your own Cloudflare Worker URL to override (e.g. for a fork hosted elsewhere; the built-in proxy only serves the official app origins). The proxy serves CORS-blocked sources: Meta/WRI CHMv2 canopy tiles and NAIP-CHM canopy/structure tiles (vegetation overlay &amp; viewshed), the FAA TFR GeoServer (live TFRs), the FAA NOTAM Search backend (live NOTAMs), and the USFS/BLM ArcGIS servers (forest roads/trails/MVUM, BLM transport &amp; public-land ownership) — TFRs/NOTAMs auto-fetched per area. NOTAMs come from an unofficial endpoint: treat as advisory and verify officially. Heavy use may briefly rate-limit (⚠ PROXY LIMIT in the header); it clears in about a minute. <a href="https://github.com/TheCoderPerson/SAR-Preflight#data-proxy-setup-cloudflare-worker" target="_blank" rel="noopener" style="color:var(--accent-cyan);">Self-host your own free Cloudflare Worker ↗</a> (step-by-step instructions &amp; code).</div>
+          </div>
+        </div>
+        <div class="data-section">
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-cyan)"></div>Response Time</div>
+          <p style="font-size:11px;color:var(--text-muted);margin:0 16px 8px;line-height:1.5;">Settings for the Response Time Estimate in the Ops tab. Changes apply at once, with no new request.</p>
+          <div class="api-config">
+            <div class="data-label">Equipment loading (minutes, added once)</div>
+            <input class="api-input" id="cfgRespLoad" type="number" min="0" max="480" step="5" value="30" onchange="saveResponseSetting('loadMin', this.value)" />
+          </div>
+          <div class="api-config">
+            <div class="data-label">Rain — driving speed reduced by (%)</div>
+            <input class="api-input" id="cfgRespRain" type="number" min="0" max="90" step="5" value="25" onchange="saveResponseSetting('rainPct', this.value)" />
+          </div>
+          <div class="api-config">
+            <div class="data-label">Snow — maximum driving speed (mph)</div>
+            <input class="api-input" id="cfgRespSnow" type="number" min="1" max="70" step="1" value="15" onchange="saveResponseSetting('snowMaxMph', this.value)" />
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;">Applies to every road where snow is falling, and to forest and minor roads where snow is on the ground (numbered highways are plowed).</div>
+          </div>
+          <div class="api-config">
+            <div class="data-label">Chain control on the route — added delay (minutes)</div>
+            <input class="api-input" id="cfgRespChain" type="number" min="0" max="480" step="5" value="45" onchange="saveResponseSetting('chainDelayMin', this.value)" />
+          </div>
+          <div class="api-config">
+            <div class="data-label">Forest / OHV road speed (mph)</div>
+            <input class="api-input" id="cfgRespForest" type="number" min="1" max="45" step="1" value="15" onchange="saveResponseSetting('forestMph', this.value)" />
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;">Used on every unpaved road and track on the route. Paved Forest Service roads keep the routing engine's speed.</div>
+          </div>
+          <div class="api-config">
+            <div class="data-label">Hiking speed — on trail / off trail (mph)</div>
+            <div class="api-input-group">
+              <input class="api-input" id="cfgRespTrail" type="number" min="0.5" max="6" step="0.25" value="2" onchange="saveResponseSetting('trailMph', this.value)" />
+              <input class="api-input" id="cfgRespOffTrail" type="number" min="0.25" max="4" step="0.25" value="1" onchange="saveResponseSetting('offTrailMph', this.value)" />
+            </div>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;">Plus 30 minutes for every 1,000 ft climbed.</div>
+          </div>
+          <div class="api-config">
+            <div class="data-label">Drive time adjustment (%) — calibrate road times against a drive you know</div>
+            <input class="api-input" id="cfgRespAdjust" type="number" min="-50" max="200" step="5" value="0" onchange="saveResponseSetting('driveAdjustPct', this.value)" />
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;">Routing engines assume free-flowing traffic and differ from each other by 20&ndash;30 %. A positive value lengthens paved-road times; forest roads use the speed above.</div>
+          </div>
+          <div class="api-config">
+            <div class="data-label">Saved base location — the start when this device's location is unavailable</div>
+            <div class="api-input-group">
+              <input class="api-input" id="cfgRespBase" type="text" placeholder="Address, place name or coordinates" onkeydown="if(event.key==='Enter')saveResponseBase(this.value)" />
+              <button class="btn btn-ghost" onclick="saveResponseBase(document.getElementById('cfgRespBase').value)">Save</button>
+            </div>
+            <div id="cfgRespBaseHint" style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;">No base saved — the estimate needs this device's location.</div>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;">Looked up once when you press Save (an address or place name goes to OpenStreetMap Nominatim). Leave blank and Save to remove it. To start from a point on the map instead, use Set Start Point in the Ops tab.</div>
+          </div>
+          <div class="api-config">
+            <label style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--text-secondary);cursor:pointer;">
+              <input type="checkbox" id="cfgRespAuto" checked onchange="saveResponseSetting('auto', this.checked)">
+              Estimate automatically when an area is drawn or an observer changes
+            </label>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;">An estimate sends your start point and the destination points to a public routing service (FOSSGIS Valhalla, openstreetmap.de). Nothing is sent until you have pressed &ldquo;Estimate Response Time&rdquo; in the Ops tab once. With this off, estimates run only when you press UPDATE there.</div>
           </div>
         </div>
         <div class="data-section">
@@ -1619,9 +1782,32 @@ select.api-input { cursor: pointer; }
             <button class="btn btn-primary" id="btnCacheView" onclick="cacheCurrentView()" style="padding:5px 12px;font-size:11px;">Cache Data for Current View</button>
             <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:6px;" id="viewCacheProgress"></div>
           </div>
+          <div class="api-config" id="osmPacksSection">
+            <div class="data-label">Offline OSM Data Packs (US)</div>
+            <div id="osmPackSummary" style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);margin-top:4px;">No packs installed</div>
+            <div id="osmPackInstalledList" style="margin-top:6px;"></div>
+            <div style="display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap;">
+              <input class="api-input" id="osmPackSearch" type="text" placeholder="Filter US states / regions…" oninput="renderOsmPackSelect()" style="flex:1;min-width:120px;">
+              <button class="btn btn-ghost" id="btnOsmCheckUpdates" onclick="refreshOsmPackManifests(true)" style="padding:5px 10px;font-size:10px;">Check for Updates</button>
+            </div>
+            <div style="display:flex;gap:6px;margin-top:6px;align-items:center;">
+              <select class="api-input" id="osmPackSelect" style="flex:1;">
+                <option value="">Click "Check for Updates" to list US regions…</option>
+              </select>
+              <button class="btn btn-primary" id="btnOsmDownload" onclick="downloadSelectedOsmPack()" style="padding:5px 12px;font-size:11px;">Download</button>
+            </div>
+            <div class="risk-bar" style="margin-top:6px;"><div class="risk-fill" id="osmPackProgressBar" style="width:0;background:var(--accent-cyan);"></div></div>
+            <div id="osmPackProgressText" style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:4px;"></div>
+            <div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border);">
+              <div style="font-size:10px;color:var(--text-secondary);margin-bottom:4px;">Import local <code>.json.gz</code> pack (air-gapped field use):</div>
+              <input type="file" id="osmPackFileInput" accept=".gz,.json" style="font-size:11px;color:var(--text-secondary);" onchange="importOsmPackFile(this)">
+            </div>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:6px;line-height:1.4;">Data &copy; OpenStreetMap contributors (ODbL 1.0) &middot; Built weekly from Geofabrik extracts. When an area falls inside installed pack(s), airports, hospitals, wires/towers, trails, and 10 extra SAR layers load locally with zero Overpass calls.</div>
+          </div>
           <div class="api-config">
             <div class="data-label">Cache Status</div>
             <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);margin-top:4px;" id="cacheStatus">Checking...</div>
+            <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);margin-top:3px;display:none;" id="osmPackCacheNote"></div>
             <button class="btn btn-ghost" onclick="clearAllCaches()" style="margin-top:6px;padding:4px 10px;font-size:10px;">Clear All Caches</button>
             <button class="btn btn-ghost" onclick="clearCanopyEdits()" title="Forget all saved canopy edits (deleted/painted trees) and restore original vegetation data" style="margin-top:6px;margin-left:6px;padding:4px 10px;font-size:10px;">Clear Canopy Edits</button>
           </div>
@@ -1706,7 +1892,7 @@ select.api-input { cursor: pointer; }
   </div>
 </div>
 
-<div class="app-footer" onclick="showDisclaimer()" title="Tap to read the full disclaimer">&#9888; Advisory only &mdash; not an official FAA briefing<span class="footer-verify"> &mdash; verify via official sources</span></div>
+<div class="app-footer" onclick="showDisclaimer()" title="Tap to read the full disclaimer">&#9888; Demonstration only &mdash; not for flight-safety decisions<span class="footer-verify"> &mdash; use authorized sources</span></div>
 
 <!-- Export Modal -->
 <div class="modal-overlay" id="exportModal">
@@ -1734,6 +1920,7 @@ select.api-input { cursor: pointer; }
     <label class="export-check-row" id="expViewshedVecRow"><input type="checkbox" id="expViewshedVec" checked> <span id="expViewshedVecLabel">Viewsheds → vector polygons (in the KML / GeoJSON file)</span></label>
     <label class="export-check-row" id="expViewshedRow"><input type="checkbox" id="expViewshedTiff" checked> <span id="expViewshedTiffLabel">Viewsheds → GeoTIFF, Web Mercator (CalTopo Map Sheet / QGIS)</span></label>
     <label class="export-check-row" id="expViewshedKmzRow"><input type="checkbox" id="expViewshedKmz"> <span id="expViewshedKmzLabel">Viewsheds → KMZ overlay (Google Earth)</span></label>
+    <label class="export-check-row" id="expResponseRow"><input type="checkbox" id="expResponse"> Response route(s) and times &mdash; <b>shows your start location</b> to anyone you share the file with</label>
 
     <div class="modal-actions">
       <button class="btn btn-primary" onclick="doExport()">Download KML</button>
@@ -1771,14 +1958,20 @@ select.api-input { cursor: pointer; }
 
 <div class="modal-overlay" id="disclaimerModal">
   <div class="modal" style="width:500px;max-height:85vh;">
-    <h3 style="color:var(--accent-amber);">Disclaimer</h3>
-    <div style="overflow-y:auto;max-height:55vh;font-size:12px;line-height:1.6;color:var(--text-secondary);">
-      <p><b>SAR-Preflight is an advisory planning aid only.</b></p>
-      <p style="margin-top:10px;">It is not certified, endorsed, or approved by the FAA and is not a substitute for an official preflight briefing. Weather, NOTAM, and TFR information shown here may be delayed, incomplete, or unavailable &mdash; always verify through official sources (e.g., <b>1800wxbrief.com</b>, the FAA TFR list) before flight. Terrain and coverage estimates are approximations.</p>
-      <p style="margin-top:10px;">This software is provided free of charge, &ldquo;AS IS,&rdquo; without warranty of any kind, under the Apache License 2.0. The authors and contributors accept no liability for any decision made or action taken in reliance on it. <b>Final responsibility for flight safety and search decisions rests with the remote pilot in command and the incident commander.</b></p>
+    <h3 style="color:var(--accent-amber);">Disclaimer &mdash; Read Before Each Use</h3>
+    <div style="overflow-y:auto;max-height:52vh;font-size:12px;line-height:1.6;color:var(--text-secondary);">
+      <p><b style="color:var(--accent-amber);">UAS Preflight Demo is an experimental demonstration. It is not a flight-safety tool.</b></p>
+      <p style="margin-top:10px;">It shows what is technically possible when public weather, airspace, terrain and other data are brought together in one place. It is not certified, approved or endorsed by the FAA or any other agency, and it is not an official preflight briefing.</p>
+      <p style="margin-top:10px;"><b>Do not use this app to make flight-safety, go/no-go, or search decisions.</b> Any information shown here may be wrong, incomplete, out of date, or missing without warning &mdash; including TFRs, NOTAMs, airspace, obstacles, weather and terrain. A data source that failed or has no coverage may look like a clear result.</p>
+      <p style="margin-top:10px;">For every actual flight, get the information you rely on from <b>authorized sources</b> &mdash; for example an official weather and NOTAM briefing (<b>1800wxbrief.com</b>), the FAA TFR list, B4UFLY or an FAA-approved LAANC provider, current FAA charts, and your agency&rsquo;s procedures.</p>
+      <p style="margin-top:10px;">This software is provided free of charge, &ldquo;AS IS,&rdquo; without warranty of any kind, under the Apache License 2.0. The authors and contributors accept no liability for any decision made or action taken based on it. <b>The remote pilot in command and the incident commander remain solely responsible for flight safety and operational decisions.</b></p>
     </div>
-    <div class="modal-actions" style="margin-top:16px;">
-      <button class="btn btn-primary" onclick="acceptDisclaimer()">I Understand &mdash; Continue</button>
+    <label for="disclaimerAck" style="display:flex;gap:10px;align-items:flex-start;margin-top:14px;padding:10px;border:1px solid var(--accent-amber);border-radius:4px;font-size:12px;line-height:1.5;color:var(--text-primary);cursor:pointer;">
+      <input type="checkbox" id="disclaimerAck" onchange="onDisclaimerAckChange()" style="margin-top:3px;width:18px;height:18px;flex-shrink:0;cursor:pointer;">
+      <span>I have read and understand this disclaimer, and I accept it. I understand this app is a demonstration only: I will not use it to make flight-safety decisions, and I will use authorized sources for actual flights.</span>
+    </label>
+    <div class="modal-actions" style="margin-top:14px;">
+      <button class="btn btn-primary" id="disclaimerAcceptBtn" onclick="acceptDisclaimer()" disabled>Accept &amp; Continue</button>
     </div>
   </div>
 </div>

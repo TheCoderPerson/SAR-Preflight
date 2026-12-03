@@ -13,7 +13,6 @@ const WIRE_CATEGORIES = {
   power_cable:      { label: 'Power Cables',        color: '#AA0000', weight: 2, src: 'osm' },
   telecom_line:     { label: 'Telecom Lines',       color: '#0088FF', weight: 2, src: 'osm' },
   aerialway:        { label: 'Aerialways',           color: '#AA00AA', weight: 3, src: 'osm' },
-  utility_distribution: { label: 'PG&E Distribution Circuits', color: '#FFD000', weight: 2, src: 'utility' },
   utility_transmission: { label: 'CA Transmission (CEC)',      color: '#FF4444', weight: 3, src: 'utility' },
 };
 
@@ -23,6 +22,134 @@ const WIRE_CATEGORIES = {
 // Keep CHANGELOG_ENTRIES[0].version in sync with SAR_VERSION in version.js.
 const CHANGELOG_URL = 'https://github.com/TheCoderPerson/SAR-Preflight/blob/master/CHANGELOG.md';
 const CHANGELOG_ENTRIES = [
+  {
+    version: '2026.11.29-a',
+    date: '2026-11-29',
+    changes: [
+      'Offline US OpenStreetMap Data Packs (Config → Offline & Map Tiles): download one-time regional OSM packs for all 50 US states and DC (rebuilt weekly from Geofabrik extracts), check for updates, or import a local .json.gz pack for air-gapped field use. When installed pack(s) cover your operational area, airports, hospitals/LZs, wire hazards/towers, and named trails load immediately on-device with zero Overpass calls and show the pack\'s OSM snapshot date; areas outside installed packs continue using Overpass automatically.',
+      'Ten new toggleable OSM map layers (available when an offline OSM pack covers the area), each with click-inspection popups and KML/CalTopo GeoJSON export: Utility Poles (default off) and Substations & Plants under Wire Hazards; Airstrips / Paragliding / RC sites, Fire / Police / SAR Stations, and Part 107 Sensitive Sites (boundary polygons for schools, prisons, stadiums, and military areas) under Facilities; Unnamed Forest Tracks & Trails (default off), Road Gates / Fords / Passes, Trailheads / Campgrounds / Parking (default off), and Railways under Ground Access; plus a new Landmarks & Peaks section showing named peaks with elevations, saddles, cliffs, waterfalls, caves, and mine shafts.',
+      'Removed the PG&E GRIP/ICA primary-distribution circuit layer (and its test fixture) to avoid conflicts with PG&E\'s GRIP click-through terms; CA Transmission (CEC) and OpenStreetMap wire layers remain active.',
+    ],
+  },
+  {
+    version: '2026.11.21-a',
+    date: '2026-11-21',
+    changes: [
+      'Observed ceiling/visibility (METAR) no longer fails with "No nearby station reported a usable ceiling/visibility observation" in mountain areas. The weather service lists fire-weather stations first, and they never report sky or visibility, so the app asked only those and never reached the airport a few miles further down the list. It now asks the 4 nearest stations, then the nearest airports (up to 4) until it has both readings.',
+      'Ceiling and visibility each come from the closest station that reports them, and each shows that station and its distance, for example "Unlimited (KAUN, 12 nm)". A new Observed Visibility cell sits next to Flight Category, and the banner advisories name the station(s) and distance too.',
+      'When the METAR check still finds nothing, the error lists each station with its distance and why it was skipped (for example "BENC1 (3.1 nm): no sky condition or visibility reported"), instead of one generic message.',
+    ],
+  },
+  {
+    version: '2026.11.20-f',
+    date: '2026-11-20',
+    changes: [
+      'The disclaimer comes back 30 minutes after it was last accepted: when you return to the app (switching back from another app on a phone, or to the tab or window on a desktop), or within a minute on a page left open. It needs the acknowledgment box ticked again. Accepting in another tab of the app counts.',
+      'The advisories now start with "Demonstration only — not for flight-safety decisions — use authorized sources". It is not counted as an advisory, and tapping it opens the full disclaimer. When the advisories are collapsed, the same line stays in the footer.',
+      'The app is now called UAS Preflight Demo: header, browser tab, installed-app name, briefings, KML exports and notifications. The web address is unchanged, and an app already on your home screen may keep its old name until you reinstall it.',
+    ],
+  },
+  {
+    version: '2026.11.20-e',
+    date: '2026-11-20',
+    changes: [
+      'The panel under the advisories is now DATA SOURCES: every source the app queries, with its status at all times. Green OK with how long ago it answered, cyan UPDATING… while a request is out, amber CACHED with the age of the copy shown, red ERROR with RETRY. Collapse it with [hide list]; the choice is remembered.',
+      'Errors are explained in plain words: "HTTP 503" now reads "Service unavailable", "HTTP 429" reads "Rate limited", and a request with no answer reads "Timed out". Every server code in the detail line is annotated the same way.',
+      'The first advisories in the banner are now "Data source errors: …" (each failed source with a short cause) and "Data sources updating: …", so a glance shows which checks have not spoken for this area. Background ADS-B and radar refreshes do not flash as updating, and the response-time estimate never feeds the banner.',
+      'Sources that failed without being listed before (water, trails, hospitals, ground access, land ownership, Kp, the response estimate) now show as errors with RETRY. METAR, smoke and avalanche checks now show while they are running.',
+      'The disclaimer now appears every time the app is opened, and Accept & Continue stays disabled until you check the box confirming you have read, understood and accepted it. The wording now says plainly that the app is a demonstration, not for flight-safety decisions, and that actual flights must use authorized sources. Briefings and the footer say the same.',
+    ],
+  },
+  {
+    version: '2026.11.20-d',
+    date: '2026-11-20',
+    changes: [
+      'Observed ceiling: fog, snow or smoke reported as an obscured sky (vertical visibility) is now a ceiling and can trip the cloud-clearance limit. It used to read "Unlimited / VFR". A station that does not report sky condition or visibility now reads "Not reported" / "UNKNOWN (incomplete obs)" with an advisory, never "Unlimited" or VFR, and an invalid future-dated report can no longer replace a valid one.',
+      'Moon phase and illumination were about 13 days off (a new moon showed as nearly full). Density altitude read 600 to 1,800 ft low at mountain elevations. Both are now correct.',
+      'Avalanche zones no longer raise a false "Avalanche warning in effect" in the banner and popups: the forecast service marks every zone with an empty warning field, which the app read as a warning.',
+      'KML and CalTopo exports now contain the GeoJSON-based layers (class airspace, SUA, TFR areas, LAANC, fire perimeters, NWS alerts, wilderness, USFS/BLM roads, water, smoke, avalanche). They exported 0 features even though the export list showed counts.',
+      'More honest data labels: an offline copy of wildfire perimeters is shown dated and amber, a fire list too long to load is marked INCOMPLETE, a capped NOTAM search or a malformed TFR answer is a failed check, going offline mid-check is reported as a failure, cached airspace reads "(cached)", and a failed LAANC or airport lookup reads UNKNOWN. None of these show as "none" or LIVE any more.',
+      'Refreshing the same area no longer blanks good values to UNKNOWN when one source fails: they stay, marked "(stale: Verify)". Cached TFRs/NOTAMs can no longer land on another area, and airspace cells no longer flash green "Class G" while loading.',
+      'Class E surface areas now say LAANC authorization is required. NSFR restrictions are named by facility, "DATA STALE" counts as an advisory, and an area inside a TFR that touches its border is now detected as overlapping it.',
+      'Land ownership now counts private inholdings inside public land; no ownership data reads "verify ownership" instead of "No private land detected". Bird-risk water reads Unknown when the data is missing.',
+      'ADS-B: a refusing provider no longer shows "0 aircraft · LIVE", the lists say waiting / UNKNOWN instead of an all-clear, a hung provider no longer stalls updates, and PLANS mode keeps traffic hidden.',
+      'Viewshed: a drone flying inside taller trees or a building is no longer shown as visible, exported polygons no longer form figure-8 rings, and "Clear all observers" no longer erases other areas\' saved viewsheds or comes back on zoom.',
+      'PDF and email briefings: the map now includes vector overlays, canopy/viewshed/shadow rasters and markers, works in 3D, is captured fresh each time (never the previous area\'s map), and multi-page PDFs no longer repeat content at page breaks.',
+      'Offline: basemap, topo, sectional, hillshade and street tiles are now cached as you browse, pre-downloaded topo tiles match what the map asks for, and the download includes the current sectional edition and the light basemap.',
+      'Re-importing an FAA chart no longer leaves it blank, and imported charts are placed more accurately. Threshold notifications now fire once on entering limits. The default 10-minute auto-refresh now runs on first launch, and the ADS-B on/off setting survives a reload.',
+      'Response Time Estimate: an aborted or failed refresh no longer erases chain controls and closures from the estimate on screen, a destination whose route failed reads UNKNOWN, condition checks give up after 25 s instead of hanging, active chain controls are never shown green, and missing elevation samples no longer add phantom climb.',
+      'Sun shadow no longer darkens sunlit ridge crests, the map wind arrow points downwind like the KML export, opacity sliders can be set to 0 %, the 3D view no longer leaks GPU memory on every refresh, and text from outside feeds is escaped everywhere it is displayed.',
+    ],
+  },
+  {
+    version: '2026.11.20-c',
+    date: '2026-11-20',
+    changes: [
+      'The red DATA SOURCE ERRORS list under the banner now updates as each source answers. It used to wait until every check for the area had finished, so a failed weather check could show UNKNOWN on the Weather tab for minutes before the list named it, while the slowest source (often an overloaded OpenStreetMap server) was still trying. An opened [details] list now stays open while the list updates.',
+      'Fields now read UPDATING… while their source is still being checked, including while it works through backup servers or a second source, and switch to UNKNOWN: NEEDS UPDATE only once the last one has failed. A newly drawn area used to show "--", and UPDATE or RETRY left the red UNKNOWN on screen until the answer came back. Fields that already show this area\'s values keep them while a refresh runs.',
+      'Wire hazards and the nearest airport no longer read "None mapped" or "None found" while their OpenStreetMap lookup is still running, or after it failed. Those fields were redrawn whenever another source answered first (the utility circuits, FAA airspace) and showed "none" before their own lookup had replied.',
+    ],
+  },
+  {
+    version: '2026.11.20-b',
+    date: '2026-11-20',
+    changes: [
+      'Weather radar in the US now comes from the National Weather Service: NOAA\'s MRMS radar mosaic, the data behind radar.weather.gov. A new image arrives about every 2 minutes (RainViewer: every 10), and rain vs. snow now comes from NOAA\'s own precipitation-type analysis. The animation still steps through the last 2 hours, 10 minutes apart, and the radar checks for a newer image every 5 minutes while you are on the latest frame.',
+      'RainViewer remains the radar outside NWS coverage (the lower 48, Alaska, Hawaii, Puerto Rico/Caribbean and Guam) and takes over automatically when NWS radar can\'t be reached, is more than 30 minutes old, or its images stop loading. A tag next to the radar time says which source is showing. It turns amber when RainViewer is standing in for NWS, and its tooltip says why.',
+      'New Config → Weather radar source setting: Auto (the default) or RainViewer only. The "RainViewer Universal Blue" colors option is now "As served by the radar source", which shows NWS\'s or RainViewer\'s own colors.',
+    ],
+  },
+  {
+    version: '2026.11.20-a',
+    date: '2026-11-20',
+    changes: [
+      'Weather radar now shows light rain in green and snow in blue, so the rain/snow line stands out. Since January 2026 RainViewer has served its radar in a single color scheme ("Universal Blue") that draws light rain and snow in near-identical blues. The traditional color scale set up in June never took effect, because RainViewer ignored the request. The app now repaints each radar tile on your device: rain green → yellow → orange → red → magenta, snow light → dark blue. This works in both the 2D and 3D views.',
+      'New Config → Weather radar colors setting: Classic (green rain, blue snow, the default) or RainViewer Universal Blue as served.',
+      'A small RAIN / SNOW color key now sits under the radar playback buttons. The rain/snow split is RainViewer\'s estimate and can be off near the snow line; sleet and freezing rain are not shown separately.',
+    ],
+  },
+  {
+    version: '2026.11.19-a',
+    date: '2026-11-19',
+    changes: [
+      'A newly drawn area now starts completely clean. Everything fetched for the previous area is dropped as soon as a different area is drawn: weather alerts, FAA airspace, airports, obstacles, protected areas, wildfire data, smoke, avalanche danger, land ownership, wire hazards, the observed ceiling, live TFRs and NOTAMs, and live traffic. Before, each of these stayed until its own check for the new area answered, so a slow check left the previous area\'s warnings in the banner and its layers on the map.',
+      'The banner reads LOADING until the weather for the new area has answered, then lists every check that has not answered yet ("Still loading, not yet checked for this area: ..."). It updates as each check arrives instead of waiting for the slowest one.',
+      'The weather-alert and wildfire cards say they are checking while that check is on its way. They no longer show "no active alerts" or "no fire perimeters" before the answer.',
+      'Weather and terrain requests now give up after 20 and 15 seconds. A stalled connection used to leave "Fetching" on screen for good; it now ends as a failed check, and terrain falls back to its second source.',
+      'Resizing an area around the same centre reloads it like a new area, because half the sources are queried by the area\'s bounds.',
+      'Live traffic for a new area starts as soon as its terrain elevation arrives.',
+    ],
+  },
+  {
+    version: '2026.11.18-c',
+    date: '2026-11-18',
+    changes: [
+      'Weather: forecast visibility and the freezing level were shown about 3.3 times too high. The forecast service answers both in feet and the app read them as metres, so a freezing level of 6,200 ft showed as 20,344 ft and 0.2 mi of visibility showed as 0.6 mi. Both are now correct on the Weather tab, for every hour on the time bar, and in the assessment. Before this fix the freezing-level advisory and the visibility limit could be missed.',
+      'A newly drawn area no longer shows the previous area\'s weather or terrain while its own data loads. Every value on the panel used to stay as it was for the previous area until its own answer arrived, under only a small "Fetching" label, so a slow connection could show a foothill temperature and elevation for a mountain area while the banner kept listing the previous area\'s limits. A new area now starts with empty values and a LOADING banner, and the previous area\'s weather and terrain are dropped as soon as the new request starts.',
+      'Ops tab and banner: battery and service-ceiling figures update as soon as the terrain elevation arrives. They could read "Elevation missing, assuming 9,000 ft" for minutes after the Terrain tab had the elevation, until the slowest lookup for the area finished.',
+      'Mission log: visibility saved from this version on is in metres. Entries saved earlier hold the number in feet.',
+      'Response Time Estimate: new Set Start Point button. Tap it, then tap the map, to start the drive from that point instead of this device\'s location or the saved base. It applies to the current area only and does not move the operational area, so weather and terrain stay with the area you drew. Clear Start Point goes back to the device location or the saved base.',
+      'Response Time Estimate: starting a draw tool now cancels a staging-point or start-point tap that was still armed. Before, the first click of the new shape also set that point.',
+    ],
+  },
+  {
+    version: '2026.11.18-b',
+    date: '2026-11-18',
+    changes: [
+      'Response Time Estimate: where two numbered highways share one road (US 50 and Highway 89 near Meyers), the drive is no longer treated as being on the second highway for its whole length. A chain control on that highway could be listed as "may apply" for a drive that never reaches it.',
+    ],
+  },
+  {
+    version: '2026.11.18-a',
+    date: '2026-11-18',
+    changes: [
+      'New Response Time Estimate at the top of the Ops tab: how long it takes to reach each observer, shown as equipment loading + road drive + forest-road drive + chain-control delay + hike-in, with an ETA. It routes from this device\'s location (or a base location saved in Config) to every observer placed for the area, or to the road nearest the area centre when none is placed. Nothing is sent until you press "Estimate Response Time" once: the start point and the destinations go to a public routing service (FOSSGIS Valhalla, built on OpenStreetMap).',
+      'Drive times follow the weather along the route at the hour you would reach each part of it: rain cuts speed by 25 %, falling snow caps it at 15 mph everywhere, and snow on the ground caps forest and minor roads at 15 mph. Unpaved roads and tracks are driven at 15 mph; paved Forest Service roads keep their normal speed. A Caltrans chain control on the route adds 45 minutes, a control that only may apply is shown beside the total instead of in it, and a full closure reads "CLOSED — verify" with the time as "if open". Equipment loading adds 30 minutes. Every one of these numbers is a setting in Config → Response Time, with hiking speeds and a drive-time adjustment for calibrating against a drive you know. Scrub the time bar to see the estimate for a later departure.',
+      'Where an observer is away from the road, a hike-in leg is added from the road end: along trails, then off trail, plus 30 minutes for every 1,000 ft climbed. "Set Staging Point" lets you choose where the vehicle parks; the drive then goes there and each observer gets a hike leg from it.',
+      'The section also lists NWS weather warnings in force along the route, flags forest roads that need high clearance or are closed for the season (USFS Motor Vehicle Use Map), draws the route on the map (Map Layers → Ground Access → Response Route) and is added to the copied briefing. The route can be included in the KML / GeoJSON export with its own checkbox, which is off by default because the line shows your start location.',
+      'When a source fails the section says so instead of guessing: "Chain controls UNVERIFIED", "route weather UNKNOWN — drive time not adjusted", warnings "INCOMPLETE", or UNKNOWN when routing itself fails. Chain controls and closures come from Caltrans QuickMap through the data proxy; self-hosted proxies need the updated Worker code (new /caltrans/ route). The estimate assumes free-flowing traffic and does not cover construction or county-road closures, and it never changes the advisories banner.',
+    ],
+  },
   {
     version: '2026.10.09-c',
     date: '2026-10-09',
@@ -714,12 +841,14 @@ function hillshadeParams(light) {
 
 function calcMoonPhase(date) {
   const now = date || new Date();
-  const year = now.getFullYear(), month = now.getMonth()+1, day = now.getDate();
-  let c = 0, e = 0;
-  if (month < 3) { c = year - 1; e = month + 12; } else { c = year; e = month; }
-  const jd = Math.floor(365.25*(c+4716)) + Math.floor(30.6001*(e+1)) + day - 1524.5;
-  const daysSinceNew = (jd - 2451550.1) % 29.530588853;
-  const phase = daysSinceNew / 29.530588853;
+  // UTC Julian Day straight from the instant (as calcSunPosition does). The old
+  // calendar formula lacked the Gregorian correction (+13 days, phase ~inverted)
+  // and read the device-local date.
+  const SYN = 29.530588853;
+  const jd = now.getTime() / 86400000 + 2440587.5;
+  // Reference new moon 2000-01-06 18:14 UTC (JD 2451550.26); wrap into [0, SYN).
+  const daysSinceNew = (((jd - 2451550.26) % SYN) + SYN) % SYN;
+  const phase = daysSinceNew / SYN;
   const illum = Math.round((1 - Math.cos(phase * 2 * Math.PI)) / 2 * 100);
   const names = ['New Moon','Waxing Crescent','First Quarter','Waxing Gibbous','Full Moon','Waning Gibbous','Last Quarter','Waning Crescent'];
   const idx = Math.round(phase * 8) % 8;
@@ -731,7 +860,7 @@ function calcMoonPhase(date) {
 function wireHazardName(tags, cat) {
   if (cat === 'power_line') {
     const parts = [];
-    if (tags.voltage) { try { parts.push(Math.round(parseInt(tags.voltage) / 1000) + 'kV'); } catch(e) { parts.push(tags.voltage); } }
+    if (tags.voltage) { const v = parseInt(tags.voltage, 10); parts.push(Number.isFinite(v) ? Math.round(v / 1000) + 'kV' : String(tags.voltage)); }
     if (tags.operator) parts.push(tags.operator);
     if (tags.ref) parts.push('Ref: ' + tags.ref);
     return parts.join(' — ') || 'Transmission Line';
@@ -1027,6 +1156,9 @@ function wxAtHour(hourly, idx, current) {
   WX_HOURLY_FIELDS.forEach(f => {
     const arr = hourly[f];
     if (Array.isArray(arr) && arr[i] != null) snap[f] = arr[i];
+    // A FUTURE hour the forecast left null is unavailable — it must not
+    // inherit NOW's observed value (fog clearing, calm wind, ...).
+    else if (Array.isArray(arr) && i > 0) snap[f] = null;
   });
   snap._idx = i;
   snap._isNow = (i === 0);
@@ -1050,10 +1182,15 @@ function kpAtTime(rows, dateMs) {
 
 // --- Density Altitude ---
 
+// `surfacePressureHPa` is STATION pressure (Open-Meteo `surface_pressure`),
+// not sea-level pressure. Density altitude from the air-density ratio
+// (NWS formula, dry air): σ = (P/1013.25)·(288.15/T_K), DA = 145442.16·(1−σ^0.234969).
+// The old linear "(1013.25 − P) × 30 ft/hPa" sea-level rule understated
+// mountain DA by 600–1,800 ft (the hPa-per-foot step shrinks with height).
 function calcDensityAltitude(tempF, surfacePressureHPa) {
-  const tempC = (tempF - 32) * 5/9;
-  const pressAlt = (1013.25 - surfacePressureHPa) * 30;
-  return Math.round(pressAlt + (120 * (tempC - (15 - 2 * pressAlt / 1000))));
+  const tempK = (tempF - 32) * 5/9 + 273.15;
+  const sigma = (surfacePressureHPa / 1013.25) * (288.15 / tempK);
+  return Math.round(145442.16 * (1 - Math.pow(sigma, 0.234969)));
 }
 
 // --- Battery Derating ---
@@ -1170,9 +1307,16 @@ function assessRisk(wx, wind, elev, maxWindTol, thresholds) {
 
   // Freezing level (0°C isotherm) within the flight envelope — icing aloft (advisory).
   // Guarded on presence so it stays inert where no freezing-level data is supplied.
-  if (wx.freezing_level_height != null) {
-    const fz = freezingLevelRisk(wx.freezing_level_height, centerElev, t.maxAltAGL);
-    if (fz) cautions.push(`Freezing level — ${fz.reason}`);
+  // Like the other elevation gates it needs a real launch elevation: 0 ft used
+  // to miss icing aloft at a mountain launch (or invent it near sea level).
+  if (wx.freezing_level_height != null && Number.isFinite(Number(wx.freezing_level_height))) {
+    if (hasElev) {
+      const fz = freezingLevelRisk(wx.freezing_level_height, centerElev, t.maxAltAGL);
+      if (fz) cautions.push(`Freezing level — ${fz.reason}`);
+    } else {
+      const fzFt = Math.round(Number(wx.freezing_level_height) * 3.28084);
+      cautions.push(`Freezing level ${fzFt.toLocaleString('en-US')} ft MSL — launch elevation unavailable, icing aloft not checked`);
+    }
   }
 
   let level = 'GO', text = 'All conditions nominal for UAS operations';
@@ -1224,6 +1368,131 @@ function assessmentDisplay(result) {
   return { label, cls, text, limits, advisories };
 }
 
+// --- Data-source status list (the DATA SOURCES panel under the advisories) ---
+// Plain words for an HTTP status, so "HTTP 503" reads as something a pilot can
+// act on. Unknown codes fall back to their class ("server error", …).
+const HTTP_STATUS_MEANINGS = {
+  400: 'bad request — the server rejected the query',
+  401: 'not authorized — sign-in or key required',
+  403: 'access refused — the server blocked the request',
+  404: 'not found — no data at that address',
+  405: 'request type not allowed',
+  408: 'timed out — the server waited too long',
+  409: 'conflict — try again',
+  410: 'gone — the data was removed',
+  413: 'request too large',
+  414: 'request address too long',
+  422: 'query not understood',
+  429: 'rate limited — too many requests, wait and retry',
+  451: 'blocked for legal reasons',
+  499: 'request cancelled / token required',
+  500: 'server error — the data service failed',
+  501: 'not supported by the server',
+  502: 'bad gateway — the upstream server failed',
+  503: 'service unavailable — server down or overloaded',
+  504: 'gateway timeout — the upstream server was too slow',
+  520: 'unknown upstream error',
+  521: 'upstream server is down',
+  522: 'upstream connection timed out',
+  524: 'upstream answer timed out',
+};
+function httpStatusMeaning(code) {
+  const n = Number(code);
+  if (!Number.isFinite(n)) return null;
+  if (HTTP_STATUS_MEANINGS[n]) return HTTP_STATUS_MEANINGS[n];
+  if (n >= 500 && n < 600) return 'server error';
+  if (n >= 400 && n < 500) return 'request refused';
+  if (n >= 300 && n < 400) return 'redirected — no data returned';
+  return null;
+}
+
+// Short headline + detail for a failed source. `message` is the recorded error
+// text (e.g. "3DEP HTTP 504; Open-Meteo elevation HTTP 502"), `status` an
+// optional numeric HTTP status. Every "HTTP nnn" in the detail is annotated
+// with its meaning; the headline names the FIRST cause found.
+// Returns { headline, detail, codes }.
+function describeSourceError(message, status) {
+  const msg = String(message == null ? '' : message);
+  const codes = [];
+  const seen = new Set();
+  const add = c => { const n = Number(c); if (Number.isFinite(n) && n >= 100 && n < 600 && !seen.has(n)) { seen.add(n); codes.push(n); } };
+  if (status != null) add(status);
+  const re = /\bHTTP\s*:?\s*(\d{3})\b/gi;
+  let m;
+  while ((m = re.exec(msg))) add(m[1]);
+  const detail = msg.replace(/\bHTTP\s*:?\s*(\d{3})\b(?!\s*\()/gi, (all, c, off, str) => {
+    const w = httpStatusMeaning(c);
+    if (!w) return all;
+    // Already inside parentheses ("…failed (HTTP 504)"): no nested pair.
+    return str.charAt(off + all.length) === ')' ? `${all} — ${w.split(' — ')[0]}` : `${all} (${w.split(' — ')[0]})`;
+  });
+  const low = msg.toLowerCase();
+  let headline = null;
+  // Stations that answered without the needed fields (a per-station list may
+  // mix in an HTTP code from one of them — the overall cause is still this).
+  if (/^no nearby (airport )?station reported/i.test(msg)) headline = 'No usable report — nearby stations sent no ceiling/visibility';
+  else if (/observation is .* old/i.test(msg)) headline = 'Out of date — no current report';
+  else if (codes.length) {
+    const w = httpStatusMeaning(codes[0]);
+    headline = w ? w.split(' — ')[0] : 'HTTP ' + codes[0];
+    headline = headline.charAt(0).toUpperCase() + headline.slice(1);
+  } else if (/no answer within|timed? ?out|timeout/.test(low)) headline = 'Timed out — no answer from the server';
+  else if (/failed to fetch|networkerror|network error|load failed|err_/.test(low)) headline = 'Network error — no connection, or the request was blocked';
+  else if (/offline/.test(low)) headline = 'Offline — no connection';
+  else if (/aborterror|aborted|cancel/.test(low)) headline = 'Cancelled before an answer arrived';
+  else if (/rate.?limit|too many/.test(low)) headline = 'Rate limited — wait and retry';
+  else if (/truncated|incomplete|partial/.test(low)) headline = 'Incomplete — only part of the data loaded';
+  else if (/unavailable/.test(low)) headline = 'Unavailable';
+  else if (/malformed|unexpected token|json|not kml|invalid|parse|no features|missing/.test(low)) headline = 'Bad answer — the server sent unusable data';
+  else if (/no proxy|proxy/.test(low)) headline = 'Data proxy problem';
+  else if (/no coverage|outside coverage/.test(low)) headline = 'No coverage here';
+  if (!headline) headline = 'Failed';
+  return { headline, detail, codes };
+}
+
+// The display state of one data source. Inputs (all optional):
+//   active — a request for it is in flight now
+//   error  — { message, status, timestamp } recorded for it (S.dataSourceErrors)
+//   meta   — its section freshness record { status, updatedAt, cachedAt, error, errorAt }
+//   okAt   — ms epoch it last answered successfully (sources without a section)
+//   poll   — it refreshes itself in the background (ADS-B, radar): a refresh of
+//            a source that already has a result keeps that result's state, so
+//            the list does not flash cyan every few seconds
+// Returns { state: 'error'|'updating'|'ok'|'cached'|'waiting', at, message, status }.
+function dataSourceRowState(inp) {
+  const o = inp || {};
+  const meta = o.meta || null;
+  const metaErr = !!(meta && meta.status === 'error');
+  const base = (() => {
+    if (o.error) return { state: 'error', at: o.error.timestamp || null, message: o.error.message || 'failed', status: o.error.status || null };
+    if (metaErr) return { state: 'error', at: meta.errorAt || null, message: meta.error || 'failed', status: null };
+    if (meta && meta.status === 'live' && meta.updatedAt != null) return { state: 'ok', at: meta.updatedAt };
+    if (meta && meta.status === 'cached') return { state: 'cached', at: meta.cachedAt != null ? meta.cachedAt : null };
+    if (o.okAt != null) return { state: 'ok', at: o.okAt };
+    return { state: 'waiting', at: null };
+  })();
+  if (o.active && !(o.poll && base.state !== 'waiting')) return { state: 'updating', at: null };
+  return base;
+}
+
+// The advisory lines the DATA SOURCES list contributes to the banner — always
+// the FIRST advisories. `rows` = [{ name, state, message, status, banner }];
+// rows with banner === false (logistics-only sources) are left out.
+function dataSourceAdvisories(rows) {
+  const list = (rows || []).filter(r => r && r.banner !== false);
+  const out = [];
+  const errs = list.filter(r => r.state === 'error');
+  const upd = list.filter(r => r.state === 'updating');
+  if (errs.length) {
+    out.push('Data source errors: ' + errs.map(r => {
+      const h = describeSourceError(r.message, r.status).headline;
+      return `${r.name} (${h.split(' — ')[0].toLowerCase()})`;
+    }).join(', '));
+  }
+  if (upd.length) out.push('Data sources updating: ' + upd.map(r => r.name).join(', '));
+  return out;
+}
+
 // Badge label for a stored mission-log entry: new entries carry `label`;
 // entries written before the verdict words were removed carry only `level`.
 function assessmentLabelForLog(assessment) {
@@ -1237,8 +1506,10 @@ function assessmentLabelForLog(assessment) {
 }
 
 // --- Freezing level (icing aloft) ---
-// Open-Meteo `freezing_level_height` is the 0°C isotherm altitude in METERS above
-// sea level. Returns an advisory (amber) when that level sits within the flight
+// `freezingLevelM` is the 0°C isotherm altitude in METERS above sea level — the
+// app's forecast commit converts Open-Meteo's value to metres first (the API
+// answers in feet for this app's request; see normalizeOpenMeteoLengths).
+// Returns an advisory (amber) when that level sits within the flight
 // envelope — from launch elevation up to launch + maxAltAGL — else null. Icing aloft
 // is a pilot-judgement CAUTION, never an automatic NO-GO.
 function freezingLevelRisk(freezingLevelM, launchElevFt, maxAltAGL) {
@@ -1266,7 +1537,10 @@ function metarCeilingFt(clouds) {
   for (const c of clouds) {
     if (!c) continue;
     const cover = String(c.cover || '').toUpperCase();
-    if (cover === 'BKN' || cover === 'OVC' || cover === 'OVX') {
+    // 'VV' = vertical visibility into an obscured sky (NWS api.weather.gov
+    // amount code; aviationweather.gov uses 'OVX') — a ceiling per FAA rules.
+    if (cover === 'BKN' || cover === 'OVC' || cover === 'OVX' || cover === 'VV') {
+      if (c.base == null || c.base === '') continue; // unknown base is not 0 ft
       const base = Number(c.base);
       if (Number.isFinite(base) && (ceil === null || base < ceil)) ceil = base;
     }
@@ -1275,12 +1549,16 @@ function metarCeilingFt(clouds) {
 }
 
 // Aviation flight category from ceiling (ft AGL; null = unlimited) and visibility
-// (statute miles; null = unrestricted). Matches the FAA/AWC thresholds. Returns one
-// of 'VFR' | 'MVFR' | 'IFR' | 'LIFR'.
-function flightCategory(ceilingFt, visSm) {
-  const ceil = (ceilingFt == null) ? Infinity : ceilingFt;
-  const vis = (visSm == null) ? 99 : visSm;
+// (statute miles; null = NOT REPORTED). Matches the FAA/AWC thresholds. Returns one
+// of 'VFR' | 'MVFR' | 'IFR' | 'LIFR', or null when a missing element (visibility
+// not reported, or `ceilingUnknown` — the station reported no sky condition)
+// could still lower the category. Only LIFR (already the worst) is provable
+// from one element; never VFR from a missing one.
+function flightCategory(ceilingFt, visSm, ceilingUnknown) {
+  const ceil = (ceilingUnknown || ceilingFt == null) ? Infinity : ceilingFt;
+  const vis = (visSm == null) ? Infinity : visSm;
   if (ceil < 500 || vis < 1) return 'LIFR';
+  if (visSm == null || ceilingUnknown) return null;
   if (ceil < 1000 || vis < 3) return 'IFR';
   if (ceil <= 3000 || vis <= 5) return 'MVFR';
   return 'VFR';
@@ -1340,6 +1618,9 @@ function combineProhibitedAreas(sua, prohibited) {
     features: out,
     unknown: !usable(sua) || !usable(prohibited),
     cached: [sua, prohibited].some(l => usable(l) && l._cachedAt != null),
+    // A layer cut off at the server record limit (`_truncated`) is
+    // incomplete: an empty merge is then not proof of absence either.
+    truncated: [sua, prohibited].some(l => usable(l) && !!l._truncated),
   };
 }
 
@@ -1533,6 +1814,53 @@ function openMeteoTimeToIso(t, utcOffsetSeconds) {
   if (!Number.isFinite(utcOffsetSeconds)) return t;
   const ms = Date.parse(t + (t.length === 16 ? ':00Z' : 'Z'));
   return Number.isFinite(ms) ? new Date(ms - utcOffsetSeconds * 1000).toISOString() : t;
+}
+
+// Open-Meteo reports lengths in the unit system the REQUEST selects and names
+// the unit in `current_units` / `hourly_units`. The area forecast is requested
+// with precipitation_unit=inch, and with that `visibility` and
+// `freezing_level_height` come back in FEET, not metres (verified live
+// 2026-11-18: 1968.5 ft / 6200.8 ft where the metric request gave 600 m /
+// 1890 m). Every consumer reads them as metres, so the freezing level showed
+// 3.28× too high (20,344 ft over a 6,956 ft area in heavy snow — the "within
+// flight envelope" advisory could never fire) and visibility 3.28× too far
+// (0.6 mi shown for 0.19 mi; a true 1 mi read as 3.3 mi, past the 3 SM limit).
+const OPEN_METEO_LENGTH_FIELDS = ['visibility', 'freezing_level_height'];
+
+// One value → metres. No unit given = the API's default (metres). A unit that
+// is neither metres nor feet is unknown: null, never guessed.
+function openMeteoLengthToMeters(value, unit) {
+  if (value == null) return null;
+  const v = Number(value);
+  if (!Number.isFinite(v)) return null;
+  const u = unit == null ? 'm' : String(unit).trim().toLowerCase();
+  if (u === 'm' || u === 'meter' || u === 'meters' || u === 'metre' || u === 'metres') return v;
+  if (u === 'ft' || u === 'foot' || u === 'feet') return v * 0.3048;
+  return null;
+}
+
+// A copy of an Open-Meteo forecast body with those fields in METRES, in both
+// `current` and `hourly`, and the unit blocks saying so (a second pass is a
+// no-op). The input is not modified: the raw body is what gets cached, and a
+// cached copy is normalized again when it is read.
+function normalizeOpenMeteoLengths(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return json;
+  const out = Object.assign({}, json);
+  [['current', 'current_units'], ['hourly', 'hourly_units']].forEach(([blk, ublk]) => {
+    const b = json[blk];
+    if (!b || typeof b !== 'object') return;
+    const units = (json[ublk] && typeof json[ublk] === 'object') ? json[ublk] : {};
+    const nb = Object.assign({}, b), nu = Object.assign({}, units);
+    OPEN_METEO_LENGTH_FIELDS.forEach(f => {
+      if (!(f in b)) return;
+      const u = units[f];
+      nb[f] = Array.isArray(b[f]) ? b[f].map(v => openMeteoLengthToMeters(v, u)) : openMeteoLengthToMeters(b[f], u);
+      nu[f] = 'm';
+    });
+    out[blk] = nb;
+    out[ublk] = nu;
+  });
+  return out;
 }
 
 // Area (km²) of a Leaflet-style polygon: an array of rings (outer first, then
@@ -1978,6 +2306,10 @@ function assessTerrainTurbulence(elevationsFt, gridSize, rangeFt, windDirDeg, wi
     if (aspectDeg !== undefined) {
       let angleDiff = Math.abs(windDirDeg - aspectDeg);
       if (angleDiff > 180) angleDiff = 360 - angleDiff;
+      // Aspect is an axis for this purpose: wind FROM the facing direction
+      // (up the windward face, 0°) and wind FROM behind (over the crest, down
+      // this lee slope, 180°) are both cross-ridge. Fold into [0, 90].
+      angleDiff = Math.min(angleDiff, 180 - angleDiff);
       if (angleDiff < 45) {
         riskScore += 3;
         factors.push('Wind perpendicular to ridge — lee-side turbulence/rotor likely');
@@ -2008,6 +2340,12 @@ function assessTerrainTurbulence(elevationsFt, gridSize, rangeFt, windDirDeg, wi
   return { risk, factors, level };
 }
 
+// A usable coordinate number. Global isFinite(null) / isFinite('') are TRUE
+// (they coerce to 0), which put unlocated features on Null Island (0, 0).
+function _isCoordNum(v) {
+  return v != null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v));
+}
+
 // --- GPS Terrain Masking ---
 
 function analyzeGPSMasking(centerElevFt, elevPoints, gridSize, flightAltAGL, observer) {
@@ -2024,13 +2362,13 @@ function analyzeGPSMasking(centerElevFt, elevPoints, gridSize, flightAltAGL, obs
   // angle needs rise and run in the SAME unit — a count of grid cells is not a
   // distance. The observer is the sample nearest `observer` (the launch
   // point), else nearest the samples' bbox centre.
-  const pts = elevPoints.map(p => (p && isFinite(p.lat) && isFinite(p.lng)) ? p : null);
+  const pts = elevPoints.map(p => (p && _isCoordNum(p.lat) && _isCoordNum(p.lng)) ? p : null);
   const usable = pts.filter(Boolean);
   if (!usable.length) {
     return { maskedDirections: [], skyVisibilityPct: 100, description: 'No terrain geometry — assuming clear sky view' };
   }
   let oLat, oLng;
-  if (observer && isFinite(observer.lat) && isFinite(observer.lng)) { oLat = observer.lat; oLng = observer.lng; }
+  if (observer && _isCoordNum(observer.lat) && _isCoordNum(observer.lng)) { oLat = observer.lat; oLng = observer.lng; }
   else {
     const lats = usable.map(p => p.lat), lngs = usable.map(p => p.lng);
     oLat = (Math.min(...lats) + Math.max(...lats)) / 2;
@@ -2286,8 +2624,28 @@ function segmentsIntersect(p1, p2, p3, p4) {
          ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
 }
 
+// Closed-segment test: crossing, touching (an endpoint on the other segment)
+// and collinear overlap all count. Points are [lat, lng].
+function _segmentsTouchOrCross(p1, p2, p3, p4) {
+  const o = (a, b, c) => {
+    const v = (b[1] - a[1]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[1] - a[1]);
+    const eps = 1e-12 * (Math.abs(b[0] - a[0]) + Math.abs(b[1] - a[1]) + Math.abs(c[0] - a[0]) + Math.abs(c[1] - a[1]) + 1);
+    return Math.abs(v) <= eps ? 0 : (v > 0 ? 1 : -1);
+  };
+  const onSeg = (a, b, c) => Math.min(a[0], b[0]) <= c[0] && c[0] <= Math.max(a[0], b[0]) &&
+                             Math.min(a[1], b[1]) <= c[1] && c[1] <= Math.max(a[1], b[1]);
+  const d1 = o(p3, p4, p1), d2 = o(p3, p4, p2), d3 = o(p1, p2, p3), d4 = o(p1, p2, p4);
+  if (d1 * d2 < 0 && d3 * d4 < 0) return true;
+  return (d1 === 0 && onSeg(p3, p4, p1)) || (d2 === 0 && onSeg(p3, p4, p2)) ||
+         (d3 === 0 && onSeg(p1, p2, p3)) || (d4 === 0 && onSeg(p1, p2, p4));
+}
+
 // True if two rings overlap: bbox prefilter, then vertex-containment (both
-// directions, catches full containment), then edge crossing (partial overlap).
+// directions, catches full containment), then edge contact. Contact includes
+// touching and collinear edges: a polygon drawn inside a TFR along its border
+// has every vertex ON the boundary (pointInPolygon is ambiguous there) and no
+// strictly crossing edge, and was reported as not intersecting. Touching
+// rings therefore count as intersecting — the conservative call for airspace.
 function polygonsIntersect(a, b) {
   if (!a || !b || a.length < 3 || b.length < 3) return false;
   if (!bboxesOverlap(polygonBBox(a), polygonBBox(b))) return false;
@@ -2297,7 +2655,7 @@ function polygonsIntersect(a, b) {
     const a1 = a[i], a2 = a[(i + 1) % a.length];
     for (let j = 0; j < b.length; j++) {
       const b1 = b[j], b2 = b[(j + 1) % b.length];
-      if (segmentsIntersect(a1, a2, b1, b2)) return true;
+      if (_segmentsTouchOrCross(a1, a2, b1, b2)) return true;
     }
   }
   return false;
@@ -2438,6 +2796,14 @@ function smaAgencyInfo(code) {
 
 function smaIsPublic(code) { return smaAgencyInfo(code).isPublic; }
 
+// An entry is either one ring ([[lat,lng], …]) or one polygon WITH holes
+// ([outerRing, hole, …]); a polygon is tested even-odd so a hole (e.g. a
+// private inholding in a National Forest) is outside it.
+function _ringOrPolyContains(lat, lng, entry) {
+  if (!entry || !entry.length) return false;
+  return Array.isArray(entry[0] && entry[0][0]) ? pointInRings(lat, lng, entry) : pointInPolygon(lat, lng, entry);
+}
+
 // What fraction of an operating area falls on non-public land.
 // aoiRing: closed ring of [lat,lng]; publicRings: flat array of public-land rings
 // ([lat,lng] each). Lays an n×n lattice over the AOI bbox, keeps the points inside
@@ -2460,7 +2826,7 @@ function classifyAreaPublicPrivate(aoiRing, publicRings, n) {
       res.sampled++;
       let isPublic = false;
       for (const ring of (publicRings || [])) {
-        if (pointInPolygon(lat, lng, ring)) { isPublic = true; break; }
+        if (_ringOrPolyContains(lat, lng, ring)) { isPublic = true; break; }
       }
       if (!isPublic) res.privateCount++;
     }
@@ -2477,7 +2843,7 @@ function cellCoverageAt(lat, lng, carriers) {
   ['att', 'tmobile', 'verizon'].forEach(k => {
     const rings = carriers[k];
     if (rings && rings.length) {
-      for (const ring of rings) { if (pointInPolygon(lat, lng, ring)) { out[k] = true; break; } }
+      for (const ring of rings) { if (_ringOrPolyContains(lat, lng, ring)) { out[k] = true; break; } }
     }
     if (out[k]) out.count++;
   });
@@ -2679,6 +3045,14 @@ function _extractDetailPolygons(not) {
   return polys;
 }
 
+function _tfrAltValue(v) {
+  if (v == null) return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : s.toUpperCase();
+}
+
 // Normalize a parsed FAA "XNOTAM-Update" detail document (altitudes + times).
 function normalizeTfrDetailDoc(doc) {
   const errors = [], tfrs = [];
@@ -2698,8 +3072,10 @@ function normalizeTfrDetailDoc(doc) {
         type: _tagText(not, 'codeType') || '',
         artcc: _tagText(not, 'codeFacility') || '',
         state: _tagText(not, 'txtNameUSState') || '',
-        lowerAlt: lower != null ? Number(lower) : null,
-        upperAlt: upper != null ? Number(upper) : null,
+        // Empty tag → unknown (not 0 ft); a word such as "UNL" stays as written
+        // (Number('UNL') is NaN and printed "NaN").
+        lowerAlt: _tfrAltValue(lower),
+        upperAlt: _tfrAltValue(upper),
         altUom: uom || null,
         effectiveStart: normalizeFaaDate(_tagText(not, 'dateEffective')),
         effectiveEnd: normalizeFaaDate(_tagText(not, 'dateExpire')),
@@ -3148,8 +3524,10 @@ function expandNotamText(body) {
 function toDmsDisplay(lat, lng) {
   const d = (v, pos, neg, deg) => {
     const hemi = v < 0 ? neg : pos; v = Math.abs(v);
-    const D = Math.floor(v), mF = (v - D) * 60; let M = Math.floor(mF), S = Math.round((mF - M) * 60);
-    if (S === 60) { S = 0; M += 1; }
+    // Round once, in whole seconds, so 59.99" carries into minutes AND degrees
+    // (38.9999 used to print 38°60'00").
+    const tot = Math.round(v * 3600);
+    const D = Math.floor(tot / 3600), M = Math.floor((tot % 3600) / 60), S = tot % 60;
     return `${String(D).padStart(deg, '0')}°${String(M).padStart(2, '0')}'${String(S).padStart(2, '0')}"${hemi}`;
   };
   return `${d(lat, 'N', 'S', 2)} ${d(lng, 'E', 'W', 3)}`;
@@ -3370,14 +3748,14 @@ function _kmlCoord(lng, lat, alt) {
 
 // Ring of [lat,lng] pairs -> "lng,lat,0 ..." (auto-closed).
 function kmlRingFromLatLng(ring) {
-  const pts = (ring || []).filter(p => p && isFinite(p[0]) && isFinite(p[1])).map(p => _kmlCoord(p[1], p[0]));
+  const pts = (ring || []).filter(p => p && _isCoordNum(p[0]) && _isCoordNum(p[1])).map(p => _kmlCoord(p[1], p[0]));
   if (pts.length && pts[0] !== pts[pts.length - 1]) pts.push(pts[0]);
   return pts.join(' ');
 }
 
 // Ring of GeoJSON [lng,lat] pairs -> "lng,lat,0 ..." (auto-closed).
 function kmlRingFromGeoJson(ring) {
-  const pts = (ring || []).filter(p => p && isFinite(p[0]) && isFinite(p[1])).map(p => _kmlCoord(p[0], p[1]));
+  const pts = (ring || []).filter(p => p && _isCoordNum(p[0]) && _isCoordNum(p[1])).map(p => _kmlCoord(p[0], p[1]));
   if (pts.length && pts[0] !== pts[pts.length - 1]) pts.push(pts[0]);
   return pts.join(' ');
 }
@@ -3399,14 +3777,14 @@ function kmlPolygonPlacemark(o) {
 }
 
 function kmlPointPlacemark(o) {
-  if (!isFinite(o.lat) || !isFinite(o.lng)) return '';
+  if (!_isCoordNum(o.lat) || !_isCoordNum(o.lng)) return '';
   return _kmlHead(o.name, o.styleUrl, o.description, o.timestamp) +
     `<Point><coordinates>${_kmlCoord(o.lng, o.lat)}</coordinates></Point></Placemark>`;
 }
 
 // coords: array of [lat,lng] pairs.
 function kmlLinePlacemark(o) {
-  const pts = (o.coords || []).filter(p => p && isFinite(p[0]) && isFinite(p[1])).map(p => _kmlCoord(p[1], p[0]));
+  const pts = (o.coords || []).filter(p => p && _isCoordNum(p[0]) && _isCoordNum(p[1])).map(p => _kmlCoord(p[1], p[0]));
   if (pts.length < 2) return '';
   return _kmlHead(o.name, o.styleUrl, o.description, o.timestamp) +
     `<LineString><tessellate>1</tessellate><coordinates>${pts.join(' ')}</coordinates></LineString></Placemark>`;
@@ -3449,9 +3827,22 @@ const KML_STYLE_DEFS = {
   observer:  { color: 'ff5ec522', width: 2, icon: 'placemark_circle.png' }, // green — viewshed observer
   viewshed:  { color: 'ff5ec522', fill: '305ec522', width: 2 }, // green — viewshed visibility polygon (matches observer)
   trail:     { color: 'ffb672f4', width: 2 },                   // pink — OSM named trails
+  responseRoad:   { color: 'ffeed322', width: 4, icon: 'placemark_circle.png' }, // cyan — response route on road (+ road-end point)
+  responseForest: { color: 'ff0b9ef5', width: 4 },              // amber — response route on forest / unpaved road
+  responseHike:   { color: 'fff979e8', width: 3 },              // magenta — hike-in leg
   generic:   { color: 'ffffffff', fill: '20ffffff', width: 2 }, // white — fallback
   sunArrow:  { color: 'ff00ccff', width: 3 },                   // gold — sun
   windArrow: { color: 'ffd4b606', width: 3 },                   // cyan — wind
+  // Extra layers from offline OSM data packs
+  pole:          { color: 'ff47e0fd', width: 2, icon: 'placemark_circle.png' }, // yellow (#fde047) — utility poles
+  substation:    { color: 'ff3c92fb', width: 2, icon: 'electronics.png' },      // orange (#fb923c) — substations & power plants
+  aviationSport: { color: 'fff8bd38', width: 2, icon: 'airports.png' },         // sky (#38bdf8) — airstrips / paragliding / RC
+  station:       { color: 'ff7171f8', width: 2, icon: 'firedept.png' },         // coral (#f87171) — fire / police / SAR stations
+  sensitive:     { color: 'fffc84c0', fill: '30fc84c0', width: 2, icon: 'caution.png' }, // purple (#c084fc) — Part 107 sensitive sites
+  barrier:       { color: 'ff15ccfa', width: 2, icon: 'caution.png' },          // yellow (#facc15) — road gates / fords / passes
+  staging:       { color: 'ff80de4a', width: 2, icon: 'campground.png' },       // green (#4ade80) — trailheads / camps / parking
+  railway:       { color: 'ffb8a394', width: 2 },                               // slate (#94a3b8) — railways
+  landmark:      { color: 'ffbfd42d', width: 2, icon: 'mountains.png' },        // teal (#2dd4bf) — peaks & landmarks
 };
 
 function kmlStyles() {
@@ -3510,6 +3901,19 @@ function _bearingPlacemark(name, centerLat, centerLng, bearingDeg, lengthM, styl
     bearingLineGeometry(centerLat, centerLng, bearingDeg, lengthM) + `</Placemark>`;
 }
 
+// Hour label for an arrow. Hourly times are ISO UTC instants: label them in
+// the mission zone (opts.timeZone, with its abbreviation) when given, else as
+// UTC with a 'Z' — a bare "17:00" read as local time is 7 h off in PDT.
+function _arrowHourLabel(t, timeZone) {
+  const d = new Date(t);
+  if (isNaN(d.getTime())) return String(t).slice(11, 16);
+  if (timeZone) {
+    try {
+      return new Intl.DateTimeFormat('en-US', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short' }).format(d);
+    } catch (_) { /* unknown zone: fall through to UTC */ }
+  }
+  return d.toISOString().slice(11, 16) + 'Z';
+}
 // Sun arrows for each timestamp where the sun is above the horizon. Arrow points
 // TOWARD the sun (azimuth). `opts.calcSunPosition` overridable for tests.
 function sunArrowsKml(lat, lng, times, centerLat, centerLng, opts) {
@@ -3525,7 +3929,7 @@ function sunArrowsKml(lat, lng, times, centerLat, centerLng, opts) {
     const sp = calc(lat, lng, d);
     if (!sp || !(sp.elevation > 0)) continue; // sun down — skip
     const az = Math.round(sp.azimuth), el = Math.round(sp.elevation);
-    const hhmm = String(t).slice(11, 16);
+    const hhmm = _arrowHourLabel(t, opts.timeZone);
     const name = `Sun ${hhmm} — AZ ${az}° EL ${el}°`;
     const desc = `Sun position at ${t}\nAzimuth: ${az}° (true) — line points toward the sun\nElevation: ${el}° above horizon`;
     inner += _bearingPlacemark(name, centerLat, centerLng, sp.azimuth, lengthM, 'sunArrow', desc, t);
@@ -3550,7 +3954,7 @@ function windArrowsKml(times, dir, speed, gust, centerLat, centerLng, opts) {
     const toward = (from + 180) % 360;
     const frac = spd != null ? Math.min(spd, speedMax) / speedMax : 0.5;
     const len = lengthM * (0.4 + 0.6 * frac);
-    const hhmm = String(t).slice(11, 16);
+    const hhmm = _arrowHourLabel(t, opts.timeZone);
     const name = `Wind ${hhmm} — FROM ${Math.round(from)}°` + (spd != null ? ` ${Math.round(spd)} mph` : '');
     const desc = `Wind at ${t}\nFROM ${Math.round(from)}° (true)\nSpeed: ${spd != null ? Math.round(spd) + ' mph' : '--'}` +
       (g != null ? `\nGust: ${Math.round(g)} mph` : '') + `\nLine points downwind (direction of drift).`;
@@ -3597,7 +4001,7 @@ function geojsonFolderFeature(id, title) {
 
 // o: { name, description, lat, lng, styleId }
 function geojsonMarkerFeature(id, folderId, o) {
-  if (!isFinite(o.lat) || !isFinite(o.lng)) return null;
+  if (!_isCoordNum(o.lat) || !_isCoordNum(o.lng)) return null;
   const props = Object.assign({ title: o.name, class: 'Marker' }, caltopoStyleProps(o.styleId));
   if (o.description) props.description = o.description;
   if (folderId) props.folderId = folderId;
@@ -3615,14 +4019,14 @@ function geojsonShapeFeature(id, folderId, o) {
 
 // coords: array of [lat,lng] -> GeoJSON LineString ([lng,lat]).
 function geojsonLineGeometry(coords) {
-  const pts = (coords || []).filter(p => p && isFinite(p[0]) && isFinite(p[1])).map(p => [+p[1], +p[0]]);
+  const pts = (coords || []).filter(p => p && _isCoordNum(p[0]) && _isCoordNum(p[1])).map(p => [+p[1], +p[0]]);
   return { type: 'LineString', coordinates: pts };
 }
 
 // rings: array of [lat,lng] rings (rings[0] outer) -> GeoJSON Polygon (auto-closed, [lng,lat]).
 function geojsonPolygonGeometry(rings) {
   const out = (rings || []).map(ring => {
-    const c = (ring || []).filter(p => p && isFinite(p[0]) && isFinite(p[1])).map(p => [+p[1], +p[0]]);
+    const c = (ring || []).filter(p => p && _isCoordNum(p[0]) && _isCoordNum(p[1])).map(p => [+p[1], +p[0]]);
     if (c.length && (c[0][0] !== c[c.length - 1][0] || c[0][1] !== c[c.length - 1][1])) c.push(c[0]);
     return c;
   }).filter(r => r.length >= 4);
@@ -3702,6 +4106,15 @@ function buildSectionMetaLine(meta, nowMs, tz) {
     // still cached, never "Not loaded" and never a fresh "Updated".
     return { state: 'cached', tone: 'cached', text: 'Cached (age unknown)', ageText: '', title: meta.error || '', canUpdate: true };
   }
+  if (upd != null && status === 'partial') {
+    // A rollup with a sub-source that has not reported is not a complete
+    // live check: amber, never the green "Updated".
+    const age = relAge(upd, nowMs);
+    const ageText = age ? '(' + age + ' ago)' : '';
+    const text = 'Incomplete — updated ' + formatStamp(upd, nowMs, tz) + (ageText ? ' ' + ageText : '') + '; some sources not loaded';
+    return { state: 'partial', tone: 'cached', text, ageText,
+      title: meta.missing && meta.missing.length ? 'Not loaded: ' + meta.missing.join(', ') : '', canUpdate: true };
+  }
   if (upd != null) {
     const age = relAge(upd, nowMs);
     const ageText = age ? '(' + age + ' ago)' : '';
@@ -3721,7 +4134,7 @@ function rollupSources(sources, nowMs) {
   let anyError = false, anyCached = false, allLive = true;
   let oldestUpdated = null, oldestCached = null, latestError = null, errMsg = null;
   let cachedLabel, cachedNote = null;
-  const detail = [];
+  const detail = [], missing = [];
   for (const name of names) {
     const s = sources[name] || {};
     const st = s.status || 'never';
@@ -3729,6 +4142,10 @@ function rollupSources(sources, nowMs) {
       anyError = true; allLive = false;
       if (s.errorAt != null && (latestError == null || s.errorAt > latestError)) latestError = s.errorAt;
       errMsg = errMsg || s.error;
+      // A failed refresh that kept this piece's earlier data: that data's
+      // time is what "showing … data" must name (oldest piece wins).
+      if (s.updatedAt != null && (oldestUpdated == null || s.updatedAt < oldestUpdated)) oldestUpdated = s.updatedAt;
+      if (s.cachedAt != null && (oldestCached == null || s.cachedAt < oldestCached)) oldestCached = s.cachedAt;
     } else if (st === 'cached') {
       anyCached = true; allLive = false;
       if (s.cachedAt != null && (oldestCached == null || s.cachedAt < oldestCached)) {
@@ -3740,6 +4157,7 @@ function rollupSources(sources, nowMs) {
       if (s.updatedAt != null && (oldestUpdated == null || s.updatedAt < oldestUpdated)) oldestUpdated = s.updatedAt;
     } else {
       allLive = false;
+      missing.push(name);
     }
     detail.push(name + ' ' + st);
   }
@@ -3747,8 +4165,10 @@ function rollupSources(sources, nowMs) {
   if (anyError) status = 'error';
   else if (anyCached) status = 'cached';
   else if (allLive) status = 'live';
+  else if (oldestUpdated != null) status = 'partial'; // some live, some never reported
   return {
     status,
+    missing,
     updatedAt: oldestUpdated,
     cachedAt: oldestCached,
     cachedLabel: status === 'cached' ? cachedLabel : undefined,
@@ -4034,9 +4454,9 @@ function build3dStyle(opts) {
     });
   });
   // Live weather radar (current frame only) drapes above imagery, below the
-  // analysis rasters and vectors. RainViewer tiles are native z7.
+  // analysis rasters and vectors.
   if (o.radarUrl) {
-    sources.radar = _raster3dSource(o.radarUrl, 7);
+    sources.radar = _raster3dSource(o.radarUrl, o.radarMaxZoom || 7); // RainViewer z7, NWS z9
     layers.push({ id: 'radar', type: 'raster', source: 'radar', paint: { 'raster-opacity': 0.5 } });
   }
   // Vector overlay groups (Phase 2) draw on top of every raster. Less-important
@@ -4680,10 +5100,12 @@ function utmToLatLng(zone, band, easting, northing) {
 function parseAngleFlexible(str) {
   let s = String(str == null ? '' : str).trim();
   if (!s) return null;
-  let hemi = 0;
+  let hemi = 0, axis = null;
   const first = s[0].toUpperCase(), last = s[s.length - 1].toUpperCase();
+  const letter = 'NSEW'.indexOf(last) >= 0 ? last : ('NSEW'.indexOf(first) >= 0 ? first : null);
   if ('NSEW'.indexOf(last) >= 0) { hemi = (last === 'S' || last === 'W') ? -1 : 1; s = s.slice(0, -1); }
   else if ('NSEW'.indexOf(first) >= 0) { hemi = (first === 'S' || first === 'W') ? -1 : 1; s = s.slice(1); }
+  if (letter) axis = (letter === 'N' || letter === 'S') ? 'lat' : 'lng';
   s = s.trim();
   let neg = false;
   if (s[0] === '-') { neg = true; s = s.slice(1); }
@@ -4701,7 +5123,7 @@ function parseAngleFlexible(str) {
   let value = d + m / 60 + sec / 3600;
   if (neg) value = -value;
   if (hemi) value = Math.abs(value) * hemi;
-  return { value, parts: toks.length };
+  return axis ? { value, parts: toks.length, axis } : { value, parts: toks.length };
 }
 
 // Full "Enter Coordinates" input: a coordinate in any supported format,
@@ -4721,9 +5143,12 @@ function parseCoordinateInput(raw) {
   // separate DDM/DMS components inside each half).
   const segs = s.split(',').map(x => x.trim()).filter(Boolean);
   if (segs.length < 2 || segs.length > 3) return null;
-  const latA = parseAngleFlexible(segs[0]);
-  const lngA = parseAngleFlexible(segs[1]);
+  let latA = parseAngleFlexible(segs[0]);
+  let lngA = parseAngleFlexible(segs[1]);
   if (!latA || !lngA) return null;
+  // Hemisphere letters name the AXIS: "74.0° W, 40.7° N" is lng-first.
+  if (latA.axis && latA.axis === lngA.axis) return null; // "38 N, 120 N": contradictory
+  if (latA.axis === 'lng' || lngA.axis === 'lat') { const t = latA; latA = lngA; lngA = t; }
   if (Math.abs(latA.value) > 90 || Math.abs(lngA.value) > 180) return null;
   let radiusM = null;
   if (segs.length === 3) {
@@ -5229,7 +5654,10 @@ function parcelChipState(st) {
     text = `Parcels: ${cfg.label || 'CA statewide (DWR/LightBox)'} · ${cfg.refresh || 'quarterly'} · APN+address only`;
     tone = 'ok';
   }
-  if (st.count === 0) text = `Parcels: ${cfg.label || 'source'} · 0 parcels in view`;
+  // Zero parcels must not hide that the county source failed (fallback in use).
+  if (st.count === 0) text = (cfg.tier !== 1 && st.failedTier1)
+    ? `⚠ County source unavailable — ${cfg.label || 'CA statewide (DWR/LightBox)'} · 0 parcels in view`
+    : `Parcels: ${cfg.label || 'source'} · 0 parcels in view`;
   if (st.truncated) {
     text += ` · first ${st.count} only — zoom in`;
     if (tone === 'ok') tone = 'warn';
@@ -5240,42 +5668,19 @@ function parcelChipState(st) {
 // ============================================================
 // UTILITY WIRE SOURCES (California) — authoritative circuit GIS
 // ============================================================
-// California supplement to the OSM wire layers. PG&E's GRIP/ICA portal
-// publishes real primary-distribution feeder geometry (the rural pole lines
-// OSM rarely has) and the CEC maintains a fresher, richer CA transmission
-// layer than the retired HIFLD program. Both are CORS-open ArcGIS services
-// queried DIRECT (no key, no proxy) — verified live 2026-07-23.
+// California supplement to the OSM wire layers. The CEC maintains a fresher,
+// richer CA transmission layer than the retired HIFLD program. Queried DIRECT
+// as a CORS-open ArcGIS service (no key, no proxy) — verified live 2026-07-23.
 //
 // Coverage gating: each source carries an approximate coverage bbox; an op
 // area intersecting none of them (outside California) simply gets no utility
 // layers and the OSM Overpass fetch — which always runs everywhere — remains
-// the sole wire source, exactly as before this feature. The bboxes are gates,
-// not truth: PG&E's rectangle includes non-PG&E territory (Tahoe basin =
-// Liberty Utilities, Roseville = municipal) where the query just returns
-// nothing — OSM is the only wire source there too.
+// the sole wire source, exactly as before this feature.
 //
-// Known limits (surfaced in every popup): GRIP feeders have NO overhead-vs-
-// underground flag and NO secondary/service drops; CEC is transmission only.
-// Absence of utility lines must never be read as absence of wires.
+// Known limits: CEC is transmission only (no primary distribution or service
+// drops). Absence of utility lines must never be read as absence of wires.
 
 const UTILITY_WIRE_SOURCES = [
-  {
-    id: 'pge-grip-feeders', category: 'utility_distribution', label: 'PG&E Distribution (GRIP)',
-    url: 'https://services2.arcgis.com/mJaJSax0KPHoCNB6/ArcGIS/rest/services/DRPComplianceRelProd/FeatureServer/2',
-    maxRecordCount: 2000,
-    // PG&E service territory, approximate (northern/central CA)
-    bbox: { west: -124.6, south: 34.4, east: -117.6, north: 41.6 },
-    fields: {
-      featureId: 'FeederID', name: 'Feeder_Name', voltageKv: 'Nominal_Voltage',
-      substation: 'Substation', division: 'Division',
-    },
-    // Feeders carry 10k+ vertex geometries; ~3 m server-side simplification is
-    // invisible at hazard-display scale and cuts payloads dramatically.
-    simplifyDeg: 0.00003,
-    attribution: 'PG&E GRIP / ICA public data portal',
-    caveat: 'Primary distribution only — no overhead/underground distinction, service drops not included',
-    verified: '2026-07-23', verifiedLevel: 'schema_confirmed',
-  },
   {
     id: 'cec-transmission', category: 'utility_transmission', label: 'CA Transmission (CEC)',
     url: 'https://services3.arcgis.com/bWPjFyq029ChCGur/arcgis/rest/services/Transmission_Line/FeatureServer/2',
@@ -5423,12 +5828,1906 @@ function geojsonLineLatLngs(geometry) {
   return null;
 }
 
+// ============================================================
+// RESPONSE TIME ESTIMATE — pure helpers
+// ============================================================
+// How long it takes to reach each observer: equipment loading + road drive +
+// forest/OHV-road drive + chain-control delay + hike-in. A logistics estimate
+// only: it never feeds assessRisk / the advisories banner.
+//
+// Route geometry and per-edge surface come from Valhalla (/route +
+// /trace_attributes); the road is cut into SEGMENTS of one KIND:
+//   highway — motorway/trunk/primary/secondary (plowed, chain-controlled)
+//   local   — every other paved road
+//   forest  — unpaved, or a track
+// The kind comes from the routing engine's surface + road class ONLY. MVUM
+// membership never changes it (it only adds access flags), so a failed MVUM
+// fetch cannot make the estimate faster and a paved Forest Service road is
+// not slowed.
+
+const RESPONSE_KM_PER_MI = 1.609344;
+const RESPONSE_MAX_DESTS = 6;            // observers routed per run (1 request/s policy)
+const RESPONSE_AT_ROAD_M = 100;          // observer this close to the road end: no hike leg
+const RESPONSE_HAZARD_ON_ROUTE_M = 300;  // Caltrans point this close to the route is ON it
+const RESPONSE_HAZARD_NEAR_KM = 15;      // same highway + this close: "may apply"
+const RESPONSE_RAIN_MIN_MM_H = 0.2;
+const RESPONSE_SNOWFALL_MIN_CM_H = 0.1;
+const RESPONSE_SNOW_DEPTH_MIN_M = 0.05;
+const RESPONSE_ASCENT_MIN_PER_1000FT = 30;
+const RESPONSE_WX_STEP_KM = 10;          // route-weather sample spacing
+const RESPONSE_WX_MAX_POINTS = 12;       // per route
+const RESPONSE_WX_MAX_TOTAL = 30;        // per request, all routes together
+const RESPONSE_WX_MERGE_KM = 3;          // sample points closer than this share one forecast
+const RESPONSE_WX_HOURS = 48;
+const RESPONSE_ALERT_STEP_KM = 15;
+const RESPONSE_ALERT_MAX_POINTS = 8;
+const RESPONSE_FIX_FRESH_MS = 5 * 60 * 1000;         // a device fix this recent is used as-is
+const RESPONSE_CALTRANS_STALE_MS = 24 * 3600 * 1000; // newest "Last updated" older than this: feed may be stale
+const RESPONSE_MVUM_TOL_M = 40;
+const VALHALLA_BASE_URL = 'https://valhalla1.openstreetmap.de';
+const VALHALLA_MIN_INTERVAL_MS = 1100;   // FOSSGIS policy: at most 1 request per second
+
+const DEFAULT_RESPONSE_SETTINGS = {
+  loadMin: 30,          // equipment loading, minutes
+  rainPct: 25,          // rain: speed reduced by this percent
+  snowMaxMph: 15,       // snow: speed capped at this
+  chainDelayMin: 45,    // chain control on route: fixed delay
+  forestMph: 15,        // forest / OHV road speed
+  trailMph: 2,          // hiking on a trail
+  offTrailMph: 1,       // hiking off trail
+  driveAdjustPct: 0,    // calibration of the routing engine's road times
+  auto: true,           // estimate automatically when an area is drawn
+  consent: false,       // user agreed to send start + destinations to the router
+  base: null,           // { label, lat, lng } saved start, used when there is no device fix
+};
+const RESPONSE_SETTING_LIMITS = {
+  loadMin: [0, 480], rainPct: [0, 90], snowMaxMph: [1, 70], chainDelayMin: [0, 480],
+  forestMph: [1, 45], trailMph: [0.5, 6], offTrailMph: [0.25, 4], driveAdjustPct: [-50, 200],
+};
+
+// Clamp + default every setting. Anything unreadable falls back to the default.
+function normalizeResponseSettings(raw) {
+  const r = (raw && typeof raw === 'object') ? raw : {};
+  const out = {};
+  Object.keys(RESPONSE_SETTING_LIMITS).forEach(k => {
+    const lim = RESPONSE_SETTING_LIMITS[k];
+    const v = (r[k] === '' || r[k] == null) ? NaN : Number(r[k]);
+    out[k] = Number.isFinite(v) ? Math.min(lim[1], Math.max(lim[0], v)) : DEFAULT_RESPONSE_SETTINGS[k];
+  });
+  out.auto = r.auto == null ? DEFAULT_RESPONSE_SETTINGS.auto : !!r.auto;
+  out.consent = !!r.consent;
+  const b = r.base;
+  const num = v => (v == null || v === '') ? NaN : Number(v); // Number(null) is 0 = Null Island
+  const blat = b ? num(b.lat) : NaN, blng = b ? num(b.lng) : NaN;
+  out.base = (b && Number.isFinite(blat) && Number.isFinite(blng) && Math.abs(blat) <= 90 && Math.abs(blng) <= 180)
+    ? { label: String(b.label || '').trim() || 'Saved base', lat: blat, lng: blng } : null;
+  return out;
+}
+
+// --- Polyline geometry ([lat, lng] pairs) ---
+
+// Google encoded polyline, precision 6 (Valhalla's shape format).
+function decodePolyline6(str) {
+  const out = [];
+  if (typeof str !== 'string') return out;
+  let i = 0, lat = 0, lng = 0;
+  const next = () => {
+    let b, shift = 0, result = 0;
+    do {
+      if (i >= str.length) return null;
+      b = str.charCodeAt(i++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    return (result & 1) ? ~(result >> 1) : (result >> 1);
+  };
+  while (i < str.length) {
+    const dLat = next(); if (dLat === null) break;
+    const dLng = next(); if (dLng === null) break;
+    lat += dLat; lng += dLng;
+    out.push([lat / 1e6, lng / 1e6]);
+  }
+  return out;
+}
+
+// Cumulative distance (km) at every vertex; [0] for a single point, [] for none.
+function polylineCumKm(coords) {
+  const cum = [];
+  (coords || []).forEach((p, i) => {
+    cum.push(i === 0 ? 0 : cum[i - 1] + haversine(coords[i - 1][0], coords[i - 1][1], p[0], p[1]));
+  });
+  return cum;
+}
+
+function polylineLengthKm(coords) {
+  const cum = polylineCumKm(coords);
+  return cum.length ? cum[cum.length - 1] : 0;
+}
+
+// [lat, lng] at a distance along the line (clamped to its ends).
+function pointAtKm(coords, cum, km) {
+  if (!coords || !coords.length) return null;
+  cum = cum || polylineCumKm(coords);
+  if (km <= 0) return coords[0];
+  const total = cum[cum.length - 1];
+  if (km >= total) return coords[coords.length - 1];
+  let lo = 0, hi = cum.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (cum[mid] <= km) lo = mid; else hi = mid; }
+  const span = cum[hi] - cum[lo];
+  const t = span > 0 ? (km - cum[lo]) / span : 0;
+  return [coords[lo][0] + t * (coords[hi][0] - coords[lo][0]), coords[lo][1] + t * (coords[hi][1] - coords[lo][1])];
+}
+
+// Evenly spaced points along the line, always including both ends:
+// [{ lat, lng, alongKm }]. Spacing widens when maxPts would be exceeded.
+function samplePolyline(coords, stepKm, maxPts) {
+  if (!coords || !coords.length) return [];
+  const cum = polylineCumKm(coords);
+  const total = cum[cum.length - 1];
+  const mk = km => { const p = pointAtKm(coords, cum, km); return { lat: p[0], lng: p[1], alongKm: km }; };
+  maxPts = Math.max(2, maxPts || 2);
+  if (!(total > 0)) return [mk(0)];
+  const n = Math.max(2, Math.min(maxPts, Math.ceil(total / Math.max(0.01, stepKm || total)) + 1));
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(mk(total * i / (n - 1)));
+  return out;
+}
+
+// Closest point of the line to (lat, lng): { distM, alongKm, index }.
+function nearestOnPolyline(coords, lat, lng, cum) {
+  if (!coords || !coords.length) return null;
+  cum = cum || polylineCumKm(coords);
+  const kx = 111.32 * Math.cos(lat * Math.PI / 180), ky = 110.574;
+  const X = p => (p[1] - lng) * kx, Y = p => (p[0] - lat) * ky;
+  let best = { distM: Infinity, alongKm: 0, index: 0 };
+  if (coords.length === 1) return { distM: Math.hypot(X(coords[0]), Y(coords[0])) * 1000, alongKm: 0, index: 0 };
+  for (let i = 0; i + 1 < coords.length; i++) {
+    const ax = X(coords[i]), ay = Y(coords[i]), bx = X(coords[i + 1]), by = Y(coords[i + 1]);
+    const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    let t = l2 > 0 ? (-(ax * dx) - (ay * dy)) / l2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const d = Math.hypot(ax + t * dx, ay + t * dy);
+    if (d * 1000 < best.distM) best = { distM: d * 1000, alongKm: cum[i] + t * (cum[i + 1] - cum[i]), index: i };
+  }
+  return best;
+}
+
+function _respBearingDeg(a, b) {
+  const y = (b[1] - a[1]) * Math.cos((a[0] + b[0]) / 2 * Math.PI / 180), x = b[0] - a[0];
+  return ((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360;
+}
+
+// Fold several sample lists into one set of request points: a point within
+// mergeKm of an earlier one reuses it (routes to neighbouring observers share
+// most of their length). Returns { points:[{lat,lng}], maps:[[pointIndex…]…] }.
+// At maxTotal the nearest existing point is reused instead of adding one.
+function mergeSamplePoints(lists, mergeKm, maxTotal) {
+  const points = [], maps = [];
+  (lists || []).forEach(list => {
+    const map = [];
+    (list || []).forEach(s => {
+      let bi = -1, bd = Infinity;
+      points.forEach((p, i) => { const d = haversine(p.lat, p.lng, s.lat, s.lng); if (d < bd) { bd = d; bi = i; } });
+      if (bi >= 0 && (bd <= mergeKm || points.length >= maxTotal)) map.push(bi);
+      else { points.push({ lat: s.lat, lng: s.lng }); map.push(points.length - 1); }
+    });
+    maps.push(map);
+  });
+  return { points, maps };
+}
+
+// --- Valhalla adapters ---
+
+const VALHALLA_UNPAVED_SURFACES = ['compacted', 'dirt', 'gravel', 'path', 'impassable'];
+
+function classifyRoadKind(e) {
+  e = e || {};
+  const surface = String(e.surface || '').toLowerCase();
+  if (e.unpaved === true || String(e.use || '').toLowerCase() === 'track' || VALHALLA_UNPAVED_SURFACES.indexOf(surface) >= 0) return 'forest';
+  const rc = String(e.road_class || e.roadClass || '').toLowerCase();
+  if (rc === 'motorway' || rc === 'trunk' || rc === 'primary' || rc === 'secondary') return 'highway';
+  return 'local';
+}
+
+// Numbered-highway numbers named by a street-name list: "US 50", "CA 89",
+// "I 80", "Highway 180", "Route 50", "SR-49" → [50, 89, 80, 180, 49]. Forest
+// and county routes ("Forest Route 3", "County Road 12") do not match.
+function highwayNumbersFromNames(names) {
+  const out = [];
+  (Array.isArray(names) ? names : [names]).forEach(n => {
+    const m = String(n == null ? '' : n).trim().match(/^(?:I|US|CA|SR|State Route|State Highway|Highway|Hwy|Route|Interstate)[\s-]*(\d{1,3})\b/i);
+    if (m && out.indexOf(Number(m[1])) < 0) out.push(Number(m[1]));
+  });
+  return out;
+}
+
+// Order-independent key for the highway numbers in a name list ("50,89").
+function _hwyNumsKey(names) {
+  return highwayNumbersFromNames(names).sort((a, b) => a - b).join(',');
+}
+
+// A Valhalla error body ({ error_code, error }) → { code, message, noRoad, noRoute }.
+function valhallaError(json, status) {
+  const code = json && json.error_code != null ? Number(json.error_code) : null;
+  const text = (json && (json.error || json.status_message)) || '';
+  return {
+    code,
+    noRoad: code === 171,                          // no suitable edges near location
+    noRoute: code === 170 || code === 442,         // unreachable / no path found
+    message: text ? String(text) : ('routing HTTP ' + (status || 'error')),
+  };
+}
+
+// First leg of a /route answer → { shape, coords, km, sec, maneuvers[] }, or
+// null when the body is not a usable route.
+function valhallaRouteLeg(json) {
+  const trip = json && json.trip;
+  if (!trip || (trip.status != null && trip.status !== 0) || !Array.isArray(trip.legs) || !trip.legs.length) return null;
+  const leg = trip.legs[0];
+  if (!leg || typeof leg.shape !== 'string') return null;
+  const coords = decodePolyline6(leg.shape);
+  if (coords.length < 2) return null;
+  const toKm = String(trip.units || '').toLowerCase().indexOf('mi') === 0 ? RESPONSE_KM_PER_MI : 1;
+  const maneuvers = (leg.maneuvers || []).map(m => ({
+    names: Array.isArray(m.street_names) ? m.street_names : [],
+    km: (Number(m.length) || 0) * toKm, sec: Number(m.time) || 0,
+    rough: m.rough === true, highway: m.highway === true,
+    i0: Number(m.begin_shape_index) || 0, i1: Number(m.end_shape_index) || 0,
+  })).filter(m => m.km > 0);
+  const sum = leg.summary || trip.summary || {};
+  const km = Number(sum.length) * toKm, sec = Number(sum.time);
+  return {
+    shape: leg.shape, coords,
+    km: Number.isFinite(km) && km > 0 ? km : polylineLengthKm(coords),
+    sec: Number.isFinite(sec) && sec > 0 ? sec : maneuvers.reduce((a, m) => a + m.sec, 0),
+    maneuvers,
+  };
+}
+
+// /trace_attributes answer → { coords, segments, km }. Consecutive edges of
+// the same kind and name are merged. Free-flow time is length / edge speed
+// (the sum is within seconds of the route's own time). Null when any edge
+// cannot be timed — the caller then falls back to the maneuver list.
+function valhallaEdgesToSegments(traceJson) {
+  const edges = traceJson && Array.isArray(traceJson.edges) ? traceJson.edges : null;
+  if (!edges || !edges.length || typeof traceJson.shape !== 'string') return null;
+  const coords = decodePolyline6(traceJson.shape);
+  if (coords.length < 2) return null;
+  const toKm = String(traceJson.units || '').toLowerCase().indexOf('mi') === 0 ? RESPONSE_KM_PER_MI : 1;
+  const segments = [];
+  let km = 0;
+  for (const e of edges) {
+    const len = Number(e.length) * toKm, spd = Number(e.speed) * toKm;
+    if (!Number.isFinite(len) || len < 0) return null;
+    if (len === 0) continue;
+    if (!(spd > 0)) return null;
+    const kind = classifyRoadKind(e);
+    const names = Array.isArray(e.names) ? e.names : [];
+    const name = names[0] || '';
+    const sec = len / spd * 3600;
+    const last = segments[segments.length - 1];
+    // Edges merge only when they carry the same highway NUMBERS. A merged
+    // segment keeps the union of its edges' names, so merging "US 50" with
+    // the short "US 50 / CA 89" concurrency put Highway 89 on the whole
+    // 84 km of US 50 (measured, Placerville → Meyers) and every Highway 89
+    // control near that drive then read as "may apply".
+    if (last && last.kind === kind && last.name === name && _hwyNumsKey(last.names) === _hwyNumsKey(names)) {
+      last.km += len; last.baseSec += sec; last.i1 = Number(e.end_shape_index) || last.i1;
+      names.forEach(n => { if (last.names.indexOf(n) < 0) last.names.push(n); });
+    } else {
+      segments.push({ kind, km: len, baseSec: sec, name, names: names.slice(),
+        i0: Number(e.begin_shape_index) || 0, i1: Number(e.end_shape_index) || 0,
+        roadClass: e.road_class || null, surface: e.surface || null });
+    }
+    km += len;
+  }
+  return segments.length ? { coords, segments, km } : null;
+}
+
+// Fallback when per-edge surface is unavailable: one segment per maneuver.
+// Valhalla flags a maneuver `rough` when ANY of its edges is unpaved, so the
+// whole maneuver is treated as forest road — slower, never faster.
+function valhallaManeuversToSegments(leg) {
+  return ((leg && leg.maneuvers) || []).map(m => ({
+    kind: m.rough ? 'forest' : ((m.highway || highwayNumbersFromNames(m.names).length) ? 'highway' : 'local'),
+    km: m.km, baseSec: m.sec, name: m.names[0] || '', names: m.names.slice(),
+    i0: m.i0, i1: m.i1, roadClass: null, surface: null,
+  }));
+}
+
+function routeHighwayNumbers(segments) {
+  const out = [];
+  (segments || []).forEach(s => highwayNumbersFromNames(s.names || [s.name]).forEach(n => { if (out.indexOf(n) < 0) out.push(n); }));
+  return out;
+}
+
+// --- Route weather ---
+
+// Open-Meteo answers one location with an object and several with an array.
+// → [{ timesMs, rain, showers, snowfall, snowDepth, code }] (n entries) or null.
+function parseRouteWeather(json, n) {
+  const arr = Array.isArray(json) ? json : ((json && typeof json === 'object' && !json.error) ? [json] : null);
+  if (!arr || arr.length !== n) return null;
+  const out = [];
+  for (const o of arr) {
+    const h = o && o.hourly;
+    if (!h || !Array.isArray(h.time) || !h.time.length) return null;
+    const timesMs = h.time.map(t => typeof t === 'number' ? t * 1000
+      : Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(String(t)) ? t : t + 'Z'));
+    if (timesMs.some(t => !Number.isFinite(t))) return null;
+    out.push({ timesMs, rain: h.rain || [], showers: h.showers || [], snowfall: h.snowfall || [],
+      snowDepth: h.snow_depth || [], code: h.weather_code || [] });
+  }
+  return out;
+}
+
+const _RESP_FREEZING_CODES = [56, 57, 66, 67];
+const _RESP_SNOW_CODES = [71, 73, 75, 77, 85, 86];
+
+// Conditions at one sample point at a time. { known:false } when the time is
+// outside the forecast or the hour has no values — never assumed dry.
+function routeConditionsAt(sample, atMs) {
+  const t = sample && sample.timesMs;
+  if (!t || !t.length || !Number.isFinite(atMs)) return { known: false };
+  let bi = -1, bd = Infinity;
+  for (let i = 0; i < t.length; i++) { const d = Math.abs(t[i] - atMs); if (d < bd) { bd = d; bi = i; } }
+  if (bd > 90 * 60000) return { known: false };
+  const num = a => { const v = a ? a[bi] : null; return (v == null || !Number.isFinite(Number(v))) ? null : Number(v); };
+  const rain = num(sample.rain), showers = num(sample.showers), snowfall = num(sample.snowfall);
+  const depth = num(sample.snowDepth), code = num(sample.code);
+  if (rain == null && showers == null && snowfall == null && code == null) return { known: false };
+  const snowing = (snowfall != null && snowfall >= RESPONSE_SNOWFALL_MIN_CM_H)
+    || (code != null && (_RESP_FREEZING_CODES.indexOf(code) >= 0 || _RESP_SNOW_CODES.indexOf(code) >= 0));
+  return {
+    known: true,
+    rain: ((rain || 0) + (showers || 0)) >= RESPONSE_RAIN_MIN_MM_H,
+    snowing,
+    snowOnGround: depth != null && depth >= RESPONSE_SNOW_DEPTH_MIN_M,
+    depthKnown: depth != null,
+  };
+}
+
+// Rain cuts the speed by a percent; falling snow caps it everywhere; snow on
+// the ground caps it off the numbered highways. Rain first, then the cap.
+function adjustSegmentMph(baseMph, cond, kind, settings) {
+  let v = baseMph;
+  if (!cond || !cond.known) return v;
+  if (cond.rain) v *= (1 - settings.rainPct / 100);
+  if (cond.snowing || (cond.snowOnGround && kind !== 'highway')) v = Math.min(v, settings.snowMaxMph);
+  return Math.max(v, 0.5);
+}
+
+// Walk the segments in order from startMs (departure + loading), splitting
+// each at the weather-sample boundaries and timing every piece at the speed
+// its conditions allow AT THE HOUR THE VEHICLE REACHES IT.
+function computeDriveEstimate(segments, wxSamples, startMs, settings) {
+  const s = settings;
+  const out = { roadMin: 0, forestMin: 0, roadMi: 0, forestMi: 0, baseRoadMin: 0, baseForestMin: 0,
+    rainMi: 0, snowMi: 0, groundSnowMi: 0, unknownMi: 0, totalMi: 0, driveMin: 0,
+    depthUnknown: false, wxKnown: false, endMs: startMs };
+  const samples = (wxSamples || []).filter(x => x && Number.isFinite(x.alongKm)).slice().sort((a, b) => a.alongKm - b.alongKm);
+  const bounds = [];
+  for (let i = 0; i + 1 < samples.length; i++) bounds.push((samples[i].alongKm + samples[i + 1].alongKm) / 2);
+  const zoneAt = km => { let z = 0; while (z < bounds.length && km >= bounds[z]) z++; return samples[z] || null; };
+  const adj = 1 + (s.driveAdjustPct || 0) / 100;
+  let along = 0, t = startMs;
+  (segments || []).forEach(seg => {
+    if (!seg || !(seg.km > 0)) return;
+    const forest = seg.kind === 'forest';
+    const engineMph = seg.baseSec > 0 ? (seg.km / RESPONSE_KM_PER_MI) / (seg.baseSec / 3600) : 25;
+    const baseMph = forest ? s.forestMph : Math.max(1, engineMph / adj);
+    const end = along + seg.km;
+    const cuts = bounds.filter(b => b > along && b < end).concat([end]);
+    let a = along;
+    cuts.forEach(c => {
+      const pieceKm = c - a;
+      if (pieceKm <= 0) { a = c; return; }
+      const cond = samples.length ? routeConditionsAt(zoneAt(a + pieceKm / 2), t) : { known: false };
+      const mph = adjustSegmentMph(baseMph, cond, seg.kind, s);
+      const mi = pieceKm / RESPONSE_KM_PER_MI;
+      const min = mi / mph * 60, baseMin = mi / baseMph * 60;
+      if (forest) { out.forestMin += min; out.forestMi += mi; out.baseForestMin += baseMin; }
+      else { out.roadMin += min; out.roadMi += mi; out.baseRoadMin += baseMin; }
+      if (!cond.known) out.unknownMi += mi;
+      else {
+        if (cond.rain) out.rainMi += mi;
+        if (cond.snowing) out.snowMi += mi;
+        else if (cond.snowOnGround && seg.kind !== 'highway') out.groundSnowMi += mi;
+        if (cond.depthKnown === false) out.depthUnknown = true;
+      }
+      t += min * 60000;
+      a = c;
+    });
+    along = end;
+  });
+  out.totalMi = out.roadMi + out.forestMi;
+  out.driveMin = out.roadMin + out.forestMin;
+  out.wxKnown = out.totalMi > 0 && out.unknownMi < 0.05;
+  out.endMs = t;
+  return out;
+}
+
+// --- Caltrans QuickMap (chain controls + closures) ---
+
+function _qmText(s) {
+  return String(s == null ? '' : s).replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#0*39;|&apos;/gi, "'").replace(/\s+/g, ' ').trim();
+}
+
+// "11/18/2026 2:09pm" or "11/16/2026 17:06" → ms, read as Pacific Standard
+// Time (the feed carries no zone; an hour of DST error is irrelevant to the
+// day-scale staleness check this feeds).
+function _qmTimeMs(s) {
+  const m = String(s || '').match(/(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})\s*([ap]m)?/i);
+  if (!m) return null;
+  let h = Number(m[4]);
+  if (m[6]) { const pm = /p/i.test(m[6]); h = (h % 12) + (pm ? 12 : 0); }
+  const ms = Date.UTC(Number(m[3]), Number(m[1]) - 1, Number(m[2]), h + 8, Number(m[5]));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+// QuickMap v2_cc.kml / v2_chin.kml → records, or NULL when the text is not a
+// KML document at all (an undeployed proxy route answers with something else,
+// and "zero placemarks" must only ever mean "none active").
+//   kind: 'chain'   — R-1 / R-2 / R-3 chain control (passenger vehicles)
+//         'truck'   — truck-only requirement (MIN / MAX / TTA …): listed, no delay
+//         'closure' — full closure
+//         'info'    — Caltrans highway information (closureLikely when its
+//                     wording says a road or pass is closed)
+function parseQuickmapKml(text) {
+  if (typeof text !== 'string' || !/<kml[\s>]/i.test(text)) return null;
+  const out = [];
+  const re = /<Placemark[\s>][\s\S]*?<\/Placemark>/gi;
+  let m;
+  while ((m = re.exec(text))) {
+    const pm = m[0];
+    const cm = pm.match(/<coordinates>\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)/i);
+    if (!cm) continue;
+    const lng = Number(cm[1]), lat = Number(cm[2]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) continue;
+    const style = ((pm.match(/<styleUrl>\s*#?([^<\s]+)/i) || [])[1] || '').toLowerCase();
+    const title = _qmText((pm.match(/class="iw-title"[^>]*>([\s\S]*?)<\/h2>/i) || [])[1]);
+    const rawLevel = ((pm.match(/Chain Control level\s*([A-Za-z0-9-]+)/i) || [])[1] || '').toUpperCase();
+    const location = _qmText((pm.match(/<strong>\s*Location:\s*<\/strong>([^<]*)/i) || [])[1]);
+    const effective = _qmText((pm.match(/<strong>\s*Effective from:\s*<\/strong>([^<]*)/i) || [])[1]);
+    const up = pm.match(/Last updated:\s*<strong>([^<]*)<\/strong>\s*([^<]*)/i);
+    const updated = up ? _qmText(up[1] + ' ' + up[2]) : '';
+    const paras = [];
+    const pre = /<p class="iw-text">([\s\S]*?)<\/p>/gi;
+    let p;
+    while ((p = pre.exec(pm))) { if (/<strong>/i.test(p[1])) continue; const t = _qmText(p[1]); if (t) paras.push(t); }
+    const body = paras.join(' ');
+    const isChain = /^R-?[123]\b/.test(rawLevel);
+    let kind;
+    if (style === 'full-closure') kind = 'closure';
+    else if (style === 'chin') kind = 'info';
+    else if (isChain) kind = 'chain';
+    else if (rawLevel) kind = 'truck';
+    else kind = 'info';
+    const dir = (title.match(/^(North|South|East|West)bound\b/i) || [])[1] || null;
+    const hn = title.match(/\b(?:Highway|Interstate|US|SR|State Route|Route|Hwy)\s*-?\s*(\d{1,3})\b/i);
+    const closureWord = /\bclos(?:ed|ure)\b/i.test(title + ' ' + body);
+    out.push({
+      kind,
+      level: isChain ? rawLevel.replace(/^R-?(\d).*/, 'R-$1') : (rawLevel || null),
+      title, direction: dir ? dir.charAt(0).toUpperCase() : null,
+      hwyNum: hn ? Number(hn[1]) : null,
+      location, text: body, effective, updated, updatedMs: _qmTimeMs(updated),
+      closureLikely: kind === 'info' && closureWord && !/\bramps?\b|rest areas?|\btrucks?\b|big rigs?/i.test(body),
+      lat, lng,
+    });
+  }
+  return out;
+}
+
+const _RESP_DIR_BEARING = { N: 0, E: 90, S: 180, W: 270 };
+
+// The stretches of a route that run on a numbered highway:
+// [{ num, fromKm, toKm }] in route order (consecutive segments of one number
+// are one stretch; a highway with two numbers yields one stretch per number).
+function routeHighwayStretches(segments) {
+  const out = [];
+  let along = 0, lastNumEnd = null;
+  (segments || []).forEach(s => {
+    const km = (s && s.km) || 0;
+    const nums = highwayNumbersFromNames((s && (s.names || [s.name])) || []);
+    nums.forEach(num => {
+      const last = out.filter(x => x.num === num).pop();
+      const gap = last ? along - last.toKm : Infinity;
+      // A short UNNUMBERED piece (e.g. a bridge mapped without the highway
+      // ref) between two pieces of the same highway does not end the
+      // stretch — splitting there made mayApply read the bridge as the exit
+      // and drop controls before it. Only when nothing numbered intervened.
+      if (last && (Math.abs(gap) < 0.05 || (gap > 0 && gap <= 0.5 && last.toKm === lastNumEnd))) last.toKm = along + km;
+      else out.push({ num, fromKm: along, toKm: along + km });
+    });
+    if (nums.length) lastNumEnd = along + km;
+    along += km;
+  });
+  return out;
+}
+
+function _angleDiff(a, b) { let d = Math.abs(a - b) % 360; if (d > 180) d = 360 - d; return d; }
+
+// Which Caltrans records concern a route. rel:
+//   'onRoute'  — within RESPONSE_HAZARD_ON_ROUTE_M of the line (a directional
+//                control facing the other way is dropped);
+//   'mayApply' — on a highway the route uses, within RESPONSE_HAZARD_NEAR_KM,
+//                and not beyond the point where the route LEAVES that highway.
+//                A control point marks where the control STARTS, so a route
+//                that joins the highway inside the controlled stretch is never
+//                within 300 m of the point; one that has already turned off
+//                before reaching it is not affected by it at all.
+// `stretches` comes from routeHighwayStretches(segments).
+function matchRouteHazards(records, coords, cum, stretches) {
+  const out = [];
+  if (!coords || coords.length < 2) return out;
+  cum = cum || polylineCumKm(coords);
+  const total = cum[cum.length - 1];
+  const sts = stretches || [];
+  const EDGE_KM = 0.3;
+  // 'mayApply' test for a record whose nearest route point is at `along`.
+  const mayApply = (r, along) => {
+    if (r.hwyNum == null) return false;
+    const mine = sts.filter(s => s.num === r.hwyNum);
+    if (!mine.length) return false;
+    // The stretch the nearest point belongs to (or the closest one).
+    let st = mine[0], bd = Infinity;
+    mine.forEach(s => { const d = along < s.fromKm ? s.fromKm - along : (along > s.toKm ? along - s.toKm : 0); if (d < bd) { bd = d; st = s; } });
+    // Nearest point is where the route EXITS the highway: the record lies
+    // beyond the exit, on a part of the highway this route never drives.
+    if (along >= st.toKm - EDGE_KM && along > st.fromKm + EDGE_KM) return false;
+    if (r.direction && (r.kind === 'chain' || r.kind === 'truck')) {
+      const a = pointAtKm(coords, cum, st.fromKm), b = pointAtKm(coords, cum, st.toKm);
+      if (_angleDiff(_respBearingDeg(a, b), _RESP_DIR_BEARING[r.direction]) > 120) return false;
+    }
+    return true;
+  };
+  let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+  coords.forEach(p => { if (p[0] < minLat) minLat = p[0]; if (p[0] > maxLat) maxLat = p[0]; if (p[1] < minLng) minLng = p[1]; if (p[1] > maxLng) maxLng = p[1]; });
+  const padLat = RESPONSE_HAZARD_NEAR_KM / 110.574;
+  const padLng = RESPONSE_HAZARD_NEAR_KM / (111.32 * Math.max(0.2, Math.cos((minLat + maxLat) / 2 * Math.PI / 180)));
+  (records || []).forEach(r => {
+    if (!r || r.lat < minLat - padLat || r.lat > maxLat + padLat || r.lng < minLng - padLng || r.lng > maxLng + padLng) return;
+    const n = nearestOnPolyline(coords, r.lat, r.lng, cum);
+    if (!n) return;
+    let rel = null;
+    if (n.distM <= RESPONSE_HAZARD_ON_ROUTE_M) rel = 'onRoute';
+    else if (n.distM <= RESPONSE_HAZARD_NEAR_KM * 1000 && mayApply(r, n.alongKm)) rel = 'mayApply';
+    if (!rel) return;
+    if (rel === 'onRoute' && r.direction && (r.kind === 'chain' || r.kind === 'truck')) {
+      const a = pointAtKm(coords, cum, Math.max(0, n.alongKm - 0.5)), b = pointAtKm(coords, cum, Math.min(total, n.alongKm + 0.5));
+      if (_angleDiff(_respBearingDeg(a, b), _RESP_DIR_BEARING[r.direction]) > 120) return; // faces the opposite direction of travel
+    }
+    out.push(Object.assign({}, r, { rel, distM: n.distM, alongKm: n.alongKm }));
+  });
+  out.sort((x, y) => x.alongKm - y.alongKm);
+  return out;
+}
+
+// Group matches for the readout and the time model.
+function summarizeRouteHazards(matches) {
+  const pick = (test, rel) => (matches || []).filter(m => test(m) && m.rel === rel);
+  const isClosure = m => m.kind === 'closure' || (m.kind === 'info' && m.closureLikely);
+  const isChain = m => m.kind === 'chain';
+  return {
+    chainOn: pick(isChain, 'onRoute'), chainMay: pick(isChain, 'mayApply'),
+    closedOn: pick(isClosure, 'onRoute'), closedMay: pick(isClosure, 'mayApply'),
+    info: (matches || []).filter(m => m.kind === 'info' && !m.closureLikely),
+    truck: (matches || []).filter(m => m.kind === 'truck'),
+  };
+}
+
+// Newest "Last updated" stamp in a record set (null when none carries one).
+function quickmapNewestUpdateMs(records) {
+  let best = null;
+  (records || []).forEach(r => { if (r && r.updatedMs != null && (best == null || r.updatedMs > best)) best = r.updatedMs; });
+  return best;
+}
+
+// Coarse California outline ([lat, lng], generous offshore) — only to decide
+// whether Caltrans data is applicable to a route at all.
+const CA_OUTLINE_COARSE = [
+  [42.01, -124.7], [42.01, -119.99], [38.99, -119.99], [34.95, -114.55], [34.2, -114.05], [32.6, -114.4],
+  [32.45, -117.4], [33.3, -118.8], [34.3, -120.9], [36.2, -122.3], [37.9, -123.4], [40.3, -124.8],
+];
+function routeTouchesCalifornia(coords) {
+  if (!coords || !coords.length) return false;
+  const step = Math.max(1, Math.floor(coords.length / 200));
+  for (let i = 0; i < coords.length; i += step) if (pointInPolygon(coords[i][0], coords[i][1], CA_OUTLINE_COARSE)) return true;
+  const last = coords[coords.length - 1];
+  return pointInPolygon(last[0], last[1], CA_OUTLINE_COARSE);
+}
+
+// --- USFS MVUM access flags ---
+
+// "04/01-12/31" (one or several ranges; a range may wrap the new year) →
+// 'open' | 'closed' on the given date, 'unknown' when nothing is parseable.
+// `date`: a Date, or an ISO date-only 'YYYY-MM-DD' (read as that calendar
+// day — `new Date('2026-04-01')` is UTC midnight, i.e. March 31 in the US).
+// `timeZone` (IANA, the mission zone) picks the calendar day of a Date in
+// that zone; without it the device's local day is used.
+function mvumSeasonState(datesOpen, date, timeZone) {
+  const s = String(datesOpen == null ? '' : datesOpen).trim();
+  const iso = typeof date === 'string' && /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
+  const d = iso ? null : (date instanceof Date ? date : new Date(date));
+  if (!s || (!iso && isNaN(d.getTime()))) return 'unknown';
+  let md = iso ? Number(iso[2]) * 100 + Number(iso[3]) : (d.getMonth() + 1) * 100 + d.getDate();
+  if (!iso && timeZone) {
+    try {
+      const p = new Intl.DateTimeFormat('en-US', { timeZone, month: 'numeric', day: 'numeric' }).formatToParts(d);
+      const g = t => Number((p.find(x => x.type === t) || {}).value);
+      if (Number.isFinite(g('month')) && Number.isFinite(g('day'))) md = g('month') * 100 + g('day');
+    } catch (_) { /* unknown zone: device-local day */ }
+  }
+  const re = /(\d{1,2})\/(\d{1,2})\s*-\s*(\d{1,2})\/(\d{1,2})/g;
+  let m, any = false, open = false;
+  while ((m = re.exec(s))) {
+    any = true;
+    const a = Number(m[1]) * 100 + Number(m[2]), b = Number(m[3]) * 100 + Number(m[4]);
+    if (a <= b ? (md >= a && md <= b) : (md >= a || md <= b)) open = true;
+  }
+  return any ? (open ? 'open' : 'closed') : 'unknown';
+}
+
+// MVUM road / motorized-trail attributes → access flags. MVUM is a LEGAL
+// designation, not road condition: "open" means motor vehicles are allowed,
+// not that it is passable. opts.trail marks a feature of the MVUM TRAILS layer
+// (a designated 4WD / OHV route — it carries no maintenance level).
+//   closedNow       — at least one full-size vehicle class is designated and
+//                     NONE of them is open on the date;
+//   partlyRestricted — some class is closed while another is open (the data
+//                     often lists passenger cars year-long and high-clearance
+//                     vehicles seasonally on the same road).
+function mvumAccessFlags(props, date, opts) {
+  const lower = {};
+  Object.keys(props || {}).forEach(k => { lower[k.toLowerCase()] = props[k]; });
+  const get = k => { const v = lower[k]; return (v == null || String(v).trim() === '') ? null : v; };
+  const cls = (key, datesKey) => {
+    if (get(key) == null) return { designated: false, dates: null, state: 'not designated' };
+    const dates = get(datesKey || (key + '_datesopen'));
+    return { designated: true, dates: dates ? String(dates) : null, state: mvumSeasonState(dates, date, opts && opts.timeZone) };
+  };
+  const passenger = cls('passengervehicle'), highClear = cls('highclearancevehicle');
+  const fourwd = cls('fourwd_gt50inches', 'fourwd_gt50_datesopen');
+  const classes = [passenger, highClear, fourwd].filter(c => c.designated);
+  const anyOpen = classes.some(c => c.state === 'open'), anyClosed = classes.some(c => c.state === 'closed');
+  const ml = get('operationalmaintlevel') || get('oper_maint_level');
+  const mlNum = ml != null ? parseInt(String(ml), 10) : NaN;
+  const id = get('id'), name = get('name');
+  const trail = !!(opts && opts.trail);
+  return {
+    id: id != null ? String(id) : null, name: name != null ? String(name) : null,
+    label: [id, name].filter(v => v != null).join(' ') || (trail ? 'MVUM trail' : 'MVUM road'),
+    trail,
+    maintLevel: ml != null ? String(ml) : null,
+    surface: get('surfacetype') || get('surface_type') || null,
+    seasonal: /seasonal/i.test(String(get('seasonal') || '')),
+    highClearance: trail || mlNum === 1 || mlNum === 2 || (!passenger.designated && (highClear.designated || fourwd.designated)),
+    passenger, highClear, fourwd,
+    closedNow: anyClosed && !anyOpen,
+    partlyRestricted: anyClosed && anyOpen,
+    datesOpen: (classes.find(c => c.state === 'closed') || highClear.designated && highClear || fourwd.designated && fourwd || passenger).dates || null,
+  };
+}
+
+function _geojsonLines(geometry) {
+  if (!geometry || !geometry.coordinates) return [];
+  if (geometry.type === 'LineString') return [geometry.coordinates];
+  if (geometry.type === 'MultiLineString') return geometry.coordinates;
+  return [];
+}
+
+// Which MVUM roads the forest part of a route runs along. Every shape vertex
+// of the forest segments (thinned to 300) is matched to the nearest MVUM line
+// within RESPONSE_MVUM_TOL_M. A feature flagged `__mvumTrail` comes from the
+// MVUM trails layer. Returns { roads:[{ flags, hits }], sampled, matched } —
+// `matched` counts the vertices on the listed roads, so `matched < sampled`
+// means part of the forest leg is not an MVUM route (county, private, or
+// outside a National Forest).
+function matchMvumRoads(features, coords, segments, date, timeZone) {
+  const pts = [];
+  (segments || []).forEach(s => {
+    if (!s || s.kind !== 'forest') return;
+    for (let i = Math.max(0, s.i0 | 0); i <= Math.min((coords || []).length - 1, s.i1 | 0); i++) pts.push(coords[i]);
+  });
+  const step = Math.max(1, Math.ceil(pts.length / 300));
+  const sample = pts.filter((_, i) => i % step === 0);
+  const feats = (features || []).map(f => {
+    const lines = _geojsonLines(f && f.geometry).map(l => l.map(c => [c[1], c[0]]));
+    let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+    lines.forEach(l => l.forEach(p => { if (p[0] < minLat) minLat = p[0]; if (p[0] > maxLat) maxLat = p[0]; if (p[1] < minLng) minLng = p[1]; if (p[1] > maxLng) maxLng = p[1]; }));
+    return { f, lines, minLat, maxLat, minLng, maxLng, hits: 0 };
+  }).filter(x => x.lines.length);
+  const pad = RESPONSE_MVUM_TOL_M / 111000 * 1.5;
+  let matched = 0;
+  sample.forEach(p => {
+    let best = null, bd = RESPONSE_MVUM_TOL_M;
+    feats.forEach(x => {
+      if (p[0] < x.minLat - pad || p[0] > x.maxLat + pad || p[1] < x.minLng - pad * 1.4 || p[1] > x.maxLng + pad * 1.4) return;
+      x.lines.forEach(l => { const n = nearestOnPolyline(l, p[0], p[1], l.map(() => 0)); if (n && n.distM <= bd) { bd = n.distM; best = x; } });
+    });
+    if (best) { best.hits++; matched++; }
+  });
+  // A road counts only when the route runs ALONG it — a few vertices at a
+  // junction (measured: 3 of 94 at the Wrights Lake road end) do not.
+  const need = Math.max(sample.length >= 4 ? 2 : 1, Math.ceil(sample.length * 0.05));
+  const roads = feats.filter(x => x.hits >= need).sort((a, b) => b.hits - a.hits)
+    .map(x => ({ flags: mvumAccessFlags(x.f.properties || {}, date, { trail: !!x.f.__mvumTrail, timeZone }), hits: x.hits }));
+  const onRoads = roads.reduce((a, r) => a + r.hits, 0);
+  return { roads, sampled: sample.length, matched: onRoads };
+}
+
+// --- Hike-in ---
+
+// Total climb (m) along an elevation profile: the sum of the rises.
+function ascentFromElevations(elevsM) {
+  // A missing sample (null / '' / NaN) is skipped — Number(null) is 0, which
+  // turned one gap at 2,000 m into a 2,000 m phantom climb. Rises are measured
+  // between consecutive VALID samples.
+  let up = 0, prev = null;
+  for (const v of (elevsM || [])) {
+    if (v == null || v === '' || !Number.isFinite(Number(v))) continue;
+    const b = Number(v);
+    if (prev != null && b > prev) up += b - prev;
+    prev = b;
+  }
+  return up;
+}
+
+// h: { trailKm, offTrailKm, ascentM (null = unknown → flat) } → minutes.
+function hikeTimeMin(h, settings) {
+  if (!h) return null;
+  const trailMin = (h.trailKm || 0) / RESPONSE_KM_PER_MI / settings.trailMph * 60;
+  const offMin = (h.offTrailKm || 0) / RESPONSE_KM_PER_MI / settings.offTrailMph * 60;
+  const ascentMin = h.ascentM != null ? (h.ascentM * 3.28084 / 1000) * RESPONSE_ASCENT_MIN_PER_1000FT : 0;
+  return trailMin + offMin + ascentMin;
+}
+
+// A routed trail leg is only used when it is faster than walking straight
+// from the road end (the router can return a long detour whose far end is
+// still nowhere near the observer). gapKm = straight line road end → observer.
+function chooseHikePlan(gapKm, routed, settings) {
+  const direct = { mode: 'direct', trailKm: 0, offTrailKm: gapKm };
+  if (!routed || !(routed.trailKm > 0)) return direct;
+  const viaTrail = { mode: 'trail', trailKm: routed.trailKm, offTrailKm: routed.offTrailKm || 0 };
+  return hikeTimeMin(viaTrail, settings) <= hikeTimeMin(direct, settings) ? viaTrail : direct;
+}
+
+// --- Readout ---
+
+function formatDurationMin(min) {
+  if (min == null || !Number.isFinite(min)) return '--';
+  const m = Math.max(0, Math.round(min));
+  if (m < 60) return m + ' min';
+  const h = Math.floor(m / 60), r = m % 60;
+  return r ? `${h} h ${r} min` : `${h} h`;
+}
+
+function formatMilesKm(km) {
+  if (km == null || !Number.isFinite(km)) return '--';
+  const mi = km / RESPONSE_KM_PER_MI;
+  return (mi < 10 ? mi.toFixed(1) : String(Math.round(mi))) + ' mi';
+}
+
+// Roll one destination's parts into a total.
+// d: { routeStatus:'ok'|'cached'|'error'|'noroad', est (computeDriveEstimate
+//      result or null), hikeMin (null = no hike leg), hikeDegraded,
+//      chain: { status:'ok'|'unverified'|'na', on, may, closedOn, closedMay },
+//      surfaceDetail, accessClosed }
+// A chain control ON the route adds the delay to the total; one that only MAY
+// apply is reported beside it (chainMayMin), never folded in. A closure adds
+// no time: `closed` is set and the total reads as "if open".
+function summarizeResponseDest(d, settings) {
+  d = d || {};
+  const chain = d.chain || { status: 'unverified', on: 0, may: 0, closedOn: 0, closedMay: 0 };
+  const out = { ok: false, loadMin: settings.loadMin, roadMin: null, forestMin: null, hikeMin: d.hikeMin != null ? d.hikeMin : null,
+    chainMin: 0, chainMayMin: 0, totalMin: null, closed: false, closedMay: false, level: 'red' };
+  if (!d.est || d.routeStatus === 'error' || d.routeStatus === 'noroad') return out;
+  out.ok = true;
+  out.roadMin = d.est.roadMin; out.forestMin = d.est.forestMin;
+  if (chain.on > 0) out.chainMin = settings.chainDelayMin;
+  else if (chain.may > 0) out.chainMayMin = settings.chainDelayMin;
+  out.closed = chain.closedOn > 0;
+  out.closedMay = !out.closed && chain.closedMay > 0;
+  out.totalMin = out.loadMin + out.roadMin + out.forestMin + out.chainMin + (out.hikeMin || 0);
+  const weatherHit = (d.est.rainMi + d.est.snowMi + d.est.groundSnowMi) > 0.05;
+  if (out.closed) out.level = 'red';
+  else if (d.routeStatus === 'cached' || !d.est.wxKnown || chain.status === 'unverified' || out.chainMin > 0 || out.chainMayMin > 0
+    || chain.on > 0 || chain.may > 0 // an active control is never green, even with a 0-min delay setting
+    || out.closedMay || weatherHit || d.hikeDegraded || d.surfaceDetail === false || d.accessClosed) out.level = 'amber';
+  else out.level = 'green';
+  return out;
+}
+
+// "load 30 + road 52 + forest road 18 + chain control 45 + hike 12 min"
+function responseBreakdownText(sum) {
+  if (!sum || !sum.ok) return '';
+  const parts = [];
+  const r = v => Math.round(v);
+  if (sum.loadMin > 0) parts.push('load ' + r(sum.loadMin));
+  parts.push('road ' + r(sum.roadMin));
+  if (sum.forestMin > 0.5) parts.push('forest road ' + r(sum.forestMin));
+  if (sum.chainMin > 0) parts.push('chain control ' + r(sum.chainMin));
+  if (sum.hikeMin != null && sum.hikeMin > 0.5) parts.push('hike ' + r(sum.hikeMin));
+  return parts.join(' + ') + ' min';
+}
+
+// Memo / cache key for one routed leg. The start is rounded to ~110 m so a
+// parked responder's GPS jitter does not re-route; the destination to ~1 m.
+function responseRouteKey(mode, from, to) {
+  return `${mode}|${(+from.lat).toFixed(3)},${(+from.lng).toFixed(3)}|${(+to.lat).toFixed(5)},${(+to.lng).toFixed(5)}`;
+}
+
+// ============================================================
+// WEATHER RADAR PALETTE (RainViewer tile recolor)
+// ============================================================
+// Since 2026-01-01 the public RainViewer API serves ONE color scheme,
+// "Universal Blue" (ID 2): the {color} field of the tile URL is ignored and
+// every request comes back in scheme 2. That scheme draws light rain in blue
+// (#88ddee at 15 dBZ) and light snow in near-identical pale blue (#9fdfff), so
+// the rain/snow line is hard to see. Every pixel of a tile is an exact entry of
+// RainViewer's published table (rainviewer.com/files/rainviewer_api_colors_table.csv),
+// smoothing included, so a tile decodes back to (rain|snow, dBZ) without loss
+// and can be repainted in any palette. The tables below are that CSV's
+// Universal Blue rain and snow columns for -10..95 dBZ (all lower values are
+// transparent), as RRGGBBAA hex.
+const RV_UB_RAIN = (
+  '63615914 66635a19 69665c1e 6c685d24 6f6b5f29 726e612e 75706234 78736439 7c75653e 7f786744 ' +
+  '827b6949 857d6a4e 88806c54 8b826d59 8e856f5e 92887164 9e93756e aa9e7978 b6a97e82 c2b4828c ' +
+  'cec08796 d2c48ba0 d6c88faa dacc93b4 ded097be 88ddeeff 6cd1ebff 51c5e8ff 36bae5ff 1baee2ff ' +
+  '00a3e0ff 009ad5ff 0091caff 0088bfff 007fb4ff 0077aaff 0070a3ff 00699cff 006295ff 005b8eff ' +
+  '005588ff 005180ff 004e78ff 004a70ff 004768ff ffee00ff ffe000ff ffd200ff ffc500ff ffb700ff ' +
+  'ffaa00ff ff9f00ff ff9500ff ff8b00ff ff8100ff ff4400ff f23600ff e62800ff d91b00ff cd0d00ff ' +
+  'c10000ff a80000ff 8f0000ff 760000ff 5d0000ff ffaaffff ff9fffff ff95ffff ff8bffff ff81ffff ' +
+  'ff77ffff ff6cffff ff62ffff ff58ffff ff4effff ffffffff ffffffff ffffffff ffffffff ffffffff ' +
+  'ffffffff ffffffff ffffffff ffffffff ffffffff 00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff ' +
+  '00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff ' +
+  '00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff 00ff00ff'
+).split(' ');
+const RV_UB_SNOW = (
+  'cfffff00 ceffff0c cdffff19 ccffff26 cbffff33 cbffff3f caffff4c c9ffff59 c8ffff66 c7ffff72 ' +
+  'c7ffff7f c6ffff8c c5ffff99 c4ffffa5 c3ffffb2 c3ffffbf c2ffffcc c1ffffd8 c0ffffe5 bffffff2 ' +
+  'bfffffff b8f8ffff b2f2ffff abebffff a5e5ffff 9fdfffff 98d8ffff 92d2ffff 8bcbffff 85c5ffff ' +
+  '7fbfffff 78b8ffff 72b2ffff 6babffff 65a5ffff 5f9fffff 5b9bffff 5898ffff 5595ffff 5292ffff ' +
+  '4f8fffff 4b8bffff 4888ffff 4585ffff 4282ffff 3f7fffff 3b7bffff 3878ffff 3575ffff 3272ffff ' +
+  '2f6fffff 2b6bffff 2868ffff 2565ffff 2262ffff 1f5fffff 1b5bffff 1858ffff 1555ffff 1252ffff ' +
+  '0f4fffff 0c4bffff 0948ffff 0645ffff 0242ffff 003fffff 003bffff 0038ffff 0035ffff 0032ffff ' +
+  '002fffff 002bffff 0028ffff 0025ffff 0022ffff 001fffff 001bffff 0018ffff 0015ffff 0012ffff ' +
+  '000fffff 000cffff 0009ffff 0006ffff 0002ffff 0000ffff 0000ffff 0000ffff 0000ffff 0000ffff ' +
+  '0000ffff 0000ffff 0000ffff 0000ffff 0000ffff 0000ffff 0000ffff 0000ffff 0000ffff 0000ffff ' +
+  '0000ffff 0000ffff 0000ffff 0000ffff 0000ffff 0000ffff'
+).split(' ');
+const RV_UB_MIN_DBZ = -10;
+
+// Tile URL template for one RainViewer frame path ("/v2/radar/<id>"). 256 px
+// tiles, color scheme 2 (the only one served), smoothing on, snow on (the
+// rain/snow split is what the recolor keys off).
+function rainViewerTileUrl(path) {
+  return `https://tilecache.rainviewer.com${path}/256/{z}/{x}/{y}/2/1_1.png`;
+}
+
+// Classic palette, rain: green for light rain (as on most TV and consumer
+// radar), NWS reflectivity colors from yellow up. Stops are [dBZ, RRGGBB],
+// interpolated linearly; adjacent dBZ stops make a hard step. Below 15 dBZ the
+// returns (drizzle, virga, clutter) keep RainViewer's fade-in transparency.
+const RADAR_CLASSIC_RAIN = [
+  [-10, '9be89b'], [14, '9be89b'],
+  [15, '8fef8f'], [20, '00e000'], [25, '00c000'], [30, '009000'], [34, '007000'],
+  [35, 'ffff00'], [40, 'e7c000'], [45, 'ff9000'],
+  [50, 'ff0000'], [55, 'd60000'], [60, 'c00000'],
+  [65, 'ff00ff'], [70, '9955c9'], [75, 'ffffff'], [95, 'ffffff'],
+];
+
+// Palettes offered in Config. rain/snow: stop list, or null to keep
+// RainViewer's own color for that kind. A palette with both null is drawn as
+// served by the source (no pixel work): RainViewer's Universal Blue, or NWS's
+// standard reflectivity colors.
+const RADAR_PALETTES = {
+  classic: { label: 'Classic: green rain, blue snow', rain: RADAR_CLASSIC_RAIN, snow: null },
+  served: { label: 'As served by the radar source', rain: null, snow: null },
+};
+const RADAR_PALETTE_DEFAULT = 'classic';
+
+function normalizeRadarPalette(name) {
+  if (name === 'universal') return 'served'; // saved by 2026.11.20-a
+  return Object.prototype.hasOwnProperty.call(RADAR_PALETTES, name) ? name : RADAR_PALETTE_DEFAULT;
+}
+
+function radarPaletteIsIdentity(name) {
+  const p = RADAR_PALETTES[normalizeRadarPalette(name)];
+  return !p.rain && !p.snow;
+}
+
+function _rvHexRgba(h) {
+  const n = parseInt(h, 16);
+  return h.length === 8
+    ? [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]
+    : [(n >>> 16) & 255, (n >>> 8) & 255, n & 255, 255];
+}
+
+function _rvPack(c) { return ((c[0] << 24) | (c[1] << 16) | (c[2] << 8) | c[3]) >>> 0; }
+
+// RainViewer's own Universal Blue color for (kind, dBZ) as [r,g,b,a];
+// transparent outside -10..95.
+function rainViewerSourceRgba(kind, dbz) {
+  const t = kind === 'snow' ? RV_UB_SNOW : RV_UB_RAIN;
+  const i = Math.round(dbz) - RV_UB_MIN_DBZ;
+  return (i >= 0 && i < t.length) ? _rvHexRgba(t[i]) : [0, 0, 0, 0];
+}
+
+// Every table color → { kind, dbz }. Colors repeat across dBZ (white 65-74,
+// etc.): the lowest dBZ wins. No color appears in both the rain and snow
+// columns (checked by the unit tests).
+let _rvDecodeMap = null;
+let _rvEntries = null;
+function _rvDecodeTable() {
+  if (_rvDecodeMap) return _rvDecodeMap;
+  const map = new Map();
+  const entries = [];
+  [['rain', RV_UB_RAIN], ['snow', RV_UB_SNOW]].forEach(([kind, t]) => {
+    t.forEach((h, i) => {
+      const c = _rvHexRgba(h);
+      if (c[3] === 0) return;
+      const key = _rvPack(c);
+      if (!map.has(key)) map.set(key, { kind, dbz: i + RV_UB_MIN_DBZ });
+      entries.push({ c, kind, dbz: i + RV_UB_MIN_DBZ });
+    });
+  });
+  _rvDecodeMap = map;
+  _rvEntries = entries;
+  return map;
+}
+
+// Decode one tile pixel to { kind: 'rain'|'snow', dbz } or null (transparent,
+// or not a RainViewer color). Opaque pixels must match exactly. A canvas stores
+// colors premultiplied by alpha, so the color channels of a translucent pixel
+// read back through getImageData can be off by about 255/alpha; alpha itself
+// is exact. Translucent pixels therefore match the nearest table color with the
+// same alpha, within that rounding error.
+function decodeRainViewerColor(r, g, b, a) {
+  if (!a) return null;
+  const map = _rvDecodeTable();
+  const exact = map.get(_rvPack([r, g, b, a]));
+  if (exact) return exact;
+  if (a === 255) return null;
+  const tol = Math.max(2, Math.ceil(255 / a));
+  let best = null, bestD = Infinity;
+  for (const e of _rvEntries) {
+    if (Math.abs(e.c[3] - a) > 1) continue;
+    const dr = Math.abs(e.c[0] - r), dg = Math.abs(e.c[1] - g), db = Math.abs(e.c[2] - b);
+    if (dr > tol || dg > tol || db > tol) continue;
+    const d = dr * dr + dg * dg + db * db;
+    if (d < bestD) { bestD = d; best = e; }
+  }
+  return best ? { kind: best.kind, dbz: best.dbz } : null;
+}
+
+// Palette color for (kind, dBZ) as [r,g,b,a].
+function radarPaletteRgba(name, kind, dbz) {
+  const p = RADAR_PALETTES[normalizeRadarPalette(name)];
+  const stops = kind === 'snow' ? p.snow : p.rain;
+  const src = rainViewerSourceRgba(kind, dbz);
+  if (!stops) return src;
+  if (src[3] === 0) return src;
+  let rgb;
+  if (dbz <= stops[0][0]) rgb = _rvHexRgba(stops[0][1]);
+  else if (dbz >= stops[stops.length - 1][0]) rgb = _rvHexRgba(stops[stops.length - 1][1]);
+  else {
+    let k = 0;
+    while (stops[k + 1][0] < dbz) k++;
+    const [d0, h0] = stops[k], [d1, h1] = stops[k + 1];
+    const t = (dbz - d0) / (d1 - d0);
+    const c0 = _rvHexRgba(h0), c1 = _rvHexRgba(h1);
+    rgb = [0, 1, 2].map(j => Math.round(c0[j] + (c1[j] - c0[j]) * t));
+  }
+  // Faint returns keep RainViewer's fade-in alpha; everything else is opaque.
+  return [rgb[0], rgb[1], rgb[2], dbz < 15 ? src[3] : 255];
+}
+
+// Lookup table that repaints RainViewer pixels in palette `name`, or null when
+// the palette is drawn as served. Built from the exact table colors; the
+// translucent near-misses (see decodeRainViewerColor) are resolved on first
+// sight and memoized in `map`.
+function buildRadarRecolorLut(name) {
+  const pal = normalizeRadarPalette(name);
+  if (radarPaletteIsIdentity(pal)) return null;
+  const map = new Map();
+  _rvDecodeTable().forEach((v, key) => map.set(key, _rvPack(radarPaletteRgba(pal, v.kind, v.dbz))));
+  return { palette: pal, map };
+}
+
+const RADAR_LUT_MEMO_MAX = 20000;
+// A tile with more unknown (non-RainViewer) colored pixels than this share is
+// left exactly as served: RainViewer has changed its palette and a part-recolored
+// tile would mislead more than an unrecolored one.
+const RADAR_UNKNOWN_MAX_FRAC = 0.02;
+
+// Repaint RGBA pixel data (a getImageData buffer) in place with `lut`.
+// Returns { colored, unknown, recolored } — colored = non-transparent pixels,
+// unknown = those that are not RainViewer colors, recolored = whether the
+// buffer was changed.
+function recolorRadarPixels(data, lut) {
+  const out = { colored: 0, unknown: 0, recolored: false };
+  if (!data || !lut) return out;
+  const map = lut.map;
+  const len = data.length;
+  const resolved = new Uint32Array(len >> 2);
+  const isSet = new Uint8Array(len >> 2);
+  let lastKey = -1, lastVal;
+  for (let i = 0, p = 0; i < len; i += 4, p++) {
+    const a = data[i + 3];
+    if (a === 0) continue;
+    out.colored++;
+    const key = ((data[i] << 24) | (data[i + 1] << 16) | (data[i + 2] << 8) | a) >>> 0;
+    let val;
+    if (key === lastKey) val = lastVal;
+    else {
+      val = map.get(key);
+      if (val === undefined) {
+        const dec = decodeRainViewerColor(data[i], data[i + 1], data[i + 2], a);
+        val = dec ? _rvPack(radarPaletteRgba(lut.palette, dec.kind, dec.dbz)) : null;
+        if (map.size < RADAR_LUT_MEMO_MAX) map.set(key, val);
+      }
+      lastKey = key; lastVal = val;
+    }
+    if (val == null) { out.unknown++; continue; }
+    resolved[p] = val; isSet[p] = 1;
+  }
+  if (out.colored === 0 || out.unknown > out.colored * RADAR_UNKNOWN_MAX_FRAC) return out;
+  for (let i = 0, p = 0; i < len; i += 4, p++) {
+    if (!isSet[p]) continue;
+    const v = resolved[p];
+    data[i] = v >>> 24; data[i + 1] = (v >>> 16) & 255; data[i + 2] = (v >>> 8) & 255; data[i + 3] = v & 255;
+  }
+  out.recolored = true;
+  return out;
+}
+
+// CSS linear-gradient for the radar legend: kind 'rain' runs 15-75 dBZ, 'snow'
+// 10-50 dBZ (light → heavy, left to right). source 'nws' with the as-served
+// palette shows NWS's reflectivity colors (it has no separate snow colors).
+function radarLegendGradient(name, kind, source) {
+  const [lo, hi] = kind === 'snow' ? [10, 50] : [15, 75];
+  const nwsServed = source === 'nws' && radarPaletteIsIdentity(name);
+  const steps = 12;
+  const parts = [];
+  for (let s = 0; s <= steps; s++) {
+    const dbz = Math.round(lo + (hi - lo) * s / steps);
+    const c = nwsServed ? nwsReflectivityRgb(dbz) : radarPaletteRgba(name, kind, dbz);
+    parts.push(`rgb(${c[0]},${c[1]},${c[2]}) ${Math.round(100 * s / steps)}%`);
+  }
+  return `linear-gradient(to right, ${parts.join(', ')})`;
+}
+
+// ============================================================
+// NWS RADAR (NOAA MRMS, via the NWS GeoServer behind radar.weather.gov)
+// ============================================================
+// US radar comes from NOAA's Multi-Radar/Multi-Sensor (MRMS) mosaic, served
+// as time-enabled WMS layers per region: <region>_bref_qcd (quality-controlled
+// base reflectivity, 1 km, new image every ~2 min) and <region>_pcpn_typ
+// (MRMS surface precipitation type). Public domain, no key, CORS open.
+// RainViewer stays the source outside these regions and whenever NWS fails.
+//
+// Both layers are served as pre-colored RGB images (no raw dBZ). The
+// reflectivity colors up to ~37 dBZ follow NWS's published legend exactly, so
+// they decode back to dBZ; above that (yellow → red → magenta) the legend is
+// only approximate, and those pixels are recognised by hue and kept as served.
+const NWS_RADAR_WMS = 'https://opengeo.ncep.noaa.gov/geoserver';
+
+// Each region's layer extent (EX_GeographicBoundingBox from GetCapabilities).
+// CONUS is listed first: it overlaps the Caribbean box over Florida/the Gulf.
+const NWS_RADAR_REGIONS = [
+  { id: 'conus', west: -130, east: -60, south: 20, north: 55 },
+  { id: 'alaska', west: -176, east: -126, south: 50, north: 72 },
+  { id: 'hawaii', west: -164, east: -151, south: 15, north: 26 },
+  { id: 'carib', west: -90, east: -60, south: 10, north: 25 },
+  { id: 'guam', west: 140, east: 150, south: 9, north: 18 },
+];
+
+// NWS region whose radar covers (lat, lng), or null (→ RainViewer).
+function nwsRadarRegionFor(lat, lng) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const r = NWS_RADAR_REGIONS.find(g => lng >= g.west && lng <= g.east && lat >= g.south && lat <= g.north);
+  return r ? r.id : null;
+}
+
+function nwsRadarCapabilitiesUrl(region) {
+  return `${NWS_RADAR_WMS}/${region}/ows?service=WMS&version=1.3.0&request=GetCapabilities`;
+}
+
+// WMS GetMap for one layer ('bref_qcd' | 'pcpn_typ') at one time, EPSG:3857.
+// bbox: [minX, minY, maxX, maxY], or a template token such as MapLibre's
+// '{bbox-epsg-3857}'.
+function nwsRadarGetMapUrl(region, layer, timeIso, bbox, width, height) {
+  const name = `${region}_${layer}`;
+  const bb = typeof bbox === 'string' ? bbox : bbox.map(v => v.toFixed(1)).join(',');
+  return `${NWS_RADAR_WMS}/${region}/${name}/ows?service=WMS&version=1.1.1&request=GetMap` +
+    `&layers=${name}&styles=&format=image/png&transparent=true&srs=EPSG:3857` +
+    `&bbox=${bb}&width=${width}&height=${height}` +
+    `&time=${encodeURIComponent(timeIso)}`;
+}
+
+// The time values a WMS GetCapabilities document lists for one layer (ISO
+// strings, as served). Regex-based so it runs the same in the browser and Node.
+function parseWmsTimeDimension(xml, layerName) {
+  if (typeof xml !== 'string') return [];
+  const at = xml.indexOf(`<Name>${layerName}</Name>`);
+  if (at < 0) return [];
+  const rest = xml.slice(at);
+  const next = rest.indexOf('<Layer', 1);
+  const scope = next > 0 ? rest.slice(0, next) : rest;
+  const m = /<Dimension[^>]*name="time"[^>]*>([^<]*)<\/Dimension>/.exec(scope);
+  if (!m) return [];
+  return m[1].split(',').map(s => s.trim()).filter(s => Number.isFinite(Date.parse(s)));
+}
+
+const NWS_RADAR_FRAME_STEP_MIN = 10;   // animation spacing (RainViewer's cadence)
+const NWS_RADAR_FRAME_COUNT = 13;      // → the last 2 hours
+const NWS_RADAR_PAIR_TOL_S = 180;      // reflectivity ↔ precip type / step target
+const NWS_RADAR_MAX_AGE_MIN = 30;      // newer than this or it's treated as down
+
+// Pick animation frames from the reflectivity times: the newest image, then
+// one per NWS_RADAR_FRAME_STEP_MIN back, each paired with the precip-type
+// image nearest in time (typeTime null when none is within tolerance).
+// Returns oldest → newest: [{ time (unix s), brefTime, typeTime }].
+function selectNwsRadarFrames(brefTimes, typeTimes, opts) {
+  const o = Object.assign({ step: NWS_RADAR_FRAME_STEP_MIN, count: NWS_RADAR_FRAME_COUNT, tol: NWS_RADAR_PAIR_TOL_S }, opts || {});
+  const sec = s => Date.parse(s) / 1000;
+  const bref = (brefTimes || []).map(s => ({ s, t: sec(s) })).filter(x => Number.isFinite(x.t)).sort((a, b) => a.t - b.t);
+  const types = (typeTimes || []).map(s => ({ s, t: sec(s) })).filter(x => Number.isFinite(x.t));
+  if (!bref.length) return [];
+  const nearest = (list, t) => {
+    let best = null;
+    for (const x of list) if (!best || Math.abs(x.t - t) < Math.abs(best.t - t)) best = x;
+    return best && Math.abs(best.t - t) <= o.tol ? best : null;
+  };
+  const newest = bref[bref.length - 1].t;
+  const out = [], used = new Set();
+  for (let k = 0; k < o.count; k++) {
+    const b = k === 0 ? bref[bref.length - 1] : nearest(bref, newest - k * o.step * 60);
+    if (!b || used.has(b.s)) continue;
+    used.add(b.s);
+    const ty = nearest(types, b.t);
+    out.push({ time: Math.round(b.t), brefTime: b.s, typeTime: ty ? ty.s : null });
+  }
+  return out.reverse();
+}
+
+// Web-Mercator (EPSG:3857) bounds of XYZ tile z/x/y: [minX, minY, maxX, maxY].
+function tileBbox3857(z, x, y) {
+  const R = 20037508.342789244, size = 2 * R / Math.pow(2, z);
+  return [-R + x * size, R - (y + 1) * size, -R + (x + 1) * size, R - y * size];
+}
+
+// Pixels of precip-type context to fetch around a tile so type can be filled
+// in from up to NWS_TYPE_FILL_M away (see recolorNwsPixels), across tile edges.
+const NWS_TYPE_FILL_M = 5000;
+function nwsTypeBufferPx(z, y, tileSize) {
+  const R = 20037508.342789244;
+  const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + 0.5) / Math.pow(2, z)))) * 180 / Math.PI;
+  const groundPx = (2 * R / Math.pow(2, z) / (tileSize || 256)) * Math.cos(lat * Math.PI / 180);
+  return Math.max(1, Math.min(32, Math.ceil(NWS_TYPE_FILL_M / groundPx)));
+}
+
+// NWS precip-type legend colors (MRMS PrecipFlag classes). S is snow; every
+// other class is liquid (WS warm stratiform, CS cool stratiform, C convective,
+// H hail, ST/CT tropical mixes). No class for sleet or freezing rain.
+const NWS_PTYPE_COLORS = {
+  '0450a4': 'WS', 'c8c8c8': 'S', 'ff3232': 'C', '960096': 'H', '6effff': 'CS', '00f900': 'ST', '009700': 'CT',
+};
+const _nwsPtypeByKey = new Map(Object.entries(NWS_PTYPE_COLORS).map(([h, c]) => [parseInt(h, 16), c]));
+
+function decodeNwsPrecipType(r, g, b, a) {
+  if (!a) return null;
+  return _nwsPtypeByKey.get((r << 16) | (g << 8) | b) || null;
+}
+
+// NWS reflectivity legend, one color per 0.2 dBZ from -27.4 to 36.6 dBZ
+// (sampled from the layer's GetLegendGraphic; dBZ = i * 0.2 - 27.4).
+const NWS_BREF_RAMP = (
+  '8d817f 8d827d 8e827b 8e837a 8e8478 8f8476 8f8574 908672 908670 90876f 91876d 91886b 918969 928a68 ' +
+  '928a66 938b64 938b62 938c60 938d5e 948d5d 948e5b 958f59 958f57 959056 959054 969254 979356 999458 ' +
+  '9a9559 9b975c 9c985d 9d9a5f 9e9b61 9f9c63 a09d65 a29f67 a3a069 a4a16b a5a36d a6a46f a7a570 a8a773 ' +
+  'a9a874 aba976 acaa78 adac7a aead7c afaf7e b0b080 b1b182 b2b284 b4b486 b5b588 b6b78a b7b88c b9b98e ' +
+  'babb8f bcbc92 bdbd93 bebf96 bfc097 c1c299 c2c39b c3c49d c4c59f c6c7a1 c7c8a3 c8caa5 c9cba7 cbcca9 ' +
+  'ccceab cecfad ced0af d0d2b1 d1d3b3 d1d3b4 d0d2b4 cfd1b4 cdd0b4 cccfb4 cacdb4 c9ccb4 c8cbb4 c6cab4 ' +
+  'c5c8b4 c4c7b4 c2c6b4 c1c5b4 bfc3b4 bec3b4 bdc1b4 bcc0b4 babfb4 b9beb4 b7bcb4 b6bbb4 b4bab4 b3b9b4 ' +
+  'b2b8b4 b1b7b4 afb5b4 aeb4b4 adb3b4 acb2b4 abb1b4 aab0b4 a8afb4 a8aeb4 a6acb4 a5acb4 a4aab4 a3aab4 ' +
+  'a2a8b4 a1a7b4 9fa6b4 9fa5b5 9da4b4 9ca3b5 9ba2b4 9aa1b5 99a0b4 989fb5 979db5 969db5 949bb5 939ab5 ' +
+  '9199b4 8f97b4 8d95b3 8b94b3 8993b2 8791b2 8590b1 838eb1 818db0 7f8bb0 7d8aaf 7b88ae 7987ae 7886ad ' +
+  '7584ad 7483ac 7181ac 7080ab 6d7eab 6c7daa 6a7baa 687aa9 6678a8 6477a8 6275a8 6175a7 5f73a7 5e73a7 ' +
+  '5d71a6 5c71a6 5a6fa5 596fa5 586ea5 576da5 556ca4 546ba4 536aa3 5269a3 5068a2 4f67a2 4e66a2 4d65a2 ' +
+  '4b64a1 4a63a1 4862a0 4761a0 4660a0 455f9f 435e9f 4460a0 4462a2 4666a4 4769a5 486ca8 496fa9 4a72ab ' +
+  '4b75ad 4c79af 4d7cb1 4e7fb3 4f82b5 5085b7 5188b9 538cbb 538fbd 5592bf 5695c0 5798c2 589bc4 599fc6 ' +
+  '5aa2c8 5ba5ca 5ca8cc 5dabce 5dadce 5dafcc 5db1ca 5cb3c9 5cb4c7 5bb6c5 5bb7c3 5ab9c1 5abbbf 59bcbe ' +
+  '59bebc 58c0ba 58c1b8 57c3b7 57c5b5 57c6b3 56c8b1 56caaf 55cbad 55cdac 54ceaa 54d0a8 53d2a6 53d4a5 ' +
+  '52d5a3 51d69f 4ed699 4bd694 48d68e 46d688 43d682 40d67d 3dd677 3bd672 38d66c 35d666 32d660 30d65b ' +
+  '2dd655 2bd650 28d64a 25d644 22d63e 20d639 1dd633 1ad62d 17d628 15d622 12d61c 0fd617 0ed414 0ed114 ' +
+  '0dce13 0ecb13 0dc813 0dc513 0dc112 0dbf12 0dbb12 0db812 0cb512 0db212 0caf11 0cac11 0ca811 0ca611 ' +
+  '0ca210 0c9f10 0b9c10 0c9910 0b9610 0b9310 0b8f0f 0b8d0f 0b890f 0b870f 0b850e 0b840e 0a820e 0b800e ' +
+  '0a7e0d 0a7d0d 0a7b0d 0a7a0d 0a780c 0a760c 0a740c 0a730c 0a710b 0a700b 096e0b 0a6c0b 096a0a 09690a ' +
+  '09670a 09660a 09640a 09620a 096009 095f09 0e6008 186608 216b08 2b7008 357507 3f7b07 498006 538606 ' +
+  '5c8b06 669006 709505 7a9b05 84a004 8ea504 97aa04 a1b003 abb503 b5ba03 bfbf02 c9c502 d2ca01'
+).split(' ');
+const NWS_BREF_RAMP_MIN = -27.4, NWS_BREF_RAMP_STEP = 0.2;
+const NWS_DBZ_HIGH = Infinity;   // ≥ ~37 dBZ: yellow/orange/red/magenta, kept as served
+
+let _nwsRampRgb = null;
+const _nwsBrefCache = new Map();
+// Decode an NWS reflectivity pixel: dBZ (number) for the gray→blue→green part
+// of the scale, NWS_DBZ_HIGH for the warm/magenta part, NaN for a color that
+// is not on NWS's scale, null when transparent.
+function decodeNwsReflectivity(r, g, b, a) {
+  if (!a) return null;
+  const key = (r << 16) | (g << 8) | b;
+  const hit = _nwsBrefCache.get(key);
+  if (hit !== undefined) return hit;
+  if (!_nwsRampRgb) _nwsRampRgb = NWS_BREF_RAMP.map(h => _rvHexRgba(h));
+  let best = -1, bestD = Infinity;
+  for (let i = 0; i < _nwsRampRgb.length; i++) {
+    const c = _nwsRampRgb[i];
+    const d = (c[0] - r) * (c[0] - r) + (c[1] - g) * (c[1] - g) + (c[2] - b) * (c[2] - b);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  let v;
+  if (bestD <= 36) v = Math.round((NWS_BREF_RAMP_MIN + best * NWS_BREF_RAMP_STEP) * 10) / 10;
+  else if ((r >= 0xa0 && b <= 0x40 && g <= 0xe5) ||          // yellow → orange → red
+           (b >= 0xc0 && g <= 0x80 && r >= 0x50) ||          // magenta → purple
+           (r >= 0xe0 && b >= 0xf0)) v = NWS_DBZ_HIGH;      // pale pink
+  else v = NaN;
+  if (_nwsBrefCache.size < 4096) _nwsBrefCache.set(key, v);
+  return v;
+}
+
+// Nearest precip type for every pixel of a (pw × ph) RGBA type image:
+// chessboard-distance transform carrying the label (0 none, 1 liquid, 2 snow).
+// Returns { lab, dist, unknown, colored }.
+function _nwsTypeField(ptype, pw, ph) {
+  const n = pw * ph, lab = new Uint8Array(n), dist = new Uint16Array(n).fill(65535);
+  let unknown = 0, colored = 0;
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    if (!ptype[i + 3]) continue;
+    colored++;
+    const c = decodeNwsPrecipType(ptype[i], ptype[i + 1], ptype[i + 2], ptype[i + 3]);
+    if (!c) { unknown++; continue; }
+    lab[p] = c === 'S' ? 2 : 1; dist[p] = 0;
+  }
+  const relax = (p, q) => { if (dist[q] + 1 < dist[p]) { dist[p] = dist[q] + 1; lab[p] = lab[q]; } };
+  for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+    const p = y * pw + x;
+    if (!dist[p]) continue;
+    if (x > 0) relax(p, p - 1);
+    if (y > 0) { relax(p, p - pw); if (x > 0) relax(p, p - pw - 1); if (x < pw - 1) relax(p, p - pw + 1); }
+  }
+  for (let y = ph - 1; y >= 0; y--) for (let x = pw - 1; x >= 0; x--) {
+    const p = y * pw + x;
+    if (!dist[p]) continue;
+    if (x < pw - 1) relax(p, p + 1);
+    if (y < ph - 1) { relax(p, p + pw); if (x < pw - 1) relax(p, p + pw + 1); if (x > 0) relax(p, p + pw - 1); }
+  }
+  return { lab, dist, unknown, colored };
+}
+
+// Repaint an NWS reflectivity tile (w × h RGBA, in place) in palette `name`,
+// taking rain/snow from the precip-type image `ptype` ((w+2·buf)² RGBA, the
+// same area plus `buf` pixels on every side). Echoes MRMS left untyped take
+// the nearest type within `buf` pixels; weak (<15 dBZ) echoes with no type
+// nearby are dropped (MRMS doesn't treat them as precipitation), stronger ones
+// are drawn as rain. Above ~37 dBZ rain keeps NWS's own warm colors.
+// Returns { colored, unknown, recolored, typeUnknown }; the tile is left as
+// served when either image is not in NWS's colors.
+function recolorNwsPixels(bref, w, h, ptype, buf, name) {
+  const out = { colored: 0, unknown: 0, recolored: false, typeUnknown: 0 };
+  const pal = normalizeRadarPalette(name);
+  if (!bref || !ptype || radarPaletteIsIdentity(pal)) return out;
+  const pw = w + 2 * buf, ph = h + 2 * buf;
+  if (ptype.length !== pw * ph * 4 || bref.length !== w * h * 4) return out;
+  const field = _nwsTypeField(ptype, pw, ph);
+  out.typeUnknown = field.unknown;
+  if (field.colored && field.unknown > field.colored * RADAR_UNKNOWN_MAX_FRAC) return out;
+  const res = new Uint8ClampedArray(bref.length);
+  for (let y = 0, i = 0; y < h; y++) {
+    for (let x = 0; x < w; x++, i += 4) {
+      const a = bref[i + 3];
+      if (!a) continue;
+      out.colored++;
+      const v = decodeNwsReflectivity(bref[i], bref[i + 1], bref[i + 2], a);
+      if (Number.isNaN(v)) { out.unknown++; continue; }
+      const p = (y + buf) * pw + (x + buf);
+      const kind = field.dist[p] <= buf ? field.lab[p] : 0;
+      let c;
+      if (kind === 0 && v < 15) continue;                       // untyped weak echo: not drawn
+      if (v === NWS_DBZ_HIGH) {
+        c = kind === 2 ? radarPaletteRgba(pal, 'snow', 45) : [bref[i], bref[i + 1], bref[i + 2], 255];
+      } else {
+        c = radarPaletteRgba(pal, kind === 2 ? 'snow' : 'rain', Math.round(v));
+      }
+      res[i] = c[0]; res[i + 1] = c[1]; res[i + 2] = c[2]; res[i + 3] = c[3];
+    }
+  }
+  if (out.colored && out.unknown > out.colored * RADAR_UNKNOWN_MAX_FRAC) return out;
+  bref.set(res);
+  out.recolored = true;
+  return out;
+}
+
+// NWS's own colors at the warm end of the scale, for the legend only (the
+// map keeps whatever NWS draws there). From the layer's legend graphic.
+const NWS_BREF_LEGEND_HIGH = [
+  [40, 'f3c819'], [45, 'f4b217'], [48, 'f90101'], [52, 'a70f10'], [57, 'af0101'],
+  [58, 'fdf6ff'], [62, 'e47cfc'], [67, 'fc75fe'], [68, 'a700f9'], [72, '5e00d4'],
+];
+
+// NWS reflectivity color at dBZ as drawn by NWS (legend only).
+function nwsReflectivityRgb(dbz) {
+  if (dbz <= 36.6) {
+    const i = Math.max(0, Math.min(NWS_BREF_RAMP.length - 1, Math.round((dbz - NWS_BREF_RAMP_MIN) / NWS_BREF_RAMP_STEP)));
+    return _rvHexRgba(NWS_BREF_RAMP[i]).slice(0, 3);
+  }
+  let s = NWS_BREF_LEGEND_HIGH[0];
+  for (const st of NWS_BREF_LEGEND_HIGH) if (st[0] <= dbz) s = st;
+  return _rvHexRgba(s[1]).slice(0, 3);
+}
+
+// ============================================================
+// OFFLINE OSM DATA PACKS (US state / region packs)
+// ============================================================
+const OSM_PACK_MANIFEST_URLS = [
+  'https://thecoderperson.github.io/SAR-Preflight-OSM-West/manifest.json',
+  'https://thecoderperson.github.io/SAR-Preflight-OSM-East/manifest.json',
+];
+const OSM_PACK_CELL_DEG = 0.25;
+
+// Extra map layers populated from installed offline OSM packs.
+const OSM_EXTRA_LAYERS = {
+  osm_poles:              { packKey: 'poles',              label: 'Utility Poles (OSM)',           color: '#fde047', section: 'wires',         defaultOn: false, kmlStyle: 'pole',          caveat: 'OSM utility poles are crowd-mapped and incomplete; verify wire clearances visually.' },
+  osm_substations:        { packKey: 'substations',        label: 'Substations & Plants (OSM)',    color: '#fb923c', section: 'wires',         defaultOn: true,  kmlStyle: 'substation',    caveat: 'Substations and power plants have dense overhead lines and strong EMI; maintain separation.' },
+  osm_aviation_sports:    { packKey: 'aviation_sports',    label: 'Airstrips / Paragliding / RC',  color: '#38bdf8', section: 'facilities',    defaultOn: true,  kmlStyle: 'aviationSport', caveat: 'Low-altitude manned/RC traffic hazard; monitor local launch and strip activity.' },
+  osm_emergency_stations: { packKey: 'emergency_stations', label: 'Fire / Police / SAR Stations',  color: '#f87171', section: 'facilities',    defaultOn: true,  kmlStyle: 'station' },
+  osm_sensitive_sites:    { packKey: 'sensitive_sites',    label: 'Sensitive Sites (Part 107)',    color: '#c084fc', section: 'facilities',    defaultOn: true,  kmlStyle: 'sensitive',     caveat: 'Schools, prisons, stadiums, and military sites carry Part 107 / TFR / privacy restrictions; verify before flying.' },
+  osm_unnamed_tracks:     { packKey: 'unnamed_tracks',     label: 'Unnamed Tracks / Trails (OSM)', color: '#f9a8d4', section: 'ground_access', defaultOn: false, kmlStyle: 'trail' },
+  osm_barriers:           { packKey: 'barriers',           label: 'Road Gates / Fords / Passes',   color: '#facc15', section: 'ground_access', defaultOn: true,  kmlStyle: 'barrier',       caveat: 'OSM access tags may be outdated; verify road gates and water crossings on site.' },
+  osm_staging:            { packKey: 'staging',            label: 'Trailheads / Camps / Parking',  color: '#4ade80', section: 'ground_access', defaultOn: false, kmlStyle: 'staging' },
+  osm_railways:           { packKey: 'railways',           label: 'Railways (OSM)',                color: '#94a3b8', section: 'ground_access', defaultOn: true,  kmlStyle: 'railway' },
+  osm_landmarks:          { packKey: 'landmarks',          label: 'Peaks & Landmarks (OSM)',       color: '#2dd4bf', section: 'landmarks',     defaultOn: true,  kmlStyle: 'landmark' },
+};
+
+function _normOsmBbox(bbox) {
+  if (!bbox) return null;
+  if (Array.isArray(bbox) && bbox.length >= 4) {
+    const west = +bbox[0], south = +bbox[1], east = +bbox[2], north = +bbox[3];
+    if (!Number.isFinite(west) || !Number.isFinite(south) || !Number.isFinite(east) || !Number.isFinite(north)) return null;
+    return { west, south, east, north };
+  }
+  if (typeof bbox.getSouthWest === 'function' && typeof bbox.getNorthEast === 'function') {
+    const sw = bbox.getSouthWest(), ne = bbox.getNorthEast();
+    return _normOsmBbox({ west: sw.lng, south: sw.lat, east: ne.lng, north: ne.lat });
+  }
+  const west = +(bbox.west != null ? bbox.west : bbox.minLng);
+  const south = +(bbox.south != null ? bbox.south : bbox.minLat);
+  const east = +(bbox.east != null ? bbox.east : bbox.maxLng);
+  const north = +(bbox.north != null ? bbox.north : bbox.maxLat);
+  if (!Number.isFinite(west) || !Number.isFinite(south) || !Number.isFinite(east) || !Number.isFinite(north)) return null;
+  return { west, south, east, north };
+}
+
+function _osmBboxesIntersect(a, b) {
+  return a.south <= b.north && a.north >= b.south &&
+         a.west <= b.east && a.east >= b.west;
+}
+
+function _pointInOsmBbox(lat, lng, b) {
+  return lat >= b.south && lat <= b.north && lng >= b.west && lng <= b.east;
+}
+
+function _coordsBboxIntersects(coords, b) {
+  let south = Infinity, north = -Infinity, west = Infinity, east = -Infinity;
+  for (let i = 0; i < coords.length; i++) {
+    const p = coords[i];
+    if (p[0] < south) south = p[0];
+    if (p[0] > north) north = p[0];
+    if (p[1] < west) west = p[1];
+    if (p[1] > east) east = p[1];
+  }
+  return south <= b.north && north >= b.south && west <= b.east && east >= b.west;
+}
+
+function _lineIntersectsOsmBbox(coords, b) {
+  if (!b) return true;
+  if (!coords || coords.length < 2) return false;
+  if (!_coordsBboxIntersects(coords, b)) return false;
+  for (let i = 0; i < coords.length; i++) {
+    if (_pointInOsmBbox(coords[i][0], coords[i][1], b)) return true;
+  }
+  for (let i = 0; i + 1 < coords.length; i++) {
+    const a = coords[i], c = coords[i + 1];
+    if (_clipSegment(a[1], a[0], c[1], c[0], b) !== null) return true;
+  }
+  return false;
+}
+
+function _clipLatLngLineToBbox(coords, b) {
+  if (!coords || coords.length < 2) return [];
+  if (!b) return [coords];
+  if (!_coordsBboxIntersects(coords, b)) return [];
+  const runs = [];
+  let run = null;
+  for (let i = 0; i + 1 < coords.length; i++) {
+    const a = coords[i], c = coords[i + 1];
+    const seg = _clipSegment(a[1], a[0], c[1], c[0], b);
+    if (!seg) { run = null; continue; }
+    const s = [seg[0][1], seg[0][0]];
+    const e = [seg[1][1], seg[1][0]];
+    if (s[0] === e[0] && s[1] === e[1]) continue;
+    if (run && run[run.length - 1][0] === s[0] && run[run.length - 1][1] === s[1]) {
+      run.push(e);
+    } else {
+      run = [s, e];
+      runs.push(run);
+    }
+  }
+  return runs;
+}
+
+function _osmCellData(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  return (rec.data && typeof rec.data === 'object') ? rec.data : rec;
+}
+
+function _oldestOsmTimestamp(packs) {
+  let bestStr = null, bestMs = Infinity;
+  for (const p of (packs || [])) {
+    const s = p && p.osmTimestamp;
+    if (!s) continue;
+    const ms = Date.parse(s);
+    if (Number.isFinite(ms) && ms < bestMs) { bestMs = ms; bestStr = s; }
+    else if (!bestStr) bestStr = s;
+  }
+  return bestStr;
+}
+
+function _relevantOsmPacks(packs, b) {
+  return (Array.isArray(packs) ? packs : []).filter(p => {
+    if (!p) return false;
+    const pb = _normOsmBbox(p.bbox);
+    return !pb || !b || _osmBboxesIntersect(pb, b);
+  });
+}
+
+// Decode quantized delta-encoded coordinate array [lat0i, lng0i, dLat1, dLng1, ...]
+// (scale 1e5) into [[lat, lng], ...]. Safe on null, empty, or odd-length inputs.
+function decodeOsmDeltaCoords(arr) {
+  if (!Array.isArray(arr) || arr.length < 2) return [];
+  const out = [];
+  let latI = 0, lngI = 0;
+  const len = arr.length - (arr.length % 2);
+  for (let i = 0; i < len; i += 2) {
+    const dLat = arr[i], dLng = arr[i + 1];
+    if (typeof dLat !== 'number' || typeof dLng !== 'number' || !Number.isFinite(dLat) || !Number.isFinite(dLng)) break;
+    latI += dLat;
+    lngI += dLng;
+    out.push([latI / 1e5, lngI / 1e5]);
+  }
+  return out;
+}
+
+// Cell keys ("latIdx_lngIdx") covering all cells intersecting bbox.
+function osmPackCellKeysForBbox(bbox, cellDeg) {
+  const b = _normOsmBbox(bbox);
+  const deg = (typeof cellDeg === 'number' && Number.isFinite(cellDeg) && cellDeg > 0) ? cellDeg : OSM_PACK_CELL_DEG;
+  if (!b) return [];
+  const s = Math.min(b.south, b.north), n = Math.max(b.south, b.north);
+  const w = Math.min(b.west, b.east), e = Math.max(b.west, b.east);
+  const latMin = Math.floor(s / deg);
+  const latMax = Math.floor(n / deg);
+  const lngMin = Math.floor(w / deg);
+  const lngMax = Math.floor(e / deg);
+  const keys = [];
+  for (let li = latMin; li <= latMax; li++) {
+    for (let gi = lngMin; gi <= lngMax; gi++) {
+      keys.push(`${li}_${gi}`);
+    }
+  }
+  return keys;
+}
+
+// Installed packs whose bbox intersects the target bbox.
+function osmPacksCoveringBbox(packs, bbox) {
+  const b = _normOsmBbox(bbox);
+  if (!b || !Array.isArray(packs)) return [];
+  return packs.filter(p => {
+    const pb = _normOsmBbox(p && p.bbox);
+    return !!(pb && _osmBboxesIntersect(pb, b));
+  });
+}
+
+// True iff all 4 corners + center of bbox fall inside the union of installed
+// packs' bboxes (areas straddling an uninstalled state fall back to Overpass).
+function osmPacksFullyCoverBbox(packs, bbox) {
+  const b = _normOsmBbox(bbox);
+  if (!b || !Array.isArray(packs) || !packs.length) return false;
+  const pBoxes = packs.map(p => _normOsmBbox(p && p.bbox)).filter(Boolean);
+  if (!pBoxes.length) return false;
+  const pts = [
+    [b.south, b.west],
+    [b.south, b.east],
+    [b.north, b.west],
+    [b.north, b.east],
+    [(b.south + b.north) / 2, (b.west + b.east) / 2],
+  ];
+  return pts.every(([lat, lng]) => pBoxes.some(pb => _pointInOsmBbox(lat, lng, pb)));
+}
+
+function _resolveOsmPackUrl(baseUrl, file, fallbackUrl) {
+  if (file && /^https?:\/\//i.test(file)) return file;
+  if (baseUrl && file) {
+    const base = baseUrl.endsWith('/') ? baseUrl : baseUrl + '/';
+    const rel = String(file).replace(/^\/+/, '');
+    return base + rel;
+  }
+  return fallbackUrl || file || '';
+}
+
+// Merge multiple manifest JSON documents, resolving pack URLs, deduplicating
+// by pack id (keeping newest osmTimestamp), and sorting by name.
+function mergeOsmManifests(manifests) {
+  if (!Array.isArray(manifests)) return [];
+  const byId = new Map();
+  for (const m of manifests) {
+    if (!m || !Array.isArray(m.packs)) continue;
+    const baseUrl = typeof m.baseUrl === 'string' ? m.baseUrl : '';
+    for (const raw of m.packs) {
+      if (!raw || !raw.id) continue;
+      const entry = Object.assign({}, raw, {
+        url: _resolveOsmPackUrl(baseUrl, raw.file, raw.url),
+      });
+      if (!entry.region && m.repo) entry.region = m.repo;
+      if (!entry.attribution && m.attribution) entry.attribution = m.attribution;
+      const prev = byId.get(entry.id);
+      if (!prev) {
+        byId.set(entry.id, entry);
+      } else {
+        const curTs = Date.parse(entry.osmTimestamp);
+        const prevTs = Date.parse(prev.osmTimestamp);
+        if (Number.isFinite(curTs) && (!Number.isFinite(prevTs) || curTs > prevTs)) {
+          byId.set(entry.id, entry);
+        } else if (curTs === prevTs || (!Number.isFinite(curTs) && !Number.isFinite(prevTs))) {
+          const curBuilt = Date.parse(entry.builtAt);
+          const prevBuilt = Date.parse(prev.builtAt);
+          if (Number.isFinite(curBuilt) && (!Number.isFinite(prevBuilt) || curBuilt > prevBuilt)) {
+            byId.set(entry.id, entry);
+          }
+        }
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    String(a.name || a.id).localeCompare(String(b.name || b.id))
+  );
+}
+
+// True when manifestPack is newer than installedPack (by sha256 or osmTimestamp).
+function osmPackUpdateAvailable(installedPack, manifestPack) {
+  if (!installedPack || !manifestPack) return false;
+  if (manifestPack.sha256 && installedPack.sha256 && manifestPack.sha256 !== installedPack.sha256) {
+    return true;
+  }
+  const mTs = Date.parse(manifestPack.osmTimestamp);
+  const iTs = Date.parse(installedPack.osmTimestamp);
+  if (Number.isFinite(mTs) && Number.isFinite(iTs) && mTs > iTs) {
+    return true;
+  }
+  return false;
+}
+
+// Query pack-level airports within bbox -> Overpass-compatible payload for _parseOverpassAirports.
+function queryOsmPackAirports(packs, bbox) {
+  const b = _normOsmBbox(bbox);
+  const rel = _relevantOsmPacks(packs, b);
+  const seen = new Set();
+  const elements = [];
+  for (const pack of rel) {
+    for (const a of (pack.airports || [])) {
+      if (!a || !Number.isFinite(a.lat) || !Number.isFinite(a.lng)) continue;
+      if (b && !_pointInOsmBbox(a.lat, a.lng, b)) continue;
+      const key = a.id != null ? String(a.id) : `${a.lat}_${a.lng}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const tags = { aeroway: a.t || 'aerodrome' };
+      if (a.n) tags.name = a.n;
+      if (a.icao) tags.icao = a.icao;
+      if (a.iata) tags.iata = a.iata;
+      if (a.loc) {
+        tags['faa:lid'] = a.loc;
+        tags.faa = a.loc;
+      }
+      if (a.ele != null && a.ele !== '') tags.ele = String(a.ele);
+      elements.push({ type: 'node', id: a.id, lat: a.lat, lon: a.lng, tags });
+    }
+  }
+  const ts = _oldestOsmTimestamp(rel);
+  return {
+    elements,
+    osm3s: ts ? { timestamp_osm_base: ts } : {},
+    _osmPack: true,
+    _packIds: rel.map(p => p.id).filter(Boolean),
+  };
+}
+
+// Query pack-level hospitals & helipads within bbox -> Overpass-compatible payload for _renderHospitals.
+function queryOsmPackHospitals(packs, bbox) {
+  const b = _normOsmBbox(bbox);
+  const rel = _relevantOsmPacks(packs, b);
+  const seen = new Set();
+  const elements = [];
+  for (const pack of rel) {
+    for (const h of (pack.hospitals || [])) {
+      if (!h || !Number.isFinite(h.lat) || !Number.isFinite(h.lng)) continue;
+      if (b && !_pointInOsmBbox(h.lat, h.lng, b)) continue;
+      const key = h.id != null ? String(h.id) : `${h.lat}_${h.lng}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const tags = {};
+      if (h.k === 'helipad') {
+        tags.aeroway = 'helipad';
+      } else if (h.k === 'landing_site') {
+        tags.emergency = 'landing_site';
+      } else {
+        tags.amenity = 'hospital';
+        if (h.em) tags.emergency = h.em === true ? 'yes' : String(h.em);
+      }
+      if (h.n) tags.name = h.n;
+      if (h.city) tags['addr:city'] = h.city;
+      elements.push({ type: 'node', id: h.id, lat: h.lat, lon: h.lng, tags });
+    }
+  }
+  const ts = _oldestOsmTimestamp(rel);
+  return {
+    elements,
+    osm3s: ts ? { timestamp_osm_base: ts } : {},
+    _osmPack: true,
+    _packIds: rel.map(p => p.id).filter(Boolean),
+  };
+}
+
+// Query wires + towers from cell records -> Overpass-compatible payload for _renderOsmWireElements.
+function queryOsmPackWires(cellRecords, bbox, osmTimestamp) {
+  const b = _normOsmBbox(bbox);
+  const seenWires = new Set();
+  const seenTowers = new Set();
+  const elements = [];
+  let nextSynthNodeId = -1;
+
+  for (const rec of (cellRecords || [])) {
+    const cell = _osmCellData(rec);
+    if (!cell) continue;
+
+    for (const w of (cell.wires || [])) {
+      if (!w) continue;
+      const key = w.id != null ? String(w.id) : null;
+      if (key !== null) {
+        if (seenWires.has(key)) continue;
+        seenWires.add(key);
+      }
+      const coords = decodeOsmDeltaCoords(w.g);
+      if (coords.length < 2) continue;
+      const runs = _clipLatLngLineToBbox(coords, b);
+      if (!runs.length) continue;
+
+      const tags = {};
+      if (w.c === 'power_line') tags.power = 'line';
+      else if (w.c === 'power_minor_line') tags.power = 'minor_line';
+      else if (w.c === 'power_cable') tags.power = 'cable';
+      else if (w.c === 'telecom_line') tags.telecom = 'line';
+      else if (w.c === 'aerialway') tags.aerialway = w.aw || 'yes';
+      else continue;
+
+      if (w.v != null && w.v !== '') tags.voltage = String(w.v);
+      if (w.op) tags.operator = w.op;
+      if (w.ref) tags.ref = w.ref;
+      if (w.n) tags.name = w.n;
+      if (w.loc) tags.location = w.loc;
+      if (w.aw && !tags.aerialway) tags.aerialway = w.aw;
+
+      for (const run of runs) {
+        const nodeIds = [];
+        for (let i = 0; i < run.length; i++) {
+          const nid = nextSynthNodeId--;
+          nodeIds.push(nid);
+          elements.push({ type: 'node', id: nid, lat: run[i][0], lon: run[i][1] });
+        }
+        elements.push({ type: 'way', id: w.id, nodes: nodeIds, tags });
+      }
+    }
+
+    for (const t of (cell.towers || [])) {
+      if (!t || !Number.isFinite(t.lat) || !Number.isFinite(t.lng)) continue;
+      if (b && !_pointInOsmBbox(t.lat, t.lng, b)) continue;
+      const key = t.id != null ? String(t.id) : `${t.lat}_${t.lng}`;
+      if (seenTowers.has(key)) continue;
+      seenTowers.add(key);
+
+      const tags = {};
+      const k = t.k || 'tower';
+      if (k === 'wind_turbine') {
+        tags.man_made = 'wind_turbine';
+        tags.power = 'generator';
+        tags['generator:source'] = 'wind';
+      } else if (k === 'power_tower') {
+        tags.power = 'tower';
+        tags.man_made = 'power_tower';
+      } else if (k === 'fire_lookout' || k === 'lookout') {
+        tags.man_made = 'lookout';
+        tags.building = 'fire_lookout';
+        tags['tower:type'] = 'observation';
+      } else if (k === 'observation') {
+        tags.man_made = 'lookout';
+        tags['tower:type'] = 'observation';
+      } else if (k === 'communications_tower' || k === 'communication') {
+        tags.man_made = 'communications_tower';
+        tags['tower:type'] = 'communication';
+      } else {
+        tags.man_made = k;
+      }
+      if (t.n) tags.name = t.n;
+      if (t.h != null && t.h !== '') tags.height = String(t.h);
+      if (t.op) tags.operator = t.op;
+      elements.push({ type: 'node', id: t.id, lat: t.lat, lon: t.lng, tags });
+    }
+  }
+
+  return {
+    elements,
+    osm3s: osmTimestamp ? { timestamp_osm_base: osmTimestamp } : {},
+    _osmPack: true,
+  };
+}
+
+// Query named trails from cell records -> parseOverpassTrails-compatible array.
+function queryOsmPackTrails(cellRecords, bbox) {
+  const b = _normOsmBbox(bbox);
+  const seen = new Set();
+  const out = [];
+  for (const rec of (cellRecords || [])) {
+    const cell = _osmCellData(rec);
+    if (!cell) continue;
+    for (const tr of (cell.trails || [])) {
+      if (!tr || !tr.n) continue;
+      const key = tr.id != null ? String(tr.id) : null;
+      if (key !== null) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      const coords = decodeOsmDeltaCoords(tr.g);
+      if (coords.length < 2) continue;
+      if (b && !_lineIntersectsOsmBbox(coords, b)) continue;
+      out.push({
+        id: tr.id,
+        name: tr.n,
+        type: tr.t || '',
+        surface: tr.sf || null,
+        sacScale: tr.sc || null,
+        coords,
+      });
+    }
+  }
+  return out;
+}
+
+// Query any extra layer from cell records.
+// For packKey === 'poles': returns { points: [[lat,lng], ...], total, truncated }.
+// For all other packKeys: returns { items: [...], total } with g/p decoded to [[lat,lng], ...]
+// (and aliased to coords/polygon for convenience).
+function queryOsmPackExtraLayer(cellRecords, packKey, bbox, opts) {
+  const b = _normOsmBbox(bbox);
+  const o = opts || {};
+
+  if (packKey === 'poles') {
+    const maxPoints = (typeof o.maxPoints === 'number' && Number.isFinite(o.maxPoints) && o.maxPoints >= 0)
+      ? Math.floor(o.maxPoints) : 2500;
+    const seen = new Set();
+    const points = [];
+    let total = 0;
+    for (const rec of (cellRecords || [])) {
+      const cell = _osmCellData(rec);
+      const arr = cell && cell.poles;
+      if (!Array.isArray(arr) || arr.length < 2) continue;
+      let latI = 0, lngI = 0;
+      const len = arr.length - (arr.length % 2);
+      for (let i = 0; i < len; i += 2) {
+        const dLat = arr[i], dLng = arr[i + 1];
+        if (typeof dLat !== 'number' || typeof dLng !== 'number' || !Number.isFinite(dLat) || !Number.isFinite(dLng)) break;
+        latI += dLat;
+        lngI += dLng;
+        const lat = latI / 1e5, lng = lngI / 1e5;
+        if (b && !_pointInOsmBbox(lat, lng, b)) continue;
+        const qKey = `${latI}_${lngI}`;
+        if (seen.has(qKey)) continue;
+        seen.add(qKey);
+        total++;
+        if (points.length < maxPoints) points.push([lat, lng]);
+      }
+    }
+    return { points, total, truncated: total > points.length };
+  }
+
+  const seen = new Set();
+  const items = [];
+  for (const rec of (cellRecords || [])) {
+    const cell = _osmCellData(rec);
+    const list = cell && cell[packKey];
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const key = raw.id != null ? String(raw.id) : null;
+      if (key !== null) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+      }
+      const item = Object.assign({}, raw);
+      if (Array.isArray(raw.g)) {
+        const decodedG = (raw.g.length && Array.isArray(raw.g[0])) ? raw.g : decodeOsmDeltaCoords(raw.g);
+        if (decodedG.length >= 2) {
+          item.g = decodedG;
+          item.coords = decodedG;
+        } else {
+          delete item.g;
+        }
+      }
+      if (Array.isArray(raw.p)) {
+        const decodedP = (raw.p.length && Array.isArray(raw.p[0])) ? raw.p : decodeOsmDeltaCoords(raw.p);
+        if (decodedP.length >= 3) {
+          item.p = decodedP;
+          item.polygon = decodedP;
+        } else {
+          delete item.p;
+        }
+      }
+      const hasPt = Number.isFinite(item.lat) && Number.isFinite(item.lng);
+      const hasG = Array.isArray(item.g) && item.g.length >= 2;
+      const hasP = Array.isArray(item.p) && item.p.length >= 3;
+      if (!hasPt && !hasG && !hasP) continue;
+      if (b) {
+        const hitPt = hasPt && _pointInOsmBbox(item.lat, item.lng, b);
+        const hitG = hasG && _coordsBboxIntersects(item.g, b);
+        const hitP = hasP && _coordsBboxIntersects(item.p, b);
+        if (!hitPt && !hitG && !hitP) continue;
+      }
+      items.push(item);
+    }
+  }
+  return { items, total: items.length };
+}
+
 // --- CJS export for Node/Vitest ---
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    RESPONSE_KM_PER_MI, RESPONSE_MAX_DESTS, RESPONSE_AT_ROAD_M, RESPONSE_HAZARD_ON_ROUTE_M, RESPONSE_HAZARD_NEAR_KM,
+    RESPONSE_WX_STEP_KM, RESPONSE_WX_MAX_POINTS, RESPONSE_WX_MAX_TOTAL, RESPONSE_WX_MERGE_KM, RESPONSE_WX_HOURS,
+    RESPONSE_ALERT_STEP_KM, RESPONSE_ALERT_MAX_POINTS, RESPONSE_FIX_FRESH_MS, RESPONSE_CALTRANS_STALE_MS,
+    VALHALLA_BASE_URL, VALHALLA_MIN_INTERVAL_MS,
+    DEFAULT_RESPONSE_SETTINGS, RESPONSE_SETTING_LIMITS, normalizeResponseSettings,
+    decodePolyline6, polylineCumKm, polylineLengthKm, pointAtKm, samplePolyline, nearestOnPolyline, mergeSamplePoints,
+    classifyRoadKind, highwayNumbersFromNames, valhallaError, valhallaRouteLeg, valhallaEdgesToSegments,
+    valhallaManeuversToSegments, routeHighwayNumbers, routeHighwayStretches,
+    parseRouteWeather, routeConditionsAt, adjustSegmentMph, computeDriveEstimate,
+    parseQuickmapKml, matchRouteHazards, summarizeRouteHazards, quickmapNewestUpdateMs,
+    CA_OUTLINE_COARSE, routeTouchesCalifornia,
+    mvumSeasonState, mvumAccessFlags, matchMvumRoads,
+    ascentFromElevations, hikeTimeMin, chooseHikePlan,
+    formatDurationMin, formatMilesKm, summarizeResponseDest, responseBreakdownText, responseRouteKey,
     assessmentDisplay, assessmentLabelForLog, limitsProfileInfo,
+    HTTP_STATUS_MEANINGS, httpStatusMeaning, describeSourceError, dataSourceRowState, dataSourceAdvisories,
     WIRE_CATEGORIES, CHANGELOG_ENTRIES, CHANGELOG_URL, lerp, lerpBearing, degToCompass, haversine, wmoCodeToText,
     parseSectionalEdition, currentSectionalCycle,
+    RV_UB_RAIN, RV_UB_SNOW, RADAR_PALETTES, RADAR_PALETTE_DEFAULT, rainViewerTileUrl, normalizeRadarPalette,
+    radarPaletteIsIdentity, rainViewerSourceRgba, decodeRainViewerColor, radarPaletteRgba, buildRadarRecolorLut,
+    recolorRadarPixels, radarLegendGradient,
+    NWS_RADAR_WMS, NWS_RADAR_REGIONS, nwsRadarRegionFor, nwsRadarCapabilitiesUrl, nwsRadarGetMapUrl, parseWmsTimeDimension,
+    NWS_RADAR_MAX_AGE_MIN, selectNwsRadarFrames, tileBbox3857, nwsTypeBufferPx, NWS_PTYPE_COLORS, decodeNwsPrecipType,
+    NWS_BREF_RAMP, NWS_DBZ_HIGH, decodeNwsReflectivity, recolorNwsPixels, nwsReflectivityRgb,
     calcSunPosition, calcMoonPhase, calcMoonPosition, lightVecENU, lightForTime, hillshadeParams,
     wireHazardName, parseHeightToMeters, osmTowerHeightFt,
     parseChangelogMd,
@@ -5439,6 +7738,7 @@ if (typeof module !== 'undefined' && module.exports) {
     freezingLevelRisk, metarCeilingFt, flightCategory, assessCloudClearance, combineProhibitedAreas,
     arcgisExceededLimit, arcgisPageUrl, ringAreaKm2, polygonAreaKm2, localDateISO,
     WMM2025_EPOCH, WMM2025_COEF, decimalYear, wmmMagneticField, magneticDeclination, formatDeclination, openMeteoTimeToIso,
+    OPEN_METEO_LENGTH_FIELDS, openMeteoLengthToMeters, normalizeOpenMeteoLengths,
     DEFAULT_THRESHOLDS, DRONE_PROFILES,
     classifyTerrain, estimateVegetation, estimateCellCoverage,
     SMA_NONPUBLIC_CODES, smaAgencyInfo, smaIsPublic, classifyAreaPublicPrivate, cellCoverageAt,
@@ -5488,5 +7788,9 @@ if (typeof module !== 'undefined' && module.exports) {
     PARCEL_REGISTRY, PARCEL_MIN_ZOOM, parcelSourcesForBounds, parcelQueryUrl, normalizeParcels, parcelChipState,
     UTILITY_WIRE_SOURCES, utilityWireSourcesForBounds, utilityWireQueryUrl, normalizeUtilityWires, geojsonLineLatLngs,
     clipLineGeometryToBbox,
+    OSM_PACK_MANIFEST_URLS, OSM_PACK_CELL_DEG, OSM_EXTRA_LAYERS,
+    decodeOsmDeltaCoords, osmPackCellKeysForBbox, osmPacksCoveringBbox, osmPacksFullyCoverBbox,
+    mergeOsmManifests, osmPackUpdateAvailable,
+    queryOsmPackAirports, queryOsmPackHospitals, queryOsmPackWires, queryOsmPackTrails, queryOsmPackExtraLayer,
   };
 }

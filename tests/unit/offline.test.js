@@ -110,12 +110,20 @@ describe('ENDPOINT_TTL', () => {
 });
 
 describe('viewsheds store (v3)', () => {
-  it('bumps the DB version to 3 for the viewsheds store', () => {
-    expect(offline.SAR_DB_VERSION).toBe(3);
+  it('DB version includes v3 viewsheds store and v4 OSM packs stores', () => {
+    expect(offline.SAR_DB_VERSION).toBe(4);
   });
 
   it('exports the viewshed CRUD surface', () => {
     for (const fn of ['saveViewshed', 'getViewshed', 'getAllViewsheds', 'deleteViewshed', 'clearViewsheds']) {
+      expect(typeof offline[fn]).toBe('function');
+    }
+  });
+});
+
+describe('OSM data packs stores (v4)', () => {
+  it('exports the OSM pack CRUD and decompression surface', () => {
+    for (const fn of ['saveOsmPack', 'getOsmPacks', 'getOsmPack', 'deleteOsmPack', 'getOsmPackCells', 'decompressGzipJson']) {
       expect(typeof offline[fn]).toBe('function');
     }
   });

@@ -1,14 +1,12 @@
-// Utility wire sources (PG&E GRIP feeders + CEC transmission) — pure core fns.
+// Utility wire sources (CEC transmission) — pure core fns.
 const {
   WIRE_CATEGORIES, UTILITY_WIRE_SOURCES,
   utilityWireSourcesForBounds, utilityWireQueryUrl, normalizeUtilityWires, geojsonLineLatLngs,
   clipLineGeometryToBbox,
 } = require('../../sar-preflight-core.js');
 
-const pgeFixture = require('../fixtures/utility-pge-response.json');
 const cecFixture = require('../fixtures/utility-cec-response.json');
 
-const PGE = UTILITY_WIRE_SOURCES.find(s => s.id === 'pge-grip-feeders');
 const CEC = UTILITY_WIRE_SOURCES.find(s => s.id === 'cec-transmission');
 
 describe('WIRE_CATEGORIES src partition', () => {
@@ -17,20 +15,20 @@ describe('WIRE_CATEGORIES src partition', () => {
       expect(['osm', 'utility']).toContain(info.src);
     });
   });
-  it('has exactly the two utility categories the registry references', () => {
+  it('has exactly the utility categories the registry references', () => {
     const utilCats = Object.keys(WIRE_CATEGORIES).filter(k => WIRE_CATEGORIES[k].src === 'utility').sort();
-    expect(utilCats).toEqual(['utility_distribution', 'utility_transmission']);
+    expect(utilCats).toEqual(['utility_transmission']);
     expect(UTILITY_WIRE_SOURCES.map(s => s.category).sort()).toEqual(utilCats);
   });
 });
 
 describe('utilityWireSourcesForBounds — coverage gating', () => {
-  it('El Dorado County op area gets both sources', () => {
+  it('El Dorado County op area gets CEC transmission', () => {
     const bbox = { west: -120.85, south: 38.68, east: -120.75, north: 38.75 };
     const ids = utilityWireSourcesForBounds(UTILITY_WIRE_SOURCES, bbox).map(c => c.id);
-    expect(ids).toEqual(['pge-grip-feeders', 'cec-transmission']);
+    expect(ids).toEqual(['cec-transmission']);
   });
-  it('San Diego (outside PG&E territory) gets CEC only', () => {
+  it('San Diego gets CEC transmission', () => {
     const bbox = { west: -117.3, south: 32.6, east: -117.0, north: 32.9 };
     const ids = utilityWireSourcesForBounds(UTILITY_WIRE_SOURCES, bbox).map(c => c.id);
     expect(ids).toEqual(['cec-transmission']);
@@ -52,8 +50,8 @@ describe('utilityWireSourcesForBounds — coverage gating', () => {
 describe('utilityWireQueryUrl', () => {
   const bbox = { west: -120.85, south: 38.68, east: -120.75, north: 38.75 };
   it('builds a direct ArcGIS GeoJSON envelope query with display simplification', () => {
-    const url = utilityWireQueryUrl(PGE, bbox);
-    expect(url).toContain(PGE.url + '/query?');
+    const url = utilityWireQueryUrl(CEC, bbox);
+    expect(url).toContain(CEC.url + '/query?');
     expect(url).toContain('geometry=-120.85,38.68,-120.75,38.75');
     expect(url).toContain('geometryType=esriGeometryEnvelope');
     expect(url).toContain('inSR=4326');
@@ -71,30 +69,36 @@ describe('utilityWireQueryUrl', () => {
   });
 });
 
-describe('normalizeUtilityWires — PG&E feeders', () => {
-  const recs = normalizeUtilityWires(pgeFixture.features, PGE, 1234);
-  it('maps the schema-confirmed fields', () => {
-    expect(recs).toHaveLength(2);
+describe('normalizeUtilityWires — custom feeder-style schema', () => {
+  const synthCfg = {
+    id: 'test-feeders', category: 'utility_transmission', label: 'Test Feeders',
+    fields: { featureId: 'FID', name: 'FName', voltageKv: 'Volts', substation: 'Sub', division: 'Div' },
+    attribution: 'Synthetic Test GIS',
+    caveat: 'Test caveat — no OH/UG flag',
+  };
+  const feats = [
+    {
+      geometry: { type: 'MultiLineString', coordinates: [[[-120.80, 38.70], [-120.81, 38.71]]] },
+      properties: { FID: '9001', FName: 'TEST FEEDER 1', Volts: '12', Sub: 'TEST SUB', Div: 'North' },
+    },
+  ];
+  const recs = normalizeUtilityWires(feats, synthCfg, 1234);
+  it('maps optional feeder/substation/division fields, caveat, and attribution', () => {
+    expect(recs).toHaveLength(1);
     const r = recs[0];
-    expect(r.id).toBe('pge-grip-feeders:152261106');
-    expect(r.category).toBe('utility_distribution');
-    expect(r.name).toBe('DIAMOND SPRINGS 1106');
-    expect(r.voltageKv).toBe(12);       // numeric, parsed from the string field
-    expect(r.substation).toBe('DIAMOND SPRINGS');
-    expect(r.division).toBe('Sierra');
-    expect(r.geometry.type).toBe('MultiLineString');
+    expect(r.id).toBe('test-feeders:9001');
+    expect(r.name).toBe('TEST FEEDER 1');
+    expect(r.voltageKv).toBe(12);
+    expect(r.substation).toBe('TEST SUB');
+    expect(r.division).toBe('North');
+    expect(r.caveat).toMatch(/no OH\/UG/i);
+    expect(r.attribution).toBe('Synthetic Test GIS');
     expect(r.fetchedAt).toBe(1234);
-  });
-  it('carries the OH/UG + service-drop caveat and attribution on every record', () => {
-    recs.forEach(r => {
-      expect(r.caveat).toMatch(/no overhead\/underground/i);
-      expect(r.attribution).toMatch(/PG&E GRIP/);
-    });
   });
   it('fields the source lacks are null, never empty string', () => {
     const r = recs[0];
     expect(r.owner).toBeNull();
-    expect(r.ohUg).toBeNull();     // the critical gap: GRIP has no OH/UG flag
+    expect(r.ohUg).toBeNull();
     expect(r.status).toBeNull();
     expect(r.lineName).toBeNull();
   });
@@ -162,11 +166,11 @@ describe('clipLineGeometryToBbox', () => {
 describe('normalizeUtilityWires — clipBbox', () => {
   it('clips geometry to the fetch bbox and drops features left with nothing inside', () => {
     const feats = [
-      { geometry: { type: 'LineString', coordinates: [[-120.80, 38.71], [-120.79, 38.72]] }, properties: { Feeder_Name: 'IN', Nominal_Voltage: '12' } },
-      { geometry: { type: 'LineString', coordinates: [[-121.5, 39.5], [-121.4, 39.6]] }, properties: { Feeder_Name: 'OUT', Nominal_Voltage: '12' } },
+      { geometry: { type: 'LineString', coordinates: [[-120.80, 38.71], [-120.79, 38.72]] }, properties: { Name: 'IN', kV: '115' } },
+      { geometry: { type: 'LineString', coordinates: [[-121.5, 39.5], [-121.4, 39.6]] }, properties: { Name: 'OUT', kV: '115' } },
     ];
     const bbox = { west: -120.85, south: 38.68, east: -120.75, north: 38.75 };
-    const recs = normalizeUtilityWires(feats, PGE, null, bbox);
+    const recs = normalizeUtilityWires(feats, CEC, null, bbox);
     expect(recs).toHaveLength(1);
     expect(recs[0].name).toBe('IN');
     expect(recs[0].geometry.type).toBe('MultiLineString');

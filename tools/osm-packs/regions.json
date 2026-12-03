@@ -1,0 +1,743 @@
+{
+  "schemaVersion": 1,
+  "repos": {
+    "west": {
+      "repo": "TheCoderPerson/SAR-Preflight-OSM-West",
+      "baseUrl": "https://thecoderperson.github.io/SAR-Preflight-OSM-West/"
+    },
+    "east": {
+      "repo": "TheCoderPerson/SAR-Preflight-OSM-East",
+      "baseUrl": "https://thecoderperson.github.io/SAR-Preflight-OSM-East/"
+    }
+  },
+  "regions": [
+    {
+      "id": "alabama",
+      "name": "Alabama",
+      "state": "AL",
+      "region": "east",
+      "geofabrikId": "us/alabama",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/alabama/alabama-latest.osm.pbf",
+      "bbox": [
+        -88.4839,
+        29.9549,
+        -84.8834,
+        35.0087
+      ]
+    },
+    {
+      "id": "alaska",
+      "name": "Alaska",
+      "state": "AK",
+      "region": "west",
+      "geofabrikId": "us/alaska",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/alaska/alaska-latest.osm.pbf",
+      "bbox": [
+        -179.9999,
+        49.8089,
+        -129.97,
+        72.9885
+      ]
+    },
+    {
+      "id": "arizona",
+      "name": "Arizona",
+      "state": "AZ",
+      "region": "west",
+      "geofabrikId": "us/arizona",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/arizona/arizona-latest.osm.pbf",
+      "bbox": [
+        -114.8224,
+        31.3266,
+        -109.0437,
+        37.006
+      ]
+    },
+    {
+      "id": "arkansas",
+      "name": "Arkansas",
+      "state": "AR",
+      "region": "west",
+      "geofabrikId": "us/arkansas",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/arkansas/arkansas-latest.osm.pbf",
+      "bbox": [
+        -94.6222,
+        33.0038,
+        -89.6399,
+        36.5159
+      ]
+    },
+    {
+      "id": "california-norcal",
+      "name": "California (Northern)",
+      "state": "CA",
+      "region": "west",
+      "geofabrikId": "us/california/norcal",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/california/norcal/norcal-latest.osm.pbf",
+      "bbox": [
+        -125.8935,
+        35.7853,
+        -115.6468,
+        42.0162
+      ]
+    },
+    {
+      "id": "california-socal",
+      "name": "California (Southern)",
+      "state": "CA",
+      "region": "west",
+      "geofabrikId": "us/california/socal",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/california/socal/socal-latest.osm.pbf",
+      "bbox": [
+        -121.4401,
+        32.4844,
+        -114.1291,
+        35.8105
+      ]
+    },
+    {
+      "id": "colorado",
+      "name": "Colorado",
+      "state": "CO",
+      "region": "west",
+      "geofabrikId": "us/colorado",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/colorado/colorado-latest.osm.pbf",
+      "bbox": [
+        -109.0631,
+        36.9894,
+        -102.0355,
+        41.0039
+      ]
+    },
+    {
+      "id": "connecticut",
+      "name": "Connecticut",
+      "state": "CT",
+      "region": "east",
+      "geofabrikId": "us/connecticut",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/connecticut/connecticut-latest.osm.pbf",
+      "bbox": [
+        -73.7289,
+        40.964,
+        -71.7853,
+        42.0523
+      ]
+    },
+    {
+      "id": "delaware",
+      "name": "Delaware",
+      "state": "DE",
+      "region": "east",
+      "geofabrikId": "us/delaware",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/delaware/delaware-latest.osm.pbf",
+      "bbox": [
+        -75.7897,
+        38.4504,
+        -74.984,
+        39.8426
+      ]
+    },
+    {
+      "id": "district-of-columbia",
+      "name": "District of Columbia",
+      "state": "DC",
+      "region": "east",
+      "geofabrikId": "us/district-of-columbia",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/district-of-columbia/district-of-columbia-latest.osm.pbf",
+      "bbox": [
+        -77.1201,
+        38.791,
+        -76.9091,
+        38.996
+      ]
+    },
+    {
+      "id": "florida",
+      "name": "Florida",
+      "state": "FL",
+      "region": "east",
+      "geofabrikId": "us/florida",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/florida/florida-latest.osm.pbf",
+      "bbox": [
+        -88.469,
+        24.2003,
+        -79.437,
+        31.0031
+      ]
+    },
+    {
+      "id": "georgia",
+      "name": "Georgia",
+      "state": "GA",
+      "region": "east",
+      "geofabrikId": "us/georgia",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/georgia/georgia-latest.osm.pbf",
+      "bbox": [
+        -85.6068,
+        30.3536,
+        -80.7431,
+        35.0036
+      ]
+    },
+    {
+      "id": "hawaii",
+      "name": "Hawaii",
+      "state": "HI",
+      "region": "west",
+      "geofabrikId": "us/hawaii",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/hawaii/hawaii-latest.osm.pbf",
+      "bbox": [
+        -179.5994,
+        15.921,
+        -142.6511,
+        29.0211
+      ]
+    },
+    {
+      "id": "idaho",
+      "name": "Idaho",
+      "state": "ID",
+      "region": "west",
+      "geofabrikId": "us/idaho",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/idaho/idaho-latest.osm.pbf",
+      "bbox": [
+        -117.246,
+        41.9831,
+        -111.0431,
+        49.0082
+      ]
+    },
+    {
+      "id": "illinois",
+      "name": "Illinois",
+      "state": "IL",
+      "region": "east",
+      "geofabrikId": "us/illinois",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/illinois/illinois-latest.osm.pbf",
+      "bbox": [
+        -91.5161,
+        36.9673,
+        -87.4926,
+        42.5094
+      ]
+    },
+    {
+      "id": "indiana",
+      "name": "Indiana",
+      "state": "IN",
+      "region": "east",
+      "geofabrikId": "us/indiana",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/indiana/indiana-latest.osm.pbf",
+      "bbox": [
+        -88.1033,
+        37.7691,
+        -84.7804,
+        41.763
+      ]
+    },
+    {
+      "id": "iowa",
+      "name": "Iowa",
+      "state": "IA",
+      "region": "west",
+      "geofabrikId": "us/iowa",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/iowa/iowa-latest.osm.pbf",
+      "bbox": [
+        -96.6426,
+        40.3727,
+        -90.1358,
+        43.5018
+      ]
+    },
+    {
+      "id": "kansas",
+      "name": "Kansas",
+      "state": "KS",
+      "region": "west",
+      "geofabrikId": "us/kansas",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/kansas/kansas-latest.osm.pbf",
+      "bbox": [
+        -102.0535,
+        36.9914,
+        -94.5893,
+        40.0037
+      ]
+    },
+    {
+      "id": "kentucky",
+      "name": "Kentucky",
+      "state": "KY",
+      "region": "east",
+      "geofabrikId": "us/kentucky",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/kentucky/kentucky-latest.osm.pbf",
+      "bbox": [
+        -89.5812,
+        36.4933,
+        -81.9551,
+        39.1483
+      ]
+    },
+    {
+      "id": "louisiana",
+      "name": "Louisiana",
+      "state": "LA",
+      "region": "west",
+      "geofabrikId": "us/louisiana",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/louisiana/louisiana-latest.osm.pbf",
+      "bbox": [
+        -94.0438,
+        28.1445,
+        -88.6668,
+        33.0202
+      ]
+    },
+    {
+      "id": "maine",
+      "name": "Maine",
+      "state": "ME",
+      "region": "east",
+      "geofabrikId": "us/maine",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/maine/maine-latest.osm.pbf",
+      "bbox": [
+        -71.0889,
+        42.8544,
+        -66.8716,
+        47.4622
+      ]
+    },
+    {
+      "id": "maryland",
+      "name": "Maryland",
+      "state": "MD",
+      "region": "east",
+      "geofabrikId": "us/maryland",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/maryland/maryland-latest.osm.pbf",
+      "bbox": [
+        -79.4886,
+        37.884,
+        -74.9541,
+        39.7268
+      ]
+    },
+    {
+      "id": "massachusetts",
+      "name": "Massachusetts",
+      "state": "MA",
+      "region": "east",
+      "geofabrikId": "us/massachusetts",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/massachusetts/massachusetts-latest.osm.pbf",
+      "bbox": [
+        -73.511,
+        40.8829,
+        -68.7344,
+        42.8877
+      ]
+    },
+    {
+      "id": "michigan",
+      "name": "Michigan",
+      "state": "MI",
+      "region": "east",
+      "geofabrikId": "us/michigan",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/michigan/michigan-latest.osm.pbf",
+      "bbox": [
+        -90.4198,
+        41.6944,
+        -82.0691,
+        48.3502
+      ]
+    },
+    {
+      "id": "minnesota",
+      "name": "Minnesota",
+      "state": "MN",
+      "region": "east",
+      "geofabrikId": "us/minnesota",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/minnesota/minnesota-latest.osm.pbf",
+      "bbox": [
+        -97.2499,
+        43.4991,
+        -89.4861,
+        49.4071
+      ]
+    },
+    {
+      "id": "mississippi",
+      "name": "Mississippi",
+      "state": "MS",
+      "region": "east",
+      "geofabrikId": "us/mississippi",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/mississippi/mississippi-latest.osm.pbf",
+      "bbox": [
+        -91.6586,
+        30.0417,
+        -88.0929,
+        35.0005
+      ]
+    },
+    {
+      "id": "missouri",
+      "name": "Missouri",
+      "state": "MO",
+      "region": "west",
+      "geofabrikId": "us/missouri",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/missouri/missouri-latest.osm.pbf",
+      "bbox": [
+        -95.7775,
+        35.9947,
+        -89.0891,
+        40.6166
+      ]
+    },
+    {
+      "id": "montana",
+      "name": "Montana",
+      "state": "MT",
+      "region": "west",
+      "geofabrikId": "us/montana",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/montana/montana-latest.osm.pbf",
+      "bbox": [
+        -116.0518,
+        44.3556,
+        -104.0355,
+        49.0077
+      ]
+    },
+    {
+      "id": "nebraska",
+      "name": "Nebraska",
+      "state": "NE",
+      "region": "west",
+      "geofabrikId": "us/nebraska",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/nebraska/nebraska-latest.osm.pbf",
+      "bbox": [
+        -104.0575,
+        40.0001,
+        -95.307,
+        43.0017
+      ]
+    },
+    {
+      "id": "nevada",
+      "name": "Nevada",
+      "state": "NV",
+      "region": "west",
+      "geofabrikId": "us/nevada",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/nevada/nevada-latest.osm.pbf",
+      "bbox": [
+        -120.0074,
+        35.0005,
+        -114.0379,
+        42.0039
+      ]
+    },
+    {
+      "id": "new-hampshire",
+      "name": "New Hampshire",
+      "state": "NH",
+      "region": "east",
+      "geofabrikId": "us/new-hampshire",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/new-hampshire/new-hampshire-latest.osm.pbf",
+      "bbox": [
+        -72.5588,
+        42.6967,
+        -70.4869,
+        45.31
+      ]
+    },
+    {
+      "id": "new-jersey",
+      "name": "New Jersey",
+      "state": "NJ",
+      "region": "east",
+      "geofabrikId": "us/new-jersey",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/new-jersey/new-jersey-latest.osm.pbf",
+      "bbox": [
+        -75.5788,
+        38.7543,
+        -73.679,
+        41.3581
+      ]
+    },
+    {
+      "id": "new-mexico",
+      "name": "New Mexico",
+      "state": "NM",
+      "region": "west",
+      "geofabrikId": "us/new-mexico",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/new-mexico/new-mexico-latest.osm.pbf",
+      "bbox": [
+        -109.0504,
+        31.3304,
+        -102.9979,
+        37.0018
+      ]
+    },
+    {
+      "id": "new-york",
+      "name": "New York",
+      "state": "NY",
+      "region": "east",
+      "geofabrikId": "us/new-york",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/new-york/new-york-latest.osm.pbf",
+      "bbox": [
+        -79.7648,
+        40.4392,
+        -71.6608,
+        45.0177
+      ]
+    },
+    {
+      "id": "north-carolina",
+      "name": "North Carolina",
+      "state": "NC",
+      "region": "east",
+      "geofabrikId": "us/north-carolina",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/north-carolina/north-carolina-latest.osm.pbf",
+      "bbox": [
+        -84.3222,
+        33.1299,
+        -73.7396,
+        36.5898
+      ]
+    },
+    {
+      "id": "north-dakota",
+      "name": "North Dakota",
+      "state": "ND",
+      "region": "west",
+      "geofabrikId": "us/north-dakota",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/north-dakota/north-dakota-latest.osm.pbf",
+      "bbox": [
+        -104.053,
+        45.9345,
+        -96.5529,
+        49.0167
+      ]
+    },
+    {
+      "id": "ohio",
+      "name": "Ohio",
+      "state": "OH",
+      "region": "east",
+      "geofabrikId": "us/ohio",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/ohio/ohio-latest.osm.pbf",
+      "bbox": [
+        -84.8219,
+        38.4008,
+        -80.5052,
+        42.3358
+      ]
+    },
+    {
+      "id": "oklahoma",
+      "name": "Oklahoma",
+      "state": "OK",
+      "region": "west",
+      "geofabrikId": "us/oklahoma",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/oklahoma/oklahoma-latest.osm.pbf",
+      "bbox": [
+        -103.0078,
+        33.6135,
+        -94.4299,
+        37.0053
+      ]
+    },
+    {
+      "id": "oregon",
+      "name": "Oregon",
+      "state": "OR",
+      "region": "west",
+      "geofabrikId": "us/oregon",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/oregon/oregon-latest.osm.pbf",
+      "bbox": [
+        -126.3879,
+        41.9634,
+        -116.4545,
+        46.3035
+      ]
+    },
+    {
+      "id": "pennsylvania",
+      "name": "Pennsylvania",
+      "state": "PA",
+      "region": "east",
+      "geofabrikId": "us/pennsylvania",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/pennsylvania/pennsylvania-latest.osm.pbf",
+      "bbox": [
+        -80.5228,
+        39.6644,
+        -74.6876,
+        42.5165
+      ]
+    },
+    {
+      "id": "rhode-island",
+      "name": "Rhode Island",
+      "state": "RI",
+      "region": "east",
+      "geofabrikId": "us/rhode-island",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/rhode-island/rhode-island-latest.osm.pbf",
+      "bbox": [
+        -71.9146,
+        40.9992,
+        -71.0637,
+        42.0194
+      ]
+    },
+    {
+      "id": "south-carolina",
+      "name": "South Carolina",
+      "state": "SC",
+      "region": "east",
+      "geofabrikId": "us/south-carolina",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/south-carolina/south-carolina-latest.osm.pbf",
+      "bbox": [
+        -83.3562,
+        32.0297,
+        -78.5187,
+        35.2184
+      ]
+    },
+    {
+      "id": "south-dakota",
+      "name": "South Dakota",
+      "state": "SD",
+      "region": "west",
+      "geofabrikId": "us/south-dakota",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/south-dakota/south-dakota-latest.osm.pbf",
+      "bbox": [
+        -104.0588,
+        42.4774,
+        -96.436,
+        45.9483
+      ]
+    },
+    {
+      "id": "tennessee",
+      "name": "Tennessee",
+      "state": "TN",
+      "region": "east",
+      "geofabrikId": "us/tennessee",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/tennessee/tennessee-latest.osm.pbf",
+      "bbox": [
+        -90.3133,
+        34.9827,
+        -81.6442,
+        36.6808
+      ]
+    },
+    {
+      "id": "texas",
+      "name": "Texas",
+      "state": "TX",
+      "region": "west",
+      "geofabrikId": "us/texas",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/texas/texas-latest.osm.pbf",
+      "bbox": [
+        -106.6494,
+        25.6955,
+        -93.019,
+        36.5215
+      ]
+    },
+    {
+      "id": "utah",
+      "name": "Utah",
+      "state": "UT",
+      "region": "west",
+      "geofabrikId": "us/utah",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/utah/utah-latest.osm.pbf",
+      "bbox": [
+        -114.0556,
+        36.9963,
+        -109.0394,
+        42.0032
+      ]
+    },
+    {
+      "id": "vermont",
+      "name": "Vermont",
+      "state": "VT",
+      "region": "east",
+      "geofabrikId": "us/vermont",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/vermont/vermont-latest.osm.pbf",
+      "bbox": [
+        -73.4394,
+        42.725,
+        -71.4648,
+        45.0231
+      ]
+    },
+    {
+      "id": "virginia",
+      "name": "Virginia",
+      "state": "VA",
+      "region": "east",
+      "geofabrikId": "us/virginia",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/virginia/virginia-latest.osm.pbf",
+      "bbox": [
+        -83.6784,
+        36.538,
+        -74.2975,
+        39.469
+      ]
+    },
+    {
+      "id": "washington",
+      "name": "Washington",
+      "state": "WA",
+      "region": "west",
+      "geofabrikId": "us/washington",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/washington/washington-latest.osm.pbf",
+      "bbox": [
+        -126.7423,
+        45.5388,
+        -116.9115,
+        49.0071
+      ]
+    },
+    {
+      "id": "west-virginia",
+      "name": "West Virginia",
+      "state": "WV",
+      "region": "east",
+      "geofabrikId": "us/west-virginia",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/west-virginia/west-virginia-latest.osm.pbf",
+      "bbox": [
+        -82.6496,
+        37.1986,
+        -77.7141,
+        40.6464
+      ]
+    },
+    {
+      "id": "wisconsin",
+      "name": "Wisconsin",
+      "state": "WI",
+      "region": "east",
+      "geofabrikId": "us/wisconsin",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/wisconsin/wisconsin-latest.osm.pbf",
+      "bbox": [
+        -92.8909,
+        42.489,
+        -86.2002,
+        47.4145
+      ]
+    },
+    {
+      "id": "wyoming",
+      "name": "Wyoming",
+      "state": "WY",
+      "region": "west",
+      "geofabrikId": "us/wyoming",
+      "pbfUrl": "https://download.geofabrik.de/north-america/us/wyoming/wyoming-latest.osm.pbf",
+      "bbox": [
+        -111.0576,
+        40.9834,
+        -103.9413,
+        45.0122
+      ]
+    }
+  ]
+}

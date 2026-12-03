@@ -31,6 +31,8 @@ describe('routeStrategy(url)', () => {
 
   it('routes radar tiles to network-only', () => {
     expect(routeStrategy('https://tilecache.rainviewer.com/v2/radar/123/256/11/335/785/2/1_1.png')).toBe('network-only');
+    expect(routeStrategy('https://opengeo.ncep.noaa.gov/geoserver/conus/ows?service=WMS&version=1.3.0&request=GetCapabilities')).toBe('network-only');
+    expect(routeStrategy('https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows?service=WMS&request=GetMap&time=2026-11-20T15%3A39%3A55.000Z')).toBe('network-only');
   });
 
   // Deliberately network-only, NOT network-first: the search layer keeps its own
@@ -40,6 +42,15 @@ describe('routeStrategy(url)', () => {
   it('routes place/address search to network-only, never network-first or cache-first', () => {
     const url = 'https://nominatim.openstreetmap.org/search?q=Jenkinson+Lake&format=jsonv2&limit=10';
     expect(routeStrategy(url)).toBe('network-only');
+  });
+
+  // Offline OSM packs live in IndexedDB (not SW Cache API); manifests and
+  // .json.gz packs must always hit the network directly so updates aren't pinned.
+  it('routes OSM data pack manifests and packs to network-only', () => {
+    expect(routeStrategy('https://thecoderperson.github.io/SAR-Preflight-OSM-West/manifest.json')).toBe('network-only');
+    expect(routeStrategy('https://thecoderperson.github.io/SAR-Preflight-OSM-East/manifest.json')).toBe('network-only');
+    expect(routeStrategy('https://thecoderperson.github.io/SAR-Preflight-OSM-West/packs/california-norcal.json.gz')).toBe('network-only');
+    expect(routeStrategy('https://thecoderperson.github.io/SAR-Preflight-OSM-East/packs/delaware.json.gz')).toBe('network-only');
   });
 
   // Deliberately network-only, NOT cache-first or network-first: the app keeps
@@ -53,6 +64,10 @@ describe('routeStrategy(url)', () => {
     expect(routeStrategy('https://sar-canopy-proxy.joja15.workers.dev/notam?lat=38.68500&lng=-120.99000&radius=25')).toBe('network-only');
     expect(routeStrategy('https://custom-proxy.example.workers.dev/notam?lat=1&lng=2&radius=20')).toBe('network-only'); // custom base, same route shape
     expect(routeStrategy('https://sar-canopy-proxy.joja15.workers.dev/adsb?lat=38.6850&lon=-120.9900&dist=25')).toBe('network-only');
+    // Caltrans chain controls / closures (response-time estimate): a pinned copy
+    // would keep reporting an old "no chain controls" as a live check.
+    expect(routeStrategy('https://sar-canopy-proxy.joja15.workers.dev/caltrans/v2_cc.kml')).toBe('network-only');
+    expect(routeStrategy('https://custom-proxy.example.workers.dev/caltrans/v2_chin.kml')).toBe('network-only');
   });
 
   it('leaves proxy canopy tiles on the cache-first default (range reads skip routing anyway)', () => {
