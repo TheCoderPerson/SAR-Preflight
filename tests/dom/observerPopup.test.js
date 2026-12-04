@@ -52,4 +52,11 @@ describe('_observerPopupHtml advisories', () => {
     expect(html).toContain('No low-sun glare today — surrounding terrain hides the sun');
     expect(html).not.toContain('Glare risk today');
   });
+
+  it('includes BVLOS max distance and BVLOS coverage when enabled', () => {
+    const rec = { ...baseRec(), bvlosFt: 6000, bvlosCoverage: 0.45 };
+    const html = _observerPopupHtml(rec);
+    expect(html).toContain('VLOS 2500 ft · BVLOS 6000 ft');
+    expect(html).toContain('80% of VLOS visible · 45% of BVLOS visible');
+  });
 });

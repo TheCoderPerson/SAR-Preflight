@@ -71,6 +71,7 @@ const S = {
   _viewshedRunningId: null, // id currently computing (serializes the kernel)
   _viewshedPicking: false,
   _vlosGhost: null,         // dashed VLOS ring following the cursor while picking an observer
+  _bvlosGhost: null,        // dashed BVLOS ring following the cursor while picking with BVLOS enabled
   _vlosMove: null,          // its map mousemove handler (attached only while picking)
   // Layer-control UI: collapsed section keys + PLANS declutter mode. Both survive
   // the ~50 buildLayerControl() rebuilds and persist via _persistLayerUiState().
@@ -11505,18 +11506,30 @@ function _exportObserverRecords() {
 function _exportViewshedPolygonRecords() {
   const recs = [];
   (S.viewsheds || []).filter(r => r.grid && r.mask).forEach(rec => {
-    let parts = [];
-    try { parts = viewshedToPolygons(rec.grid, rec.mask); }
-    catch (e) { console.error('viewshed polygonize error:', e); return; }
-    const n = parts.length;
-    parts.forEach((p, i) => {
-      const base = `${rec.name || 'Observer'} viewshed`;
-      recs.push({ kind: 'polygon',
-        name: n > 1 ? `${base} (part ${i + 1}/${n})` : base,
-        styleId: 'viewshed',
-        description: viewshedPolygonDescription(rec, { index: i + 1, count: n, areaM2: p.areaM2 }),
-        rings: p.rings });
-    });
+    const split = (typeof splitViewshedMask === 'function')
+      ? splitViewshedMask(rec.mask)
+      : { vlosMask: rec.mask, bvlosMask: null, hasBvlos: false };
+    const emit = (mask, labelSuffix, styleId, zone) => {
+      if (!mask) return;
+      let parts = [];
+      try { parts = viewshedToPolygons(rec.grid, mask); }
+      catch (e) { console.error('viewshed polygonize error:', e); return; }
+      const n = parts.length;
+      parts.forEach((p, i) => {
+        const base = `${rec.name || 'Observer'} viewshed${labelSuffix}`;
+        recs.push({ kind: 'polygon',
+          name: n > 1 ? `${base} (part ${i + 1}/${n})` : base,
+          styleId,
+          description: viewshedPolygonDescription(rec, { index: i + 1, count: n, areaM2: p.areaM2, zone }),
+          rings: p.rings });
+      });
+    };
+    if (split.hasBvlos) {
+      emit(split.vlosMask, ' (VLOS)', 'viewshed', 'vlos');
+      emit(split.bvlosMask, ' (BVLOS)', 'viewshedBvlos', 'bvlos');
+    } else {
+      emit(rec.mask, '', 'viewshed');
+    }
   });
   return recs;
 }
@@ -14114,10 +14127,13 @@ function _briefingObserverLines() {
   const out = [];
   (S.viewsheds || []).forEach(rec => {
     if (!rec || !rec.observer || rec.observer.lat == null || rec.observer.lng == null) return;
+    const hasBvlos = rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt;
     const cov = rec.coverage == null
       ? (rec.computedAt ? 'no terrain data' : 'not computed')
-      : Math.round(rec.coverage * 100) + '% of VLOS visible';
-    out.push(`  ${rec.name || 'Observer'}: ${(+rec.observer.lat).toFixed(5)}, ${(+rec.observer.lng).toFixed(5)} | Drone ${rec.aglFt} ft AGL | VLOS ${rec.vlosFt} ft | ${cov}`);
+      : Math.round(rec.coverage * 100) + '% of VLOS visible'
+        + (hasBvlos && rec.bvlosCoverage != null ? ' / ' + Math.round(rec.bvlosCoverage * 100) + '% of BVLOS visible' : '');
+    const rangeStr = hasBvlos ? `VLOS ${rec.vlosFt} ft | BVLOS ${rec.bvlosFt} ft` : `VLOS ${rec.vlosFt} ft`;
+    out.push(`  ${rec.name || 'Observer'}: ${(+rec.observer.lat).toFixed(5)}, ${(+rec.observer.lng).toFixed(5)} | Drone ${rec.aglFt} ft AGL | ${rangeStr} | ${cov}`);
     try {
       const glare = _glareAdvisoryText(rec);
       if (glare) out.push(`    Sun glare today: ${glare} (near-overhead passes can glare any time the sun is up)`);
@@ -17419,17 +17435,50 @@ function ackParcelDisclaimer() {
 }
 
 // --- Viewshed: tap-to-pick observer + compute ---
+const BVLOS_DEFAULT_FT = 5000;
 function _readVsInputs() {
   const aglFt = parseFloat((document.getElementById('vsAgl') || {}).value) || 200;
   const vlosFt = parseFloat((document.getElementById('vsVlos') || {}).value) || 2500;
-  return { aglFt, vlosFt };
+  const bvlosEl = document.getElementById('vsBvlosEnabled');
+  const bvlosEnabled = !!(bvlosEl && bvlosEl.checked);
+  const bvlosRaw = parseFloat((document.getElementById('vsBvlos') || {}).value);
+  const bvlosFt = bvlosEnabled ? (bvlosRaw > 0 ? bvlosRaw : BVLOS_DEFAULT_FT) : null;
+  return { aglFt, vlosFt, bvlosEnabled, bvlosFt };
 }
 
-// Dashed ring showing how far the VLOS range actually reaches at the current map
-// scale — as a cursor ghost while picking, and permanently around every placed
-// observer (touch devices never fire mousemove, so the placed rings are the only
-// guide there).
+// Dashed rings showing how far the VLOS and (when enabled) BVLOS ranges actually
+// reach at the current map scale — as cursor ghosts while picking, and permanently
+// around every placed observer (touch devices never fire mousemove, so the placed
+// rings are the only guide there).
 const VLOS_RING_STYLE = { color: '#5ec522', weight: 1.5, dashArray: '5,7', fillColor: '#5ec522', fillOpacity: 0.04, interactive: false };
+const BVLOS_RING_STYLE = { color: '#f97316', weight: 1.5, dashArray: '5,7', fillColor: '#f97316', fillOpacity: 0.04, interactive: false };
+
+function _vsPickStatusText() {
+  const { vlosFt, bvlosEnabled, bvlosFt } = _readVsInputs();
+  return (bvlosEnabled && bvlosFt > vlosFt)
+    ? `TAP MAP · VLOS ${vlosFt} ft · BVLOS ${bvlosFt} ft`
+    : `TAP MAP · VLOS ${vlosFt} ft`;
+}
+
+function _syncBvlosHint() {
+  const hint = document.getElementById('vsBvlosHint');
+  if (!hint) return;
+  const { vlosFt, bvlosEnabled, bvlosFt } = _readVsInputs();
+  if (bvlosEnabled && !(bvlosFt > vlosFt)) {
+    hint.textContent = `Enter a distance greater than the VLOS range (${vlosFt} ft).`;
+    hint.style.display = '';
+  } else {
+    hint.textContent = '';
+    hint.style.display = 'none';
+  }
+}
+
+function _onBvlosToggle() {
+  const cb = document.getElementById('vsBvlosEnabled');
+  const row = document.getElementById('vsBvlosRow');
+  if (row) row.style.display = (cb && cb.checked) ? '' : 'none';
+  _onVlosInputChange();
+}
 
 function startViewshedPick() {
   if (S._canopyEditing) return; // observer pick is disabled in canopy edit mode
@@ -17442,8 +17491,8 @@ function startViewshedPick() {
   document.getElementById('vsPickBtnMap')?.classList.add('active');
   document.getElementById('vsPickBtn')?.classList.add('active');
   if (S.map) S.map.getContainer().style.cursor = 'crosshair';
-  const { vlosFt } = _readVsInputs();
-  setStatus('viewshedStatus', 'loading', `TAP MAP · VLOS ${vlosFt} ft`);
+  _syncBvlosHint();
+  setStatus('viewshedStatus', 'loading', _vsPickStatusText());
   // Own mousemove handler rather than folding into the cursor-coordinate one in
   // initMap — that one runs a debounced elevation fetch we don't want to touch.
   if (S.map && !S._vlosMove) {
@@ -17455,23 +17504,36 @@ function startViewshedPick() {
 // Lazily created on the first cursor move, so it never flashes at a stale point.
 function _updateVlosGhost(latlng) {
   if (!S.map || typeof L === 'undefined' || typeof L.circle !== 'function') return;
-  const radius = ftToM(_readVsInputs().vlosFt);
+  const { vlosFt, bvlosEnabled, bvlosFt } = _readVsInputs();
+  const radius = ftToM(vlosFt);
   if (!S._vlosGhost) {
     S._vlosGhost = L.circle(latlng, Object.assign({ radius }, VLOS_RING_STYLE));
     S._vlosGhost.addTo(S.map); // bare on the map, NOT in S.mapLayers — invisible to popup aggregation, export and the 3D mirror
-    return;
+  } else {
+    S._vlosGhost.setLatLng(latlng);
+    if (S._vlosGhost.getRadius() !== radius) S._vlosGhost.setRadius(radius);
   }
-  S._vlosGhost.setLatLng(latlng);
-  if (S._vlosGhost.getRadius() !== radius) S._vlosGhost.setRadius(radius);
+  if (bvlosEnabled && bvlosFt > vlosFt) {
+    const bvlosRadius = ftToM(bvlosFt);
+    if (!S._bvlosGhost) {
+      S._bvlosGhost = L.circle(latlng, Object.assign({ radius: bvlosRadius }, BVLOS_RING_STYLE));
+      S._bvlosGhost.addTo(S.map); // bare on the map, same as _vlosGhost
+    } else {
+      S._bvlosGhost.setLatLng(latlng);
+      if (S._bvlosGhost.getRadius() !== bvlosRadius) S._bvlosGhost.setRadius(bvlosRadius);
+    }
+  } else if (S._bvlosGhost) {
+    if (S.map.hasLayer(S._bvlosGhost)) S.map.removeLayer(S._bvlosGhost);
+    S._bvlosGhost = null;
+  }
 }
 
-// Live-resize the ghost while the VLOS field is being edited mid-pick.
+// Live-resize the ghost ring(s) while VLOS / BVLOS inputs are edited mid-pick.
 function _onVlosInputChange() {
-  if (!S._viewshedPicking || !S._vlosGhost) return;
-  const radius = ftToM(_readVsInputs().vlosFt);
-  if (S._vlosGhost.getRadius() !== radius) S._vlosGhost.setRadius(radius);
-  const { vlosFt } = _readVsInputs();
-  setStatus('viewshedStatus', 'loading', `TAP MAP · VLOS ${vlosFt} ft`);
+  _syncBvlosHint();
+  if (!S._viewshedPicking) return;
+  setStatus('viewshedStatus', 'loading', _vsPickStatusText());
+  if (S._vlosGhost) _updateVlosGhost(S._vlosGhost.getLatLng());
 }
 
 function cancelViewshedPick() {
@@ -17484,6 +17546,10 @@ function cancelViewshedPick() {
   if (S._vlosGhost) {
     if (S.map && S.map.hasLayer(S._vlosGhost)) S.map.removeLayer(S._vlosGhost);
     S._vlosGhost = null;
+  }
+  if (S._bvlosGhost) {
+    if (S.map && S.map.hasLayer(S._bvlosGhost)) S.map.removeLayer(S._bvlosGhost);
+    S._bvlosGhost = null;
   }
 }
 
@@ -17521,8 +17587,9 @@ function _ensureObserverLayer() {
   return S.mapLayers.observers;
 }
 
-// One ring per observer, each at ITS OWN stored vlosFt — editing the #vsVlos
-// field must not move rings for observers already placed.
+// One ring per observer at ITS OWN stored vlosFt, plus a BVLOS ring when that
+// observer was placed with BVLOS enabled — editing the Terrain-tab fields must
+// not move rings for observers already placed.
 function _renderObserverRings() {
   if (typeof L === 'undefined' || typeof L.circle !== 'function') return;
   _ensureObserverLayer();
@@ -17533,6 +17600,10 @@ function _renderObserverRings() {
     if (!rec || !rec.observer) continue;
     g.addLayer(L.circle([rec.observer.lat, rec.observer.lng],
       Object.assign({ radius: ftToM(rec.vlosFt) }, VLOS_RING_STYLE)));
+    if (rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt) {
+      g.addLayer(L.circle([rec.observer.lat, rec.observer.lng],
+        Object.assign({ radius: ftToM(rec.bvlosFt) }, BVLOS_RING_STYLE)));
+    }
   }
 }
 
@@ -17572,10 +17643,13 @@ function _glareAdvisoryText(rec) {
 }
 
 function _observerPopupHtml(rec) {
+  const hasBvlos = rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt;
   const cov = rec.coverage == null
     ? (rec.computedAt && !(rec.grid && rec.mask) ? 'no terrain (not computed)' : '')
-    : Math.round(rec.coverage * 100) + '% of VLOS visible';
-  let html = `<b>${_esc(rec.name || 'Observer')}</b><br>Drone ${rec.aglFt} ft AGL · VLOS ${rec.vlosFt} ft`
+    : Math.round(rec.coverage * 100) + '% of VLOS visible'
+      + (hasBvlos && rec.bvlosCoverage != null ? ' · ' + Math.round(rec.bvlosCoverage * 100) + '% of BVLOS visible' : '');
+  const rangeStr = hasBvlos ? `VLOS ${rec.vlosFt} ft · BVLOS ${rec.bvlosFt} ft` : `VLOS ${rec.vlosFt} ft`;
+  let html = `<b>${_esc(rec.name || 'Observer')}</b><br>Drone ${rec.aglFt} ft AGL · ${rangeStr}`
     + (cov ? `<br>${_esc(cov)}` : '');
   try {
     const glare = _glareAdvisory(rec);
@@ -17624,8 +17698,12 @@ function _addObserverMarker(rec) {
 function _toPersistable(rec) {
   return {
     id: rec.id, areaKey: rec.areaKey, name: rec.name, observer: rec.observer,
-    aglFt: rec.aglFt, vlosFt: rec.vlosFt, grid: rec.grid, mask: rec.mask,
-    coverage: rec.coverage, demSource: rec.demSource, canopySource: rec.canopySource,
+    aglFt: rec.aglFt, vlosFt: rec.vlosFt,
+    bvlosFt: (rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt) ? rec.bvlosFt : null,
+    grid: rec.grid, mask: rec.mask,
+    coverage: rec.coverage,
+    bvlosCoverage: rec.bvlosCoverage != null ? rec.bvlosCoverage : null,
+    demSource: rec.demSource, canopySource: rec.canopySource,
     buildingCount: rec.buildingCount != null ? rec.buildingCount : null,
     structuresInCanopy: !!rec.structuresInCanopy,
     backdrop: rec.backdrop || null,
@@ -17637,12 +17715,13 @@ function _toPersistable(rec) {
 // Map-click handler when "Add Observer" is armed: append a record + compute it.
 function onViewshedMapClick(latlng) {
   cancelViewshedPick();
-  const { aglFt, vlosFt } = _readVsInputs();
+  const { aglFt, vlosFt, bvlosEnabled, bvlosFt } = _readVsInputs();
   const names = S.viewsheds.map(r => r.name);
   const name = uniqueViewshedName('Observer ' + (S.viewsheds.length + 1), names);
   const rec = makeViewshedRecord({
     id: genViewshedId(), areaKey: _currentAreaKey(), name,
     observer: { lat: latlng.lat, lng: latlng.lng }, aglFt, vlosFt,
+    bvlosFt: bvlosEnabled ? bvlosFt : null,
   });
   if (!rec) return;
   S.viewsheds.push(rec);
@@ -17688,8 +17767,24 @@ function _renderVisibleViewsheds() {
       ? ' · structures in NAIP-CHM'
       : (rec.buildingCount != null ? ` · ${rec.buildingCount} OSM bldgs` : '');
     const activeShown = computed.length > 1 && computed.some(x => x.id === S.activeViewshedId);
-    r.textContent = `${rec.name}: ${Math.round((rec.coverage || 0) * 100)}% of ${rec.vlosFt} ft VLOS visible @ ${rec.aglFt} ft AGL · DEM ${rec.demSource} · ${canLabel}${bldLabel}`
-      + (computed.length > 1 ? ` · ${computed.length} viewsheds shown (${activeShown ? 'red = selected, ' : ''}darker green = overlap)` : '');
+    const hasBvlosShown = computed.some(x => x.bvlosFt != null && x.bvlosFt > x.vlosFt);
+    const hasRecBvlos = rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt;
+    const covText = (hasRecBvlos && rec.bvlosCoverage != null)
+      ? `${Math.round((rec.coverage || 0) * 100)}% of ${rec.vlosFt} ft VLOS · ${Math.round(rec.bvlosCoverage * 100)}% of ${rec.bvlosFt} ft BVLOS visible`
+      : `${Math.round((rec.coverage || 0) * 100)}% of ${rec.vlosFt} ft VLOS visible`;
+    const legendParts = [];
+    if (computed.length > 1) {
+      if (activeShown) legendParts.push('red = selected');
+      legendParts.push('darker green = overlap');
+    }
+    if (hasBvlosShown) {
+      if (computed.length === 1) legendParts.push('green = VLOS');
+      legendParts.push('orange = BVLOS');
+    }
+    const suffix = computed.length > 1
+      ? ` · ${computed.length} viewsheds shown (${legendParts.join(', ')})`
+      : (legendParts.length ? ` · ${legendParts.join(', ')}` : '');
+    r.textContent = `${rec.name}: ${covText} @ ${rec.aglFt} ft AGL · DEM ${rec.demSource} · ${canLabel}${bldLabel}${suffix}`;
   }
   buildLayerControl();
 }
@@ -17726,8 +17821,9 @@ function toggleViewshedVisible(id) {
 function recomputeViewshed(id) {
   const rec = S.viewsheds.find(r => r.id === id);
   if (!rec) return;
-  const { aglFt, vlosFt } = _readVsInputs();
+  const { aglFt, vlosFt, bvlosEnabled, bvlosFt } = _readVsInputs();
   rec.aglFt = aglFt; rec.vlosFt = vlosFt;
+  rec.bvlosFt = (bvlosEnabled && bvlosFt > vlosFt) ? bvlosFt : null;
   setActiveViewshed(id);
   runViewshed(id);
 }
@@ -17811,12 +17907,18 @@ function renderObserverList() {
   }
   el.innerHTML = S.viewsheds.map(r => {
     const shown = r.visible !== false;
+    const hasBvlos = r.bvlosFt != null && r.bvlosFt > r.vlosFt;
     const cov = r.coverage == null
       ? (r.computedAt ? (r.grid && r.mask ? '' : 'no DEM') : 'pending…')
-      : Math.round(r.coverage * 100) + '%';
+      : Math.round(r.coverage * 100) + '%'
+        + (hasBvlos && r.bvlosCoverage != null ? ' / ' + Math.round(r.bvlosCoverage * 100) + '%' : '');
+    const bvlosBadge = hasBvlos
+      ? `<span style="font-family:var(--font-mono);font-size:9px;color:#f97316;border:1px solid rgba(249,115,22,0.45);border-radius:3px;padding:0 3px;flex-shrink:0;" title="BVLOS max ${r.bvlosFt} ft">BVLOS</span>`
+      : '';
     return `<div class="vs-obs-row${shown ? ' active' : ''}" data-id="${r.id}">`
       + `<span class="vs-obs-name" title="Rename" onclick="renameViewshedPrompt('${r.id}')">${_esc(r.name)}</span>`
-      + `<span class="vs-obs-cov">${_esc(cov)}</span>`
+      + bvlosBadge
+      + `<span class="vs-obs-cov"${hasBvlos ? ` title="VLOS ${r.vlosFt} ft / BVLOS ${r.bvlosFt} ft"` : ''}>${_esc(cov)}</span>`
       + `<span class="vs-obs-actions">`
       + `<button title="${shown ? 'Hide' : 'Show'}" onclick="toggleViewshedVisible('${r.id}')">${shown ? '◉' : '○'}</button>`
       + `<button title="Recompute" onclick="recomputeViewshed('${r.id}')">↻</button>`
@@ -17915,15 +18017,19 @@ async function runViewshed(id) {
   setStatus('viewshedStatus', 'loading', 'Computing...');
   const obs = rec.observer;
   const aglFt = rec.aglFt, vlosFt = rec.vlosFt;
-  try { Diag.note('viewshed.start', { vlosFt, aglFt, n: S.viewsheds.length }); } catch (_) {}
+  const bvlosFt = (rec.bvlosFt != null && rec.bvlosFt > vlosFt) ? rec.bvlosFt : null;
+  try { Diag.note('viewshed.start', { vlosFt, bvlosFt, aglFt, n: S.viewsheds.length }); } catch (_) {}
   try {
     const vlosM = ftToM(vlosFt), aglM = ftToM(aglFt);
-    const halfWidthM = vlosM + 50;
+    const bvlosM = bvlosFt ? ftToM(bvlosFt) : null;
+    const maxRangeM = bvlosM || vlosM;
+    const halfWidthM = maxRangeM + 50;
     const resM = Math.max(WORK_RES_M, (2 * halfWidthM) / MAX_GRID);
     const grid = makeGrid(obs.lat, obs.lng, halfWidthM, resM);
-    // Wide, coarse bare-earth grid (~10 km) purely for the terrain horizon —
-    // a ridge well beyond VLOS can still hide the rising/setting sun.
-    const hGrid = makeGrid(obs.lat, obs.lng, HORIZON_RADIUS_M, HORIZON_RES_M);
+    // Wide, coarse bare-earth grid (~10 km, or beyond the viewshed grid for long BVLOS)
+    // purely for the terrain horizon — a ridge well beyond VLOS can still hide the sun.
+    const horRadiusM = Math.max(HORIZON_RADIUS_M, halfWidthM + 1000);
+    const hGrid = makeGrid(obs.lat, obs.lng, horRadiusM, HORIZON_RES_M);
     _vsProgress(0.05);
     // NAIP-CHM heights already include buildings, so with that source selected
     // the OSM footprint fetch is skipped up front (no Overpass call for data the
@@ -17946,7 +18052,7 @@ async function runViewshed(id) {
     if (!owned()) { setStatus('viewshedStatus', '', ''); return; }
     if (!dem.demFlat) {
       setStatus('viewshedStatus', 'error', 'NO DEM');
-      rec.grid = null; rec.mask = null; rec.coverage = null;
+      rec.grid = null; rec.mask = null; rec.coverage = null; rec.bvlosCoverage = null;
       rec.demSource = 'unavailable'; rec.canopySource = can.canopyFlat ? can.source : null;
       rec.buildingCount = null;
       rec.structuresInCanopy = structures;
@@ -17968,7 +18074,7 @@ async function runViewshed(id) {
     rec.structuresInCanopy = structures;
     const dsm = sanitizeForKernel(dsmRaw, n);
     const { col: obsCol, row: obsRow } = latLngToCell(grid, obs.lat, obs.lng);
-    const mask = await _runViewshedKernel({ grid, dem: dem.demFlat, dsm, obsCol, obsRow, aglM, vlosRangeM: vlosM });
+    const mask = await _runViewshedKernel({ grid, dem: dem.demFlat, dsm, obsCol, obsRow, aglM, vlosRangeM: vlosM, bvlosRangeM: bvlosM });
     if (!owned()) { setStatus('viewshedStatus', '', ''); return; }
     // Sectors where a VISIBLE drone would sit below the terrain skyline
     // (terrain backdrop — hard to keep in sight). The skyline is seeded per
@@ -17987,6 +18093,7 @@ async function runViewshed(id) {
     rec.mask = mask;
     try { Diag.alloc('viewshedMask', mask.length); } catch (_) {}
     rec.coverage = viewshedCoverage(grid, mask, obsCol, obsRow, vlosM);
+    rec.bvlosCoverage = bvlosM ? viewshedCoverage(grid, mask, obsCol, obsRow, bvlosM, vlosM) : null;
     rec.demSource = dem.source;
     rec.canopySource = can.canopyFlat ? can.source : null;
     rec.computedAt = Date.now();
@@ -18019,6 +18126,8 @@ async function runViewshed(id) {
 // it stays in sync with the unit-tested computeViewshed in sar-preflight-raster.js.
 async function _runViewshedKernel(opts) {
   const { grid, dem, dsm, obsCol, obsRow, aglM, vlosRangeM } = opts;
+  const bvlosRangeM = (opts.bvlosRangeM != null && opts.bvlosRangeM > vlosRangeM) ? opts.bvlosRangeM : null;
+  const maxRangeM = bvlosRangeM || vlosRangeM;
   const cols = grid.cols, rows = grid.rows, cellSizeM = grid.resM;
   const out = new Uint8Array(rows * cols);
   const obsIdx = obsRow * cols + obsCol;
@@ -18027,20 +18136,25 @@ async function _runViewshedKernel(opts) {
   const pilotZ = obsGround + PILOT_EYE_M;
   const vlosCells = vlosRangeM / cellSizeM;
   const vlosCells2 = vlosCells * vlosCells;
-  const rMin = Math.max(0, Math.floor(obsRow - vlosCells));
-  const rMax = Math.min(rows - 1, Math.ceil(obsRow + vlosCells));
-  const cMin = Math.max(0, Math.floor(obsCol - vlosCells));
-  const cMax = Math.min(cols - 1, Math.ceil(obsCol + vlosCells));
+  const maxCells = maxRangeM / cellSizeM;
+  const maxCells2 = maxCells * maxCells;
+  const rMin = Math.max(0, Math.floor(obsRow - maxCells));
+  const rMax = Math.min(rows - 1, Math.ceil(obsRow + maxCells));
+  const cMin = Math.max(0, Math.floor(obsCol - maxCells));
+  const cMax = Math.min(cols - 1, Math.ceil(obsCol + maxCells));
   out[obsIdx] = 1;
   for (let row = rMin; row <= rMax; row++) {
     for (let col = cMin; col <= cMax; col++) {
       const dc = col - obsCol, dr = row - obsRow;
-      if (dc * dc + dr * dr > vlosCells2) continue;
+      const d2 = dc * dc + dr * dr;
+      if (d2 > maxCells2) continue;
       const idx = row * cols + col;
       if (idx === obsIdx) continue;
       const g = dem[idx];
       if (!Number.isFinite(g)) continue;
-      if (isVisible(obsCol, obsRow, pilotZ, col, row, g + aglM, dsm, cols, rows, cellSizeM)) out[idx] = 1;
+      if (isVisible(obsCol, obsRow, pilotZ, col, row, g + aglM, dsm, cols, rows, cellSizeM)) {
+        out[idx] = d2 <= vlosCells2 ? 1 : (VIEWSHED_BVLOS_BIT | 1);
+      }
     }
     if ((row - rMin) % 16 === 0) {
       _vsProgress(0.2 + 0.78 * (row - rMin) / Math.max(1, rMax - rMin));
@@ -20652,7 +20766,8 @@ if (typeof module !== 'undefined' && module.exports) {
     genViewshedId, _ensureObserverLayer, _addObserverMarker, _observerPopupHtml, _toPersistable,
     _renderVisibleViewsheds, setActiveViewshed, toggleViewshedVisible, recomputeViewshed, renameViewshed, renameViewshedPrompt,
     removeViewshed, renderObserverList, restoreViewsheds,
-    VLOS_RING_STYLE, _updateVlosGhost, _onVlosInputChange, _renderObserverRings,
+    VLOS_RING_STYLE, BVLOS_RING_STYLE, BVLOS_DEFAULT_FT, _readVsInputs, _onBvlosToggle, _syncBvlosHint,
+    _updateVlosGhost, _onVlosInputChange, _renderObserverRings,
     buildLayerControl, toggleLayer, setLayerVisible, updateWireDisplay,
     _sectionOpen, _sectionClose, toggleLayerSection, _persistLayerUiState, restoreLayerUiState,
     PLANS_OFF_SECTIONS, PLANS_OFF_LAYERS, togglePlansMode, _applyPlansMode, _plansLayerExists,
@@ -20727,7 +20842,7 @@ if (typeof module !== 'undefined' && module.exports) {
     _update3dLight, _context3dTime,
     scrollTabs, updateScrollBtns,
     importKML, handleKMLFile, parseKML,
-    copyBriefing, buildBriefingText,
+    copyBriefing, buildBriefingText, _briefingObserverLines,
     generatePDFBriefing, shareBriefingEmail, openInSARTopo,
     _captureBriefingMap, _capture3dMap, _compositeMapCapture, briefingPdfSlices, _buildAndExportPDF, _openEmailBriefingWindow,
     clearAllCaches, _updateTimeBar, resolveSectionalEdition, CACHE_VIEW_JOBS, _cacheViewJobOutcome,

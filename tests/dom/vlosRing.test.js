@@ -42,7 +42,7 @@ globalThis.L = {
 const app = require('../../sar-preflight.js');
 const {
   S, startViewshedPick, cancelViewshedPick, _updateVlosGhost, _onVlosInputChange,
-  _renderObserverRings, VLOS_RING_STYLE,
+  _renderObserverRings, VLOS_RING_STYLE, BVLOS_RING_STYLE, _onBvlosToggle,
 } = app;
 
 function fakeMap() {
@@ -60,19 +60,25 @@ function fakeMap() {
   };
 }
 
-function reset(vlosFt = 2500) {
+function reset(vlosFt = 2500, bvlosEnabled = false, bvlosFt = 5000) {
   S.map = fakeMap();
   S.mapLayers = {};
   S.viewsheds = [];
   S._viewshedPicking = false;
   S._canopyEditing = false;
   S._vlosGhost = null;
+  S._bvlosGhost = null;
   S._vlosMove = null;
   S.drawHandler = null;
   S.is3D = false;
   document.body.innerHTML = `
     <input id="vsAgl" type="number" value="200">
     <input id="vsVlos" type="number" value="${vlosFt}">
+    <input id="vsBvlosEnabled" type="checkbox"${bvlosEnabled ? ' checked' : ''}>
+    <div id="vsBvlosRow" style="${bvlosEnabled ? '' : 'display:none;'}">
+      <input id="vsBvlos" type="number" value="${bvlosFt}">
+      <div id="vsBvlosHint" style="display:none;"></div>
+    </div>
     <div id="viewshedStatus"></div>
     <button id="vsPickBtn"></button>
     <button id="vsPickBtnMap"></button>
@@ -263,5 +269,106 @@ describe('setLayerVisible("observers") moves markers and rings together', () => 
     app.setLayerVisible('observers', true);
     expect(S.map.hasLayer(S.mapLayers.observers)).toBe(true);
     expect(S.map.hasLayer(S.mapLayers.observer_rings)).toBe(true);
+  });
+});
+
+describe('BVLOS checkbox, max distance input, and dual VLOS/BVLOS rings', () => {
+  beforeEach(() => reset(2500, false, 5000));
+
+  it('_onBvlosToggle shows the BVLOS max distance row when checked and hides it when unchecked', () => {
+    const cb = document.getElementById('vsBvlosEnabled');
+    const row = document.getElementById('vsBvlosRow');
+    expect(row.style.display).toBe('none');
+    cb.checked = true;
+    _onBvlosToggle();
+    expect(row.style.display).toBe('');
+    cb.checked = false;
+    _onBvlosToggle();
+    expect(row.style.display).toBe('none');
+  });
+
+  it('shows a validation hint when BVLOS distance is not greater than VLOS range', () => {
+    reset(2500, true, 2000);
+    _onVlosInputChange();
+    const hint = document.getElementById('vsBvlosHint');
+    expect(hint.style.display).toBe('');
+    expect(hint.textContent).toContain('2500 ft');
+    document.getElementById('vsBvlos').value = '6000';
+    _onVlosInputChange();
+    expect(hint.style.display).toBe('none');
+  });
+
+  it('draws BOTH VLOS (green) and BVLOS (orange) cursor ghost rings when BVLOS is checked', () => {
+    reset(2500, true, 6000);
+    L.circle.mockClear();
+    startViewshedPick();
+    expect(document.getElementById('viewshedStatus').textContent).toContain('VLOS 2500 ft');
+    expect(document.getElementById('viewshedStatus').textContent).toContain('BVLOS 6000 ft');
+    S.map.fire('mousemove', { latlng: { lat: 38.7, lng: -120.9 } });
+    expect(S._vlosGhost).toBeTruthy();
+    expect(S._bvlosGhost).toBeTruthy();
+    expect(S._vlosGhost.getRadius()).toBeCloseTo(2500 * 0.3048, 6);
+    expect(S._bvlosGhost.getRadius()).toBeCloseTo(6000 * 0.3048, 6);
+    expect(S._vlosGhost.options.color).toBe(VLOS_RING_STYLE.color);
+    expect(S._bvlosGhost.options.color).toBe(BVLOS_RING_STYLE.color);
+    expect(S._bvlosGhost.options.interactive).toBe(false);
+    expect(Object.values(S.mapLayers)).not.toContain(S._bvlosGhost);
+    // Reuses both rings on subsequent moves
+    const gV = S._vlosGhost, gB = S._bvlosGhost;
+    S.map.fire('mousemove', { latlng: { lat: 38.8, lng: -121.0 } });
+    expect(S._vlosGhost).toBe(gV);
+    expect(S._bvlosGhost).toBe(gB);
+    expect(S._bvlosGhost.getLatLng()).toEqual({ lat: 38.8, lng: -121.0 });
+    expect(L.circle).toHaveBeenCalledTimes(2);
+  });
+
+  it('updates and toggles the BVLOS ghost ring live mid-pick', () => {
+    reset(2500, true, 5000);
+    startViewshedPick();
+    S.map.fire('mousemove', { latlng: { lat: 38.7, lng: -120.9 } });
+    document.getElementById('vsBvlos').value = '8000';
+    _onVlosInputChange();
+    expect(S._bvlosGhost.getRadius()).toBeCloseTo(8000 * 0.3048, 6);
+    expect(document.getElementById('viewshedStatus').textContent).toContain('BVLOS 8000 ft');
+    // Unchecking BVLOS mid-pick removes the orange ring
+    const ghostB = S._bvlosGhost;
+    document.getElementById('vsBvlosEnabled').checked = false;
+    _onBvlosToggle();
+    expect(S.map.removeLayer).toHaveBeenCalledWith(ghostB);
+    expect(S._bvlosGhost).toBeNull();
+    expect(document.getElementById('viewshedStatus').textContent).not.toContain('BVLOS');
+    // Re-checking BVLOS mid-pick brings it back at the cursor
+    document.getElementById('vsBvlosEnabled').checked = true;
+    _onBvlosToggle();
+    expect(S._bvlosGhost).toBeTruthy();
+    expect(S._bvlosGhost.getRadius()).toBeCloseTo(8000 * 0.3048, 6);
+  });
+
+  it('cancelViewshedPick removes BOTH VLOS and BVLOS ghost rings', () => {
+    reset(2500, true, 5000);
+    startViewshedPick();
+    S.map.fire('mousemove', { latlng: { lat: 38.7, lng: -120.9 } });
+    const gV = S._vlosGhost, gB = S._bvlosGhost;
+    cancelViewshedPick();
+    expect(S.map.removeLayer).toHaveBeenCalledWith(gV);
+    expect(S.map.removeLayer).toHaveBeenCalledWith(gB);
+    expect(S._vlosGhost).toBeNull();
+    expect(S._bvlosGhost).toBeNull();
+  });
+
+  it('_renderObserverRings draws both green VLOS and orange BVLOS rings for BVLOS observers', () => {
+    S.viewsheds = [
+      { id: 'a', observer: { lat: 38.7, lng: -120.9 }, vlosFt: 2500, bvlosFt: 6000 },
+      { id: 'b', observer: { lat: 38.8, lng: -121.0 }, vlosFt: 2500, bvlosFt: null },
+    ];
+    _renderObserverRings();
+    const rings = S.mapLayers.observer_rings.getLayers();
+    expect(rings).toHaveLength(3);
+    expect(rings[0].getRadius()).toBeCloseTo(2500 * 0.3048, 6);
+    expect(rings[0].options.color).toBe(VLOS_RING_STYLE.color);
+    expect(rings[1].getRadius()).toBeCloseTo(6000 * 0.3048, 6);
+    expect(rings[1].options.color).toBe(BVLOS_RING_STYLE.color);
+    expect(rings[2].getRadius()).toBeCloseTo(2500 * 0.3048, 6);
+    expect(rings[2].options.color).toBe(VLOS_RING_STYLE.color);
   });
 });

@@ -23,6 +23,13 @@ const WIRE_CATEGORIES = {
 const CHANGELOG_URL = 'https://github.com/TheCoderPerson/SAR-Preflight/blob/master/CHANGELOG.md';
 const CHANGELOG_ENTRIES = [
   {
+    version: '2026.12.03-a',
+    date: '2026-12-03',
+    changes: [
+      'Viewshed BVLOS mode (Terrain tab): check the new BVLOS option to enter a BVLOS max distance (ft). Placing an observer shows both the green VLOS ring and an orange BVLOS ring, and computes line-of-sight out to the BVLOS distance using the same Drone AGL height — rendering VLOS in green and the BVLOS portion beyond VLOS in orange across 2D, 3D, GeoTIFF/KMZ, and split KML/GeoJSON polygon exports.',
+    ],
+  },
+  {
     version: '2026.11.29-a',
     date: '2026-11-29',
     changes: [
@@ -3826,6 +3833,7 @@ const KML_STYLE_DEFS = {
   aircraft:  { color: 'ffd4b606', width: 2, icon: 'airports.png' },  // cyan — ADS-B (plane)
   observer:  { color: 'ff5ec522', width: 2, icon: 'placemark_circle.png' }, // green — viewshed observer
   viewshed:  { color: 'ff5ec522', fill: '305ec522', width: 2 }, // green — viewshed visibility polygon (matches observer)
+  viewshedBvlos: { color: 'ff1673f9', fill: '301673f9', width: 2 }, // orange (#f97316) — BVLOS viewshed visibility polygon
   trail:     { color: 'ffb672f4', width: 2 },                   // pink — OSM named trails
   responseRoad:   { color: 'ffeed322', width: 4, icon: 'placemark_circle.png' }, // cyan — response route on road (+ road-end point)
   responseForest: { color: 'ff0b9ef5', width: 4 },              // amber — response route on forest / unpaved road

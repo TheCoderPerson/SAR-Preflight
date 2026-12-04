@@ -11,6 +11,10 @@ const FT_PER_M = 1 / 0.3048;
 const R_EARTH_M = 6371008.8;             // mean Earth radius (los.py)
 const PILOT_EYE_M = 5.5 * M_PER_FT;      // 1.6764 m — assumed observer eye height
 const VLOS_DEFAULT_M = 2500 * M_PER_FT;  // 762 m — default visual line-of-sight range
+const BVLOS_DEFAULT_M = 5000 * M_PER_FT; // 1524 m — default BVLOS max distance
+const VIEWSHED_ACTIVE_BIT = 128;         // bit 7: selected observer sees this cell (multi-observer composite)
+const VIEWSHED_BVLOS_BIT = 64;           // bit 6: visible in BVLOS zone (beyond VLOS range)
+const VIEWSHED_COUNT_MASK = 63;          // bits 0..5: observer count (1..63)
 const WORK_RES_M = 3.0;                   // working grid resolution (config.py)
 const MAX_GRID = 512;                     // cap on grid dimension for browser perf
 const KERNEL_SENTINEL = -1e6;             // NaN obstacle sentinel (pipeline.py)
@@ -534,7 +538,9 @@ function isVisible(px, py, pilotZ, tx, ty, targetZ, dsm, cols, rows, cellSizeM) 
   return true;
 }
 
-// Compute the full viewshed mask (Uint8: 1 = drone visible, 0 = not / unknown).
+// Compute the full viewshed mask (Uint8: 0 = not / unknown, 1 = visible in VLOS,
+// VIEWSHED_BVLOS_BIT | 1 = visible in BVLOS beyond vlosRangeM up to bvlosRangeM).
+// Both VLOS and BVLOS use the same aglM for target altitude.
 // dem: raw DEM (NaN allowed); dsm: sanitized obstacle surface (NaN→sentinel).
 function computeViewshed(opts) {
   const grid = opts.grid;
@@ -543,6 +549,8 @@ function computeViewshed(opts) {
   const pilotEyeM = opts.pilotEyeM != null ? opts.pilotEyeM : PILOT_EYE_M;
   const aglM = opts.aglM;
   const vlosRangeM = opts.vlosRangeM != null ? opts.vlosRangeM : VLOS_DEFAULT_M;
+  const bvlosRangeM = (opts.bvlosRangeM != null && opts.bvlosRangeM > vlosRangeM) ? opts.bvlosRangeM : null;
+  const maxRangeM = bvlosRangeM || vlosRangeM;
   const onProgress = opts.onProgress;
 
   const cols = grid.cols, rows = grid.rows, cellSizeM = grid.resM;
@@ -554,23 +562,26 @@ function computeViewshed(opts) {
 
   const vlosCells = vlosRangeM / cellSizeM;
   const vlosCells2 = vlosCells * vlosCells;
-  const rMin = Math.max(0, Math.floor(obsRow - vlosCells));
-  const rMax = Math.min(rows - 1, Math.ceil(obsRow + vlosCells));
-  const cMin = Math.max(0, Math.floor(obsCol - vlosCells));
-  const cMax = Math.min(cols - 1, Math.ceil(obsCol + vlosCells));
+  const maxCells = maxRangeM / cellSizeM;
+  const maxCells2 = maxCells * maxCells;
+  const rMin = Math.max(0, Math.floor(obsRow - maxCells));
+  const rMax = Math.min(rows - 1, Math.ceil(obsRow + maxCells));
+  const cMin = Math.max(0, Math.floor(obsCol - maxCells));
+  const cMax = Math.min(cols - 1, Math.ceil(obsCol + maxCells));
 
   out[obsIdx] = 1; // the observer can always see their own location
   for (let row = rMin; row <= rMax; row++) {
     for (let col = cMin; col <= cMax; col++) {
       const dc = col - obsCol, dr = row - obsRow;
-      if (dc * dc + dr * dr > vlosCells2) continue;
+      const d2 = dc * dc + dr * dr;
+      if (d2 > maxCells2) continue;
       const idx = row * cols + col;
       if (idx === obsIdx) continue;
       const g = dem[idx];
       if (!Number.isFinite(g)) continue; // unknown terrain
       const targetZ = g + aglM;
       if (isVisible(obsCol, obsRow, pilotZ, col, row, targetZ, dsm, cols, rows, cellSizeM)) {
-        out[idx] = 1;
+        out[idx] = d2 <= vlosCells2 ? 1 : (VIEWSHED_BVLOS_BIT | 1);
       }
     }
     if (onProgress) onProgress((row - rMin + 1) / Math.max(1, rMax - rMin + 1));
@@ -699,15 +710,20 @@ function shadowMaskToRGBA(grid, mask) {
 }
 
 // Fraction of in-range cells that are visible (for the result readout).
-function viewshedCoverage(grid, mask, obsCol, obsRow, vlosRangeM) {
+// Optional minRangeM restricts to the annulus (minRangeM, vlosRangeM] (used for BVLOS).
+function viewshedCoverage(grid, mask, obsCol, obsRow, vlosRangeM, minRangeM) {
   const cols = grid.cols, rows = grid.rows;
-  const vlosCells = vlosRangeM / grid.resM;
-  const vlosCells2 = vlosCells * vlosCells;
+  const maxCells = vlosRangeM / grid.resM;
+  const maxCells2 = maxCells * maxCells;
+  const minCells = (minRangeM != null && minRangeM > 0) ? minRangeM / grid.resM : 0;
+  const minCells2 = minCells * minCells;
   let total = 0, vis = 0;
   for (let row = 0; row < rows; row++) {
     for (let col = 0; col < cols; col++) {
       const dc = col - obsCol, dr = row - obsRow;
-      if (dc * dc + dr * dr > vlosCells2) continue;
+      const d2 = dc * dc + dr * dr;
+      if (d2 > maxCells2) continue;
+      if (minCells2 > 0 && d2 <= minCells2) continue;
       total++;
       if (mask[row * cols + col]) vis++;
     }
@@ -827,15 +843,17 @@ function computeBackdropSectors(opts) {
 // Composite N computed viewsheds into ONE union grid + mask so several
 // observers can drape through the app's single viewshed overlay (2D + 3D).
 // The output mask holds the COUNT of observers that see each cell in its low
-// 7 bits (0 = none, capped at 127); bit 128 flags cells seen by the observer
-// named by opts.activeId, so the color ramp can paint the selected observer's
-// coverage red while overlap zones shade darker green. Render-only: each
-// record keeps its own full-resolution 0/1 grid/mask (exports are
-// unaffected). The single-record case passes grid/mask through BY REFERENCE
-// and ignores activeId — a lone viewshed stays plain green, and flagging it
-// would mutate the persisted record mask. Union resolution follows the
-// finest member grid, capped at maxDim per axis so far-apart observers can't
-// explode the canvas.
+// 6 bits (0 = none, capped at 63); bit 64 (VIEWSHED_BVLOS_BIT) marks cells
+// visible ONLY in the BVLOS zone (beyond VLOS — any VLOS observer wins over
+// BVLOS so green VLOS is never downgraded to orange); bit 128
+// (VIEWSHED_ACTIVE_BIT) flags cells seen by the observer named by opts.activeId
+// (in the winning zone), so the color ramp can paint the selected observer's
+// VLOS coverage red while overlap zones shade darker. Render-only: each record
+// keeps its own full-resolution mask (exports are unaffected). The single-record
+// case passes grid/mask through BY REFERENCE and ignores activeId — a lone
+// viewshed stays green (VLOS) + orange (BVLOS), and flagging it would mutate
+// the persisted record mask. Union resolution follows the finest member grid,
+// capped at maxDim per axis so far-apart observers can't explode the canvas.
 // ============================================================
 function compositeViewsheds(records, maxDim, opts) {
   const recs = (records || []).filter(r => r && r.grid && r.mask);
@@ -867,10 +885,13 @@ function compositeViewsheds(records, maxDim, opts) {
     mPerDegLat, mPerDegLng,
     bounds: { west, south, east, north },
   };
-  const mask = new Uint8Array(rows * cols);
+  const n = rows * cols;
+  const vlosCnt = new Uint8Array(n);
+  const bvlosCnt = new Uint8Array(n);
+  const activeFlags = new Uint8Array(n); // bit 1 = active VLOS, bit 2 = active BVLOS
   recs.forEach(r => {
     const g = r.grid, m = r.mask;
-    const activeBit = (opts && opts.activeId != null && r.id === opts.activeId) ? 128 : 0;
+    const isActive = opts && opts.activeId != null && r.id === opts.activeId;
     const r0 = gridLatToRow(grid, g.bounds.north);
     const r1 = gridLatToRow(grid, g.bounds.south);
     const c0 = gridLngToCol(grid, g.bounds.west);
@@ -883,14 +904,27 @@ function compositeViewsheds(records, maxDim, opts) {
         const lng = gridColToLng(grid, col);
         const sx = Math.floor((lng - g.west) / (g.east - g.west) * g.cols);
         if (sx < 0 || sx >= g.cols) continue;
-        if (m[sy * g.cols + sx]) {
-          const idx = row * cols + col;
-          const cnt = mask[idx] & 127; // low 7 bits = observer count, bit 128 = active observer
-          mask[idx] = (mask[idx] & 128) | (cnt < 127 ? cnt + 1 : 127) | activeBit;
+        const mv = m[sy * g.cols + sx];
+        if (!mv) continue;
+        const idx = row * cols + col;
+        if (mv & VIEWSHED_BVLOS_BIT) {
+          if (bvlosCnt[idx] < VIEWSHED_COUNT_MASK) bvlosCnt[idx]++;
+          if (isActive) activeFlags[idx] |= 2;
+        } else {
+          if (vlosCnt[idx] < VIEWSHED_COUNT_MASK) vlosCnt[idx]++;
+          if (isActive) activeFlags[idx] |= 1;
         }
       }
     }
   });
+  const mask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (vlosCnt[i]) {
+      mask[i] = vlosCnt[i] | ((activeFlags[i] & 1) ? VIEWSHED_ACTIVE_BIT : 0);
+    } else if (bvlosCnt[i]) {
+      mask[i] = VIEWSHED_BVLOS_BIT | bvlosCnt[i] | ((activeFlags[i] & 2) ? VIEWSHED_ACTIVE_BIT : 0);
+    }
+  }
   return { grid, mask };
 }
 
@@ -906,22 +940,36 @@ function canopyColorRamp(heightM) {
   return [_lerp(237, 13, t), _lerp(201, 94, t), _lerp(135, 40, t), 255];
 }
 
-// v = number of observers that see the cell in the low 7 bits (composite
-// masks carry counts; single-viewshed masks are 0/1 — the export path only
-// ever feeds those, so it can never hit the red tiers). Bit 128 = the cell is
-// seen by the SELECTED observer (compositeViewsheds activeId) → red family;
-// overlap zones step darker in both families.
+// v = number of observers that see the cell in the low 6 bits (composite
+// masks carry counts; single-viewshed masks carry 0, 1 for VLOS, or
+// VIEWSHED_BVLOS_BIT|1 for BVLOS — the export path only ever feeds those, so
+// it renders green VLOS + orange BVLOS and never hits the red tiers).
+// Bit 64 (VIEWSHED_BVLOS_BIT) = BVLOS zone beyond VLOS → orange family.
+// Bit 128 (VIEWSHED_ACTIVE_BIT) = seen by the SELECTED observer → red family
+// for VLOS, bright-orange family for BVLOS; overlap zones step darker.
 function viewshedColorRamp(v) {
   if (!v) return [0, 0, 0, 0];
-  if (v & 128) {
-    const others = (v & 127) - 1;             // total count minus the active observer
+  const count = v & VIEWSHED_COUNT_MASK;
+  if (v & VIEWSHED_BVLOS_BIT) {
+    if (v & VIEWSHED_ACTIVE_BIT) {
+      const others = count - 1;
+      if (others <= 0) return [251, 146, 60, 255]; // selected observer BVLOS only (orange-400)
+      if (others === 1) return [249, 115, 22, 255]; // + 1 other BVLOS (orange-500)
+      return [234, 88, 12, 255];                    // + 2+ others BVLOS (orange-600)
+    }
+    if (count <= 1) return [249, 115, 22, 255]; // BVLOS 1 observer (orange-500)
+    if (count === 2) return [234, 88, 12, 255]; // BVLOS 2 observers overlap (orange-600)
+    return [194, 65, 12, 255];                  // BVLOS 3+ observers overlap (orange-700)
+  }
+  if (v & VIEWSHED_ACTIVE_BIT) {
+    const others = count - 1;                 // total count minus the active observer
     if (others <= 0) return [239, 68, 68, 255]; // selected observer only (red-500)
     if (others === 1) return [220, 38, 38, 255]; // + 1 other (red-600)
     return [185, 28, 28, 255];                  // + 2+ others (red-700)
   }
-  if (v === 1) return [34, 197, 94, 255]; // --accent-green (green-500)
-  if (v === 2) return [21, 128, 61, 255]; // 2 observers overlap (green-700)
-  return [20, 83, 45, 255];               // 3+ observers overlap (green-900)
+  if (count === 1) return [34, 197, 94, 255]; // --accent-green (green-500)
+  if (count === 2) return [21, 128, 61, 255]; // 2 observers overlap (green-700)
+  return [20, 83, 45, 255];                   // 3+ observers overlap (green-900)
 }
 
 function canopyGridToRGBA(grid, canopyFlat) {
@@ -2304,6 +2352,9 @@ function makeViewshedRecord(opts) {
   const num = v => (v == null || v === '' || !Number.isFinite(+v)) ? null : +v;
   const lat = num(o.lat), lng = num(o.lng);
   if (lat == null || lng == null) return null;
+  const vlosFt = num(opts.vlosFt) != null ? num(opts.vlosFt) : 2500;
+  const bvlosRaw = num(opts.bvlosFt);
+  const bvlosFt = (bvlosRaw != null && bvlosRaw > vlosFt) ? bvlosRaw : null;
   let mask = opts.mask;
   if (mask != null && !(mask instanceof Uint8Array)) mask = new Uint8Array(mask);
   return {
@@ -2312,10 +2363,12 @@ function makeViewshedRecord(opts) {
     name: opts.name != null ? String(opts.name) : '',
     observer: { lat, lng },
     aglFt: num(opts.aglFt) != null ? num(opts.aglFt) : 200,    // missing/null -> the compute default, never 0
-    vlosFt: num(opts.vlosFt) != null ? num(opts.vlosFt) : 2500,
+    vlosFt,
+    bvlosFt, // null unless BVLOS is enabled and > vlosFt
     grid: opts.grid || null,
     mask: mask || null,
     coverage: opts.coverage != null ? opts.coverage : null,
+    bvlosCoverage: bvlosFt != null && opts.bvlosCoverage != null ? opts.bvlosCoverage : null,
     demSource: opts.demSource || null,
     canopySource: opts.canopySource || null,
     buildingCount: num(opts.buildingCount), // null = OSM buildings not included in this compute
@@ -2357,13 +2410,16 @@ function uniqueViewshedName(base, existingNames) {
 function observerKmlDescription(rec, extras) {
   if (!rec) return '';
   const o = rec.observer || {};
+  const hasBvlos = rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt;
   const cov = (rec.coverage == null) ? (rec.grid && rec.mask ? '--' : 'not computed')
-    : Math.round(rec.coverage * 100) + '% of VLOS visible';
+    : Math.round(rec.coverage * 100) + '% of VLOS visible'
+      + (hasBvlos && rec.bvlosCoverage != null ? ' / ' + Math.round(rec.bvlosCoverage * 100) + '% of BVLOS visible' : '');
   const lines = [
     rec.name ? `Observer: ${rec.name}` : 'Observer',
     (Number.isFinite(+o.lat) && Number.isFinite(+o.lng)) ? `Location: ${(+o.lat).toFixed(5)}, ${(+o.lng).toFixed(5)}` : '',
     `Drone AGL: ${rec.aglFt} ft`,
     `VLOS range: ${rec.vlosFt} ft`,
+    hasBvlos ? `BVLOS max distance: ${rec.bvlosFt} ft` : '',
     `Viewshed: ${cov}`,
     rec.demSource ? `Terrain: ${rec.demSource}` : '',
     rec.canopySource ? `Canopy: ${rec.canopySource}` : '',
@@ -2621,20 +2677,49 @@ function viewshedToPolygons(grid, mask, opts) {
   return parts;
 }
 
+// Partition a viewshed mask into separate VLOS-only and BVLOS-only binary masks
+// (for vector polygon export). Returns { vlosMask, bvlosMask, hasBvlos }.
+function splitViewshedMask(mask) {
+  if (!mask) return { vlosMask: null, bvlosMask: null, hasBvlos: false };
+  const n = mask.length;
+  let hasBvlos = false;
+  for (let i = 0; i < n; i++) {
+    if (mask[i] & VIEWSHED_BVLOS_BIT) { hasBvlos = true; break; }
+  }
+  if (!hasBvlos) return { vlosMask: mask, bvlosMask: null, hasBvlos: false };
+  const vlosMask = new Uint8Array(n);
+  const bvlosMask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = mask[i];
+    if (!v) continue;
+    if (v & VIEWSHED_BVLOS_BIT) bvlosMask[i] = 1;
+    else vlosMask[i] = 1;
+  }
+  return { vlosMask, bvlosMask, hasBvlos: true };
+}
+
 // Plain-text KML/GeoJSON description for one viewshed polygon part.
-// part = { index, count, areaM2 }.
+// part = { index, count, areaM2, zone? ('vlos'|'bvlos') }.
 function viewshedPolygonDescription(rec, part) {
   if (!rec) return '';
   part = part || {};
+  const hasBvlos = rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt;
   const areaM2 = +part.areaM2;
   const areaTxt = Number.isFinite(areaM2)
     ? (areaM2 >= 1e6 ? `${(areaM2 / 1e6).toFixed(2)} km2` : `${(areaM2 / 1e4).toFixed(1)} ha`)
     : '';
+  const zoneTag = part.zone === 'bvlos' ? ' [BVLOS]' : (part.zone === 'vlos' ? ' [VLOS]' : '');
+  const rangeLine = hasBvlos
+    ? `Drone AGL: ${rec.aglFt} ft / VLOS range: ${rec.vlosFt} ft / BVLOS max: ${rec.bvlosFt} ft`
+    : `Drone AGL: ${rec.aglFt} ft / VLOS range: ${rec.vlosFt} ft`;
+  const covLine = part.zone === 'bvlos'
+    ? (rec.bvlosCoverage != null ? `Viewshed: ${Math.round(rec.bvlosCoverage * 100)}% of BVLOS visible` : '')
+    : (rec.coverage != null ? `Viewshed: ${Math.round(rec.coverage * 100)}% of VLOS visible` : '');
   const lines = [
-    `Viewshed (vector): ${rec.name || 'Observer'}`,
+    `Viewshed (vector): ${rec.name || 'Observer'}${zoneTag}`,
     part.count > 1 ? `Part ${part.index} of ${part.count} (largest visible regions)` : '',
-    `Drone AGL: ${rec.aglFt} ft / VLOS range: ${rec.vlosFt} ft`,
-    rec.coverage != null ? `Viewshed: ${Math.round(rec.coverage * 100)}% of VLOS visible` : '',
+    rangeLine,
+    covLine,
     rec.demSource ? `Terrain: ${rec.demSource}` : '',
     rec.canopySource ? `Canopy: ${rec.canopySource}` : '',
     areaTxt ? `Approx. area: ${areaTxt}` : '',
@@ -2647,7 +2732,8 @@ function viewshedPolygonDescription(rec, part) {
 // --- CJS export for Node/Vitest ---
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    M_PER_FT, FT_PER_M, R_EARTH_M, PILOT_EYE_M, VLOS_DEFAULT_M, WORK_RES_M,
+    M_PER_FT, FT_PER_M, R_EARTH_M, PILOT_EYE_M, VLOS_DEFAULT_M, BVLOS_DEFAULT_M,
+    VIEWSHED_ACTIVE_BIT, VIEWSHED_BVLOS_BIT, VIEWSHED_COUNT_MASK, WORK_RES_M,
     MAX_GRID, KERNEL_SENTINEL, META_ZOOM, META_BASE_DEFAULT,
     cogPickLevel, cogMaskLevelFor, applyCloudMask,
     NAIP_CHM_LABEL, NAIP_CHM_NODATA, NAIP_CHM_SCALE, canopySourceIncludesStructures, latLngToUtm,
@@ -2677,7 +2763,7 @@ if (typeof module !== 'undefined' && module.exports) {
     decimateCanopyMesh, canopyMeshIndexed, normalFromSlopes,
     encodeGeoTiffRGBA, reprojectRgbaTo3857, worldFileForBounds, WGS84_WKT, WEBMERC_WKT, crc32, zipStore,
     makeViewshedRecord, viewshedFilenameSlug, uniqueViewshedName, observerKmlDescription,
-    labelMaskComponents, traceLabelRings, simplifyRing, viewshedToPolygons, viewshedPolygonDescription,
+    labelMaskComponents, traceLabelRings, simplifyRing, viewshedToPolygons, splitViewshedMask, viewshedPolygonDescription,
     VIEWSHED_POLY_TOL_CELLS, VIEWSHED_POLY_MIN_BLOB_CELLS, VIEWSHED_POLY_MIN_BLOB_FRAC,
     VIEWSHED_POLY_MIN_HOLE_CELLS, VIEWSHED_POLY_MAX_BLOBS, VIEWSHED_POLY_MAX_HOLES,
   };
