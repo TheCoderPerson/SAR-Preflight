@@ -1,5 +1,6 @@
 const {
   canopyColorRamp, viewshedColorRamp, canopyGridToRGBA, viewshedMaskToRGBA,
+  VIEWSHED_ACTIVE_BIT, VIEWSHED_BVLOS_BIT,
 } = require('../../sar-preflight-raster.js');
 
 describe('canopyColorRamp', () => {
@@ -43,6 +44,22 @@ describe('viewshedColorRamp', () => {
     expect(viewshedColorRamp(128 | 7)).toEqual([185, 28, 28, 255]); // clamps at the 2+-others tier
     expect(viewshedColorRamp(128)).toEqual([239, 68, 68, 255]);     // defensive: flag with count 0
   });
+  it('bit 64 (BVLOS zone beyond VLOS) → orange tiers stepping darker with overlap', () => {
+    const one = viewshedColorRamp(VIEWSHED_BVLOS_BIT | 1);
+    const two = viewshedColorRamp(VIEWSHED_BVLOS_BIT | 2);
+    const three = viewshedColorRamp(VIEWSHED_BVLOS_BIT | 3);
+    expect(one).toEqual([249, 115, 22, 255]);     // orange-500
+    expect(two).toEqual([234, 88, 12, 255]);      // orange-600
+    expect(three).toEqual([194, 65, 12, 255]);    // orange-700
+    expect(viewshedColorRamp(VIEWSHED_BVLOS_BIT | 7)).toEqual(three);
+    expect(viewshedColorRamp(VIEWSHED_BVLOS_BIT)).toEqual(one); // defensive: count 0
+  });
+  it('bit 128 | bit 64 (selected observer BVLOS) → bright orange tiers', () => {
+    expect(viewshedColorRamp(VIEWSHED_ACTIVE_BIT | VIEWSHED_BVLOS_BIT | 1)).toEqual([251, 146, 60, 255]);
+    expect(viewshedColorRamp(VIEWSHED_ACTIVE_BIT | VIEWSHED_BVLOS_BIT | 2)).toEqual([249, 115, 22, 255]);
+    expect(viewshedColorRamp(VIEWSHED_ACTIVE_BIT | VIEWSHED_BVLOS_BIT | 3)).toEqual([234, 88, 12, 255]);
+    expect(viewshedColorRamp(VIEWSHED_ACTIVE_BIT | VIEWSHED_BVLOS_BIT)).toEqual([251, 146, 60, 255]);
+  });
 });
 
 describe('grid → RGBA buffers', () => {
@@ -62,5 +79,11 @@ describe('grid → RGBA buffers', () => {
     const rgba = viewshedMaskToRGBA(grid, new Uint8Array([128 | 1, 1, 0, 0]));
     expect([rgba[0], rgba[1], rgba[2], rgba[3]]).toEqual([239, 68, 68, 255]); // red-500
     expect([rgba[4], rgba[5], rgba[6], rgba[7]]).toEqual([34, 197, 94, 255]); // green-500
+  });
+  it('viewshedMaskToRGBA renders VLOS green and BVLOS orange in the same mask', () => {
+    const rgba = viewshedMaskToRGBA(grid, new Uint8Array([1, VIEWSHED_BVLOS_BIT | 1, 0, 0]));
+    expect([rgba[0], rgba[1], rgba[2], rgba[3]]).toEqual([34, 197, 94, 255]);  // VLOS green
+    expect([rgba[4], rgba[5], rgba[6], rgba[7]]).toEqual([249, 115, 22, 255]); // BVLOS orange
+    expect(rgba[11]).toBe(0);                                                  // hidden
   });
 });

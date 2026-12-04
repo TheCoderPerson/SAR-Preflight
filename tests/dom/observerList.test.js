@@ -46,4 +46,15 @@ describe('renderObserverList', () => {
     expect(rows[0].querySelector('.vs-obs-actions button').title).toBe('Hide');
     expect(rows[1].querySelector('.vs-obs-actions button').title).toBe('Show');
   });
+
+  it('shows a BVLOS badge and both VLOS/BVLOS percentages for BVLOS observers', () => {
+    S.viewsheds = [
+      { id: 'a', name: 'Ridge', observer: { lat: 1, lng: 2 }, aglFt: 200, vlosFt: 2500, bvlosFt: 5000, grid: {}, mask: new Uint8Array(1), coverage: 0.8, bvlosCoverage: 0.45, computedAt: 1 },
+    ];
+    renderObserverList();
+    const row = document.querySelector('#vsObserverList .vs-obs-row');
+    expect(row.querySelector('.vs-obs-name').textContent).toBe('Ridge');
+    expect(row.textContent).toContain('BVLOS');
+    expect(row.querySelector('.vs-obs-cov').textContent).toBe('80% / 45%');
+  });
 });

@@ -3826,6 +3826,7 @@ const KML_STYLE_DEFS = {
   aircraft:  { color: 'ffd4b606', width: 2, icon: 'airports.png' },  // cyan — ADS-B (plane)
   observer:  { color: 'ff5ec522', width: 2, icon: 'placemark_circle.png' }, // green — viewshed observer
   viewshed:  { color: 'ff5ec522', fill: '305ec522', width: 2 }, // green — viewshed visibility polygon (matches observer)
+  viewshedBvlos: { color: 'ff1673f9', fill: '301673f9', width: 2 }, // orange (#f97316) — BVLOS viewshed visibility polygon
   trail:     { color: 'ffb672f4', width: 2 },                   // pink — OSM named trails
   responseRoad:   { color: 'ffeed322', width: 4, icon: 'placemark_circle.png' }, // cyan — response route on road (+ road-end point)
   responseForest: { color: 'ff0b9ef5', width: 4 },              // amber — response route on forest / unpaved road

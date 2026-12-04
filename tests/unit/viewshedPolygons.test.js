@@ -1,6 +1,6 @@
 const {
-  labelMaskComponents, traceLabelRings, simplifyRing, viewshedToPolygons,
-  viewshedPolygonDescription, makeGrid,
+  labelMaskComponents, traceLabelRings, simplifyRing, viewshedToPolygons, splitViewshedMask,
+  viewshedPolygonDescription, makeGrid, VIEWSHED_BVLOS_BIT,
   VIEWSHED_POLY_TOL_CELLS, VIEWSHED_POLY_MIN_BLOB_CELLS, VIEWSHED_POLY_MIN_HOLE_CELLS,
 } = require('../../sar-preflight-raster.js');
 const { kmlRingFromLatLng, kmlPolygonPlacemark, geojsonPolygonGeometry } = require('../../sar-preflight-core.js');
@@ -238,6 +238,35 @@ describe('viewshedPolygonDescription(rec, part)', () => {
 
   it('returns empty string without a record', () => {
     expect(viewshedPolygonDescription(null, {})).toBe('');
+  });
+
+  it('includes BVLOS max distance and zone label for BVLOS records', () => {
+    const bv = { ...rec, bvlosFt: 6000, bvlosCoverage: 0.35 };
+    const dv = viewshedPolygonDescription(bv, { index: 1, count: 1, areaM2: 100000, zone: 'vlos' });
+    expect(dv).toContain('[VLOS]');
+    expect(dv).toContain('BVLOS max: 6000 ft');
+    expect(dv).toContain('42% of VLOS visible');
+    const db = viewshedPolygonDescription(bv, { index: 1, count: 1, areaM2: 200000, zone: 'bvlos' });
+    expect(db).toContain('[BVLOS]');
+    expect(db).toContain('35% of BVLOS visible');
+  });
+});
+
+describe('splitViewshedMask(mask)', () => {
+  it('returns hasBvlos=false and passes a VLOS-only mask through', () => {
+    const m = new Uint8Array([0, 1, 1, 0]);
+    const out = splitViewshedMask(m);
+    expect(out.hasBvlos).toBe(false);
+    expect(out.vlosMask).toBe(m);
+    expect(out.bvlosMask).toBeNull();
+  });
+
+  it('partitions VLOS (1) and BVLOS (VIEWSHED_BVLOS_BIT|1) into separate binary masks', () => {
+    const m = new Uint8Array([0, 1, VIEWSHED_BVLOS_BIT | 1, 1, VIEWSHED_BVLOS_BIT | 1]);
+    const out = splitViewshedMask(m);
+    expect(out.hasBvlos).toBe(true);
+    expect(Array.from(out.vlosMask)).toEqual([0, 1, 0, 1, 0]);
+    expect(Array.from(out.bvlosMask)).toEqual([0, 0, 1, 0, 1]);
   });
 });
 

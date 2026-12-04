@@ -1333,6 +1333,26 @@ select.api-input { cursor: pointer; }
               <div class="data-cell"><div class="data-label">Drone AGL (ft)</div><input class="api-input" id="vsAgl" type="number" value="200" style="font-size:11px;padding:3px;"></div>
               <div class="data-cell"><div class="data-label">VLOS range (ft)</div><input class="api-input" id="vsVlos" type="number" value="2500" style="font-size:11px;padding:3px;" oninput="_onVlosInputChange()"></div>
             </div>
+            <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
+              <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-secondary);cursor:pointer;">
+                <input type="checkbox" id="vsBvlosEnabled" onchange="_onBvlosToggle()">
+                BVLOS (Beyond Visual Line of Sight)
+              </label>
+            </div>
+            <div class="data-grid" id="vsBvlosRow" style="margin-top:6px;display:none;">
+              <div class="data-cell">
+                <div class="data-label">BVLOS max distance (ft)</div>
+                <input class="api-input" id="vsBvlos" type="number" value="5000" min="1" style="font-size:11px;padding:3px;" oninput="_onVlosInputChange()">
+              </div>
+              <div class="data-cell" style="display:flex;flex-direction:column;justify-content:center;gap:3px;">
+                <div class="data-label" style="margin-bottom:0;">Zones (same Drone AGL)</div>
+                <div style="font-family:var(--font-mono);font-size:10px;color:var(--text-secondary);display:flex;align-items:center;gap:8px;">
+                  <span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#22c55e;vertical-align:middle;margin-right:3px;"></span>VLOS</span>
+                  <span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#f97316;vertical-align:middle;margin-right:3px;"></span>BVLOS</span>
+                </div>
+              </div>
+              <div class="data-cell full" id="vsBvlosHint" style="font-size:10px;color:var(--accent-amber);padding:4px 8px;display:none;"></div>
+            </div>
             <div style="font-size:10px;color:var(--text-muted);margin-top:4px;">Observer eye height: 5.5&nbsp;ft above ground (assumed).</div>
             <div style="display:flex;gap:6px;margin-top:6px;">
               <button class="btn btn-primary" id="vsPickBtn" onclick="startViewshedPick()" style="padding:5px 12px;font-size:11px;">+ Add Observer</button>

@@ -1,7 +1,7 @@
 const {
   curvatureDrop, isVisible, computeViewshed, viewshedCoverage, compositeViewsheds,
   buildDSM, sanitizeForKernel, stampBuildingsOnDSM, makeGrid, latLngToCell,
-  PILOT_EYE_M, KERNEL_SENTINEL,
+  PILOT_EYE_M, KERNEL_SENTINEL, VIEWSHED_ACTIVE_BIT, VIEWSHED_BVLOS_BIT,
 } = require('../../sar-preflight-raster.js');
 
 // ============================================================
@@ -140,6 +140,38 @@ describe('computeViewshed', () => {
     const mask = computeViewshed({ grid, dem, dsm, obsCol: 0, obsRow: 0, aglM: 2, vlosRangeM: 5 });
     expect(mask[2]).toBe(0); // NaN-terrain target not assessed
   });
+
+  it('marks VLOS cells as 1, BVLOS cells (beyond vlosRangeM up to bvlosRangeM) with VIEWSHED_BVLOS_BIT, and beyond bvlosRangeM as 0', () => {
+    const grid = { rows: 1, cols: 10, resM: 1 };
+    const dem = new Float32Array(10);
+    const dsm = new Float32Array(10);
+    const mask = computeViewshed({ grid, dem, dsm, obsCol: 0, obsRow: 0, aglM: 2, vlosRangeM: 3, bvlosRangeM: 6 });
+    expect(mask[0]).toBe(1);                       // observer
+    expect(mask[3]).toBe(1);                       // dc=3, on VLOS boundary -> VLOS (green)
+    expect(mask[4]).toBe(VIEWSHED_BVLOS_BIT | 1);  // dc=4, in BVLOS -> orange
+    expect(mask[6]).toBe(VIEWSHED_BVLOS_BIT | 1);  // dc=6, on BVLOS boundary -> orange
+    expect(mask[7]).toBe(0);                       // dc=7, out of BVLOS range
+  });
+
+  it('BVLOS uses the same VLOS AGL height for line-of-sight over a ridge', () => {
+    const grid = { rows: 1, cols: 10, resM: 1 };
+    const dem = new Float32Array(10);
+    const dsm = new Float32Array(10); dsm[4] = 8; // ridge at col 4
+    const low = computeViewshed({ grid, dem, dsm, obsCol: 0, obsRow: 0, aglM: 2, vlosRangeM: 3, bvlosRangeM: 9 });
+    const high = computeViewshed({ grid, dem, dsm, obsCol: 0, obsRow: 0, aglM: 30, vlosRangeM: 3, bvlosRangeM: 9 });
+    expect(low[7]).toBe(0);                         // BVLOS cell hidden behind ridge at low AGL
+    expect(high[7]).toBe(VIEWSHED_BVLOS_BIT | 1);   // revealed as BVLOS when VLOS AGL increases
+  });
+
+  it('ignores bvlosRangeM when it is not greater than vlosRangeM', () => {
+    const grid = { rows: 1, cols: 8, resM: 1 };
+    const dem = new Float32Array(8);
+    const dsm = new Float32Array(8);
+    const mask = computeViewshed({ grid, dem, dsm, obsCol: 0, obsRow: 0, aglM: 2, vlosRangeM: 4, bvlosRangeM: 3 });
+    expect(mask[4]).toBe(1);
+    expect(mask[5]).toBe(0);
+    expect(Array.from(mask).some(v => (v & VIEWSHED_BVLOS_BIT) !== 0)).toBe(false);
+  });
 });
 
 describe('viewshedCoverage', () => {
@@ -150,6 +182,19 @@ describe('viewshedCoverage', () => {
     const mask = computeViewshed({ grid, dem, dsm, obsCol: 4, obsRow: 4, aglM: 2, vlosRangeM: 3 });
     // flat terrain → everything in range is visible → coverage 1.0
     expect(viewshedCoverage(grid, mask, 4, 4, 3)).toBeCloseTo(1, 5);
+  });
+
+  it('measures the BVLOS annulus (minRangeM, maxRangeM] independently of VLOS', () => {
+    const grid = { rows: 1, cols: 10, resM: 1 };
+    const dem = new Float32Array(10);
+    const dsm = new Float32Array(10); dsm[4] = 50; // tall wall blocks cols 5..6 but leaves cols 0..3 visible
+    const mask = computeViewshed({ grid, dem, dsm, obsCol: 0, obsRow: 0, aglM: 2, vlosRangeM: 3, bvlosRangeM: 6 });
+    expect(viewshedCoverage(grid, mask, 0, 0, 3)).toBeCloseTo(1, 5);     // VLOS 100% visible
+    expect(viewshedCoverage(grid, mask, 0, 0, 6, 3)).toBeCloseTo(0, 5);  // BVLOS annulus 0% visible
+    // Remove wall -> BVLOS annulus becomes 100% visible
+    dsm[4] = 0;
+    const clear = computeViewshed({ grid, dem, dsm, obsCol: 0, obsRow: 0, aglM: 2, vlosRangeM: 3, bvlosRangeM: 6 });
+    expect(viewshedCoverage(grid, clear, 0, 0, 6, 3)).toBeCloseTo(1, 5);
   });
 });
 
@@ -251,6 +296,24 @@ describe('compositeViewsheds', () => {
     const out = compositeViewsheds([a, b], undefined, { activeId: 'ghost' });
     const c = latLngToCell(out.grid, 38.70, -120.90);
     expect(out.mask[c.row * out.grid.cols + c.col]).toBe(2);
+  });
+
+  it('VLOS beats BVLOS in overlap, while BVLOS-only cells keep VIEWSHED_BVLOS_BIT and count overlap', () => {
+    const bvlosRec = (lat, lng, id) => {
+      const grid = makeGrid(lat, lng, 500, 10);
+      return { id, grid, mask: new Uint8Array(grid.rows * grid.cols).fill(VIEWSHED_BVLOS_BIT | 1) };
+    };
+    const a = { ...fullRec(38.70, -120.90, 500, 10), id: 'a' };      // VLOS everywhere in south box
+    const b = bvlosRec(38.703, -120.90, 'b');                         // BVLOS overlapping a + extending north
+    const c = bvlosRec(38.703, -120.90, 'c');                         // second BVLOS overlapping b
+    const out = compositeViewsheds([a, b, c], undefined, { activeId: 'b' });
+    // Inside a (VLOS) + b,c (BVLOS): VLOS wins (no BVLOS bit, count=1 VLOS observer, not active)
+    const overlap = latLngToCell(out.grid, 38.70, -120.90);
+    expect(out.mask[overlap.row * out.grid.cols + overlap.col]).toBe(1);
+    // North of a, inside b+c only: BVLOS bit set, count=2, active bit set (b is active)
+    const northBvlos = latLngToCell(out.grid, 38.707, -120.90);
+    expect(out.mask[northBvlos.row * out.grid.cols + northBvlos.col])
+      .toBe(VIEWSHED_ACTIVE_BIT | VIEWSHED_BVLOS_BIT | 2);
   });
 });
 
