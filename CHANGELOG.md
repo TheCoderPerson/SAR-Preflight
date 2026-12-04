@@ -4,6 +4,10 @@ All notable changes to UAS Preflight Demo, newest first.
 
 > Generated from `CHANGELOG_ENTRIES` in `sar-preflight-core.js` by `build.js` — edit there, not here.
 
+## v2026.12.03-a — 2026-12-03
+
+- Viewshed BVLOS mode (Terrain tab): check the new BVLOS option to enter a BVLOS max distance (ft). Placing an observer shows both the green VLOS ring and an orange BVLOS ring, and computes line-of-sight out to the BVLOS distance using the same Drone AGL height — rendering VLOS in green and the BVLOS portion beyond VLOS in orange across 2D, 3D, GeoTIFF/KMZ, and split KML/GeoJSON polygon exports.
+
 ## v2026.11.29-a — 2026-11-29
 
 - Offline US OpenStreetMap Data Packs (Config → Offline & Map Tiles): download one-time regional OSM packs for all 50 US states and DC (rebuilt weekly from Geofabrik extracts), check for updates, or import a local .json.gz pack for air-gapped field use. When installed pack(s) cover your operational area, airports, hospitals/LZs, wire hazards/towers, and named trails load immediately on-device with zero Overpass calls and show the pack's OSM snapshot date; areas outside installed packs continue using Overpass automatically.

@@ -23,6 +23,13 @@ const WIRE_CATEGORIES = {
 const CHANGELOG_URL = 'https://github.com/TheCoderPerson/SAR-Preflight/blob/master/CHANGELOG.md';
 const CHANGELOG_ENTRIES = [
   {
+    version: '2026.12.03-a',
+    date: '2026-12-03',
+    changes: [
+      'Viewshed BVLOS mode (Terrain tab): check the new BVLOS option to enter a BVLOS max distance (ft). Placing an observer shows both the green VLOS ring and an orange BVLOS ring, and computes line-of-sight out to the BVLOS distance using the same Drone AGL height — rendering VLOS in green and the BVLOS portion beyond VLOS in orange across 2D, 3D, GeoTIFF/KMZ, and split KML/GeoJSON polygon exports.',
+    ],
+  },
+  {
     version: '2026.11.29-a',
     date: '2026-11-29',
     changes: [
