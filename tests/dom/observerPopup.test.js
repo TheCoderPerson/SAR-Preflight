@@ -59,4 +59,17 @@ describe('_observerPopupHtml advisories', () => {
     expect(html).toContain('VLOS 2500 ft · BVLOS 6000 ft');
     expect(html).toContain('80% of VLOS visible · 45% of BVLOS visible');
   });
+
+  it('includes max altitude setting breakdown and local-terrain AGL reminder when computed', () => {
+    const vlosRec = { ...baseRec(), aglFt: 400, obsElevFt: 250, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1650 };
+    const vlosHtml = _observerPopupHtml(vlosRec);
+    expect(vlosHtml).toContain('Max alt setting: 1,650 ft above takeoff (takeoff 250 ft → peak 1,500 ft MSL + 400 ft AGL)');
+    expect(vlosHtml).toContain('legal ceiling remains AGL above local terrain');
+
+    const bvlosRec = { ...vlosRec, bvlosFt: 6000, bvlosCoverage: 0.45, bvlosMaxTerrainFt: 1950, bvlosMaxAltFt: 2100 };
+    const bvlosHtml = _observerPopupHtml(bvlosRec);
+    expect(bvlosHtml).toContain('VLOS 1,650 ft (peak 1,500 ft MSL) · BVLOS 2,100 ft (peak 1,950 ft MSL) above takeoff');
+
+    expect(_observerPopupHtml(baseRec())).not.toContain('Max alt setting');
+  });
 });

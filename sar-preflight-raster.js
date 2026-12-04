@@ -731,6 +731,81 @@ function viewshedCoverage(grid, mask, obsCol, obsRow, vlosRangeM, minRangeM) {
   return total > 0 ? vis / total : 0;
 }
 
+// Drone controller max-altitude setting (relative to the takeoff/observer point)
+// needed to maintain `aglFt` above bare-earth terrain across all VISIBLE cells
+// of the viewshed: ceil(max(0, highestVisibleTerrainFt - takeoffElevFt) + aglFt).
+// Uses bare-earth DEM (metres), matching how Part 107 AGL and computeViewshed
+// define target height. When `includeBvlos` is true, also returns cumulative
+// BVLOS values across VLOS + BVLOS visible cells combined (always >= VLOS).
+// Returns null if observer ground is unknown, aglFt is invalid, or no VLOS cell
+// is visible.
+function viewshedMaxAltitude(grid, dem, mask, obsCol, obsRow, aglFt, includeBvlos) {
+  if (!grid || !dem || !mask || !Number.isFinite(aglFt)) return null;
+  const cols = grid.cols, rows = grid.rows;
+  if (!(cols > 0) || !(rows > 0)) return null;
+  if (obsRow < 0 || obsRow >= rows || obsCol < 0 || obsCol >= cols) return null;
+  const obsGroundM = dem[obsRow * cols + obsCol];
+  if (!Number.isFinite(obsGroundM)) return null;
+  const n = Math.min(rows * cols, dem.length, mask.length);
+  let vlosMaxM = -Infinity;
+  let allMaxM = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const mv = mask[i];
+    if (!mv) continue;
+    const g = dem[i];
+    if (!Number.isFinite(g)) continue;
+    if ((mv & VIEWSHED_BVLOS_BIT) === 0) {
+      if (g > vlosMaxM) vlosMaxM = g;
+    }
+    if (includeBvlos && g > allMaxM) allMaxM = g;
+  }
+  if (!(vlosMaxM > -Infinity)) return null;
+  // Guard exact-foot arithmetic against Float32 DEM ULP overshoot (~0.003 ft
+  // even at 29,000 ft) so an exact peak does not bump +1 ft on Math.ceil.
+  const ceilMaxAltFt = (maxM) => Math.ceil(Math.max(0, (maxM - obsGroundM) * FT_PER_M) + aglFt - 5e-3);
+  const obsElevFt = Math.round(obsGroundM * FT_PER_M);
+  const vlosMaxTerrainFt = Math.round(vlosMaxM * FT_PER_M);
+  const vlosMaxAltFt = ceilMaxAltFt(vlosMaxM);
+  const bvlosMaxTerrainFt = includeBvlos ? Math.round(allMaxM * FT_PER_M) : null;
+  const bvlosMaxAltFt = includeBvlos ? ceilMaxAltFt(allMaxM) : null;
+  return { obsElevFt, vlosMaxTerrainFt, vlosMaxAltFt, bvlosMaxTerrainFt, bvlosMaxAltFt };
+}
+
+// Consistent formatting of a viewshed record's max-altitude setting across the
+// observer list, result line, map popup, briefings, and KML/GeoJSON exports.
+// Returns null when the record has no computed max altitude (e.g. pending,
+// no DEM, or legacy IndexedDB record saved before this field existed).
+function formatViewshedMaxAlt(rec) {
+  if (!rec || !Number.isFinite(rec.vlosMaxAltFt)) return null;
+  const fmt = n => Math.round(n).toLocaleString('en-US');
+  const hasBvlos = rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt && Number.isFinite(rec.bvlosMaxAltFt);
+  const aglStr = Number.isFinite(rec.aglFt) ? `${fmt(rec.aglFt)} ft AGL` : 'AGL';
+  const obsStr = Number.isFinite(rec.obsElevFt) ? `${fmt(rec.obsElevFt)} ft` : null;
+  const vlosPeakStr = Number.isFinite(rec.vlosMaxTerrainFt) ? `${fmt(rec.vlosMaxTerrainFt)} ft` : null;
+  const bvlosPeakStr = (hasBvlos && Number.isFinite(rec.bvlosMaxTerrainFt)) ? `${fmt(rec.bvlosMaxTerrainFt)} ft` : null;
+
+  const short = hasBvlos
+    ? `Max ${fmt(rec.vlosMaxAltFt)} / ${fmt(rec.bvlosMaxAltFt)} ft`
+    : `Max ${fmt(rec.vlosMaxAltFt)} ft`;
+
+  const vlosDetail = (obsStr && vlosPeakStr)
+    ? `${fmt(rec.vlosMaxAltFt)} ft above takeoff (takeoff ${obsStr} → peak ${vlosPeakStr} MSL + ${aglStr})`
+    : `${fmt(rec.vlosMaxAltFt)} ft above takeoff (+ ${aglStr})`;
+
+  const bvlosDetail = hasBvlos
+    ? ((obsStr && bvlosPeakStr)
+      ? `${fmt(rec.bvlosMaxAltFt)} ft above takeoff (takeoff ${obsStr} → peak ${bvlosPeakStr} MSL + ${aglStr}, VLOS+BVLOS)`
+      : `${fmt(rec.bvlosMaxAltFt)} ft above takeoff (+ ${aglStr}, VLOS+BVLOS)`)
+    : null;
+
+  const detail = hasBvlos
+    ? `VLOS ${fmt(rec.vlosMaxAltFt)} ft${vlosPeakStr ? ` (peak ${vlosPeakStr} MSL)` : ''} · BVLOS ${fmt(rec.bvlosMaxAltFt)} ft${bvlosPeakStr ? ` (peak ${bvlosPeakStr} MSL)` : ''} above takeoff (${obsStr ? `takeoff ${obsStr} MSL, ` : ''}+ ${aglStr})`
+    : vlosDetail;
+
+  const reminder = 'relative to takeoff — legal ceiling remains AGL above local terrain, not above takeoff';
+  return { short, detail, vlosDetail, bvlosDetail, reminder };
+}
+
 // ============================================================
 // TERRAIN HORIZON PROFILE — max apparent elevation angle of the bare-earth
 // skyline around the observer, one value per azimuth bin (stepDeg apart,
@@ -2369,6 +2444,11 @@ function makeViewshedRecord(opts) {
     mask: mask || null,
     coverage: opts.coverage != null ? opts.coverage : null,
     bvlosCoverage: bvlosFt != null && opts.bvlosCoverage != null ? opts.bvlosCoverage : null,
+    obsElevFt: num(opts.obsElevFt),
+    vlosMaxTerrainFt: num(opts.vlosMaxTerrainFt),
+    vlosMaxAltFt: num(opts.vlosMaxAltFt),
+    bvlosMaxTerrainFt: bvlosFt != null ? num(opts.bvlosMaxTerrainFt) : null,
+    bvlosMaxAltFt: bvlosFt != null ? num(opts.bvlosMaxAltFt) : null,
     demSource: opts.demSource || null,
     canopySource: opts.canopySource || null,
     buildingCount: num(opts.buildingCount), // null = OSM buildings not included in this compute
@@ -2414,6 +2494,7 @@ function observerKmlDescription(rec, extras) {
   const cov = (rec.coverage == null) ? (rec.grid && rec.mask ? '--' : 'not computed')
     : Math.round(rec.coverage * 100) + '% of VLOS visible'
       + (hasBvlos && rec.bvlosCoverage != null ? ' / ' + Math.round(rec.bvlosCoverage * 100) + '% of BVLOS visible' : '');
+  const maxAlt = formatViewshedMaxAlt(rec);
   const lines = [
     rec.name ? `Observer: ${rec.name}` : 'Observer',
     (Number.isFinite(+o.lat) && Number.isFinite(+o.lng)) ? `Location: ${(+o.lat).toFixed(5)}, ${(+o.lng).toFixed(5)}` : '',
@@ -2421,6 +2502,7 @@ function observerKmlDescription(rec, extras) {
     `VLOS range: ${rec.vlosFt} ft`,
     hasBvlos ? `BVLOS max distance: ${rec.bvlosFt} ft` : '',
     `Viewshed: ${cov}`,
+    maxAlt ? `Max alt setting: ${maxAlt.detail} (${maxAlt.reminder})` : '',
     rec.demSource ? `Terrain: ${rec.demSource}` : '',
     rec.canopySource ? `Canopy: ${rec.canopySource}` : '',
     (rec.structuresInCanopy || canopySourceIncludesStructures(rec.canopySource))
@@ -2715,11 +2797,20 @@ function viewshedPolygonDescription(rec, part) {
   const covLine = part.zone === 'bvlos'
     ? (rec.bvlosCoverage != null ? `Viewshed: ${Math.round(rec.bvlosCoverage * 100)}% of BVLOS visible` : '')
     : (rec.coverage != null ? `Viewshed: ${Math.round(rec.coverage * 100)}% of VLOS visible` : '');
+  const maxAlt = formatViewshedMaxAlt(rec);
+  const maxAltLine = maxAlt
+    ? (part.zone === 'bvlos' && maxAlt.bvlosDetail
+      ? `Max alt setting (BVLOS): ${maxAlt.bvlosDetail} (${maxAlt.reminder})`
+      : (part.zone === 'vlos'
+        ? `Max alt setting (VLOS): ${maxAlt.vlosDetail} (${maxAlt.reminder})`
+        : `Max alt setting: ${maxAlt.vlosDetail} (${maxAlt.reminder})`))
+    : '';
   const lines = [
     `Viewshed (vector): ${rec.name || 'Observer'}${zoneTag}`,
     part.count > 1 ? `Part ${part.index} of ${part.count} (largest visible regions)` : '',
     rangeLine,
     covLine,
+    maxAltLine,
     rec.demSource ? `Terrain: ${rec.demSource}` : '',
     rec.canopySource ? `Canopy: ${rec.canopySource}` : '',
     areaTxt ? `Approx. area: ${areaTxt}` : '',
@@ -2744,7 +2835,7 @@ if (typeof module !== 'undefined' && module.exports) {
     makeGrid, gridColToLng, gridRowToLat, gridLngToCol, gridLatToRow, latLngToCell,
     sampleGridBilinear,
     resampleToGrid, buildDSM, sanitizeForKernel, stampBuildingsOnDSM,
-    curvatureDrop, isVisible, computeViewshed, viewshedCoverage, compositeViewsheds, computeBackdropSectors, computeHorizonProfile,
+    curvatureDrop, isVisible, computeViewshed, viewshedCoverage, viewshedMaxAltitude, formatViewshedMaxAlt, compositeViewsheds, computeBackdropSectors, computeHorizonProfile,
     computeShadowMask, shadowColorRamp, shadowMaskToRGBA,
     canopyColorRamp, viewshedColorRamp, canopyGridToRGBA, viewshedMaskToRGBA,
     CANOPY_PAINT_DEFAULT_M, canopyAvgHeight, canopyStampBrush, canopyDiffToSparse,

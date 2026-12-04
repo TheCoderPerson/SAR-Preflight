@@ -57,4 +57,38 @@ describe('renderObserverList', () => {
     expect(row.textContent).toContain('BVLOS');
     expect(row.querySelector('.vs-obs-cov').textContent).toBe('80% / 45%');
   });
+
+  it('displays compact max altitude setting with breakdown tooltip for VLOS and BVLOS observers', () => {
+    S.viewsheds = [
+      {
+        id: 'v', name: 'Valley', observer: { lat: 1, lng: 2 }, aglFt: 400, vlosFt: 2500,
+        grid: {}, mask: new Uint8Array(1), coverage: 0.75, computedAt: 1,
+        obsElevFt: 250, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1650,
+      },
+      {
+        id: 'b', name: 'Ridge BVLOS', observer: { lat: 1, lng: 2 }, aglFt: 400, vlosFt: 2500, bvlosFt: 5000,
+        grid: {}, mask: new Uint8Array(1), coverage: 0.8, bvlosCoverage: 0.5, computedAt: 2,
+        obsElevFt: 250, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1650,
+        bvlosMaxTerrainFt: 1950, bvlosMaxAltFt: 2100,
+      },
+      {
+        id: 'legacy', name: 'Legacy', observer: { lat: 1, lng: 2 }, aglFt: 200, vlosFt: 2500,
+        grid: {}, mask: new Uint8Array(1), coverage: 0.6, computedAt: 3,
+      },
+    ];
+    renderObserverList();
+    const rows = document.querySelectorAll('#vsObserverList .vs-obs-row');
+    const vMax = rows[0].querySelector('.vs-obs-maxalt');
+    expect(vMax).toBeTruthy();
+    expect(vMax.textContent).toBe('Max 1,650 ft');
+    expect(vMax.title).toContain('takeoff 250 ft → peak 1,500 ft MSL + 400 ft AGL');
+    expect(vMax.title).toContain('legal ceiling remains AGL above local terrain');
+
+    const bMax = rows[1].querySelector('.vs-obs-maxalt');
+    expect(bMax).toBeTruthy();
+    expect(bMax.textContent).toBe('Max 1,650 / 2,100 ft');
+    expect(bMax.title).toContain('BVLOS 2,100 ft (peak 1,950 ft MSL)');
+
+    expect(rows[2].querySelector('.vs-obs-maxalt')).toBeNull();
+  });
 });

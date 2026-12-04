@@ -275,8 +275,102 @@ describe('BVLOS viewshed end-to-end', () => {
       expect(S._viewshedRunningId).toBeNull();
       expect(rec.bvlosFt).toBeNull();
       expect(rec.bvlosCoverage).toBeNull();
+      expect(rec.bvlosMaxAltFt).toBeNull();
+      expect(rec.bvlosMaxTerrainFt).toBeNull();
     }, { timeout: 5000 });
     expect(S.mapLayers.observer_rings.getLayers()).toHaveLength(1);
     expect(Array.from(rec.mask).some(v => (v & VIEWSHED_BVLOS_BIT) !== 0)).toBe(false);
+  });
+
+  it('computes, displays, persists, and exports viewshed max altitude above takeoff across VLOS and BVLOS terrain', async () => {
+    // Sloped terrain climbing northward from takeoff (250 ft MSL):
+    //   - observer & south half: 250 ft MSL
+    //   - inside VLOS (north of center, within 300 ft): rises up to 1500 ft MSL (clearly visible upward slope)
+    //   - inside BVLOS (between 300 ft and 600 ft north): rises up to 1950 ft MSL (visible)
+    //   - far south cell behind a steep drop/wall: occluded 3000 ft peak shouldn't count
+    document.getElementById('vsAgl').value = '400';
+    document.getElementById('vsVlos').value = '300';
+    document.getElementById('vsBvlos').value = '600';
+    document.getElementById('vsBvlosEnabled').checked = true;
+
+    const halfWidthM = ftToM(600) + 50;
+    demElevationFn = (r, c, w, h) => {
+      const midR = Math.floor(h / 2);
+      const midC = Math.floor(w / 2);
+      const drM = (midR - r) * (2 * halfWidthM / h); // positive = north
+      const dcM = (c - midC) * (2 * halfWidthM / w); // positive = east
+      const drFt = drM * FT_PER_M;
+      const dcFt = dcM * FT_PER_M;
+      // North corridor (inside VLOS <= 300 ft): rises cleanly from 250 ft to 1500 ft peak at 250 ft north
+      if (drFt > 0 && Math.abs(dcFt) < 40 && drFt <= 250) {
+        return (250 + (drFt / 250) * (1500 - 250)) * M_PER_FT;
+      }
+      // East corridor (reaches into BVLOS 300..600 ft): rises steadily from 250 ft to 1950 ft at 500 ft east
+      // (convex-free linear slope so the entire east ramp stays visible from takeoff!)
+      if (dcFt > 0 && Math.abs(drFt) < 40 && dcFt <= 500) {
+        return (250 + (dcFt / 500) * (1950 - 250)) * M_PER_FT;
+      }
+      // South corridor: tall 2000 ft cliff at 80..120 ft south occludes a 2200 ft plateau behind it
+      // (the cliff itself is inside VLOS only if visible, so place cliff at 40 ft? No — test occlusion
+      //  by placing a 1400 ft wall at 100 ft south and a 3000 ft hidden basin? A 3000 ft peak at 450 ft
+      //  with 400 ft AGL is at 3400 ft, which clears a 1400 ft wall at 100 ft; instead a 1200 ft wall
+      //  at 40 ft south gives ray slope (1200-255.5)/40 = 23.6, so at 200 ft south ray is at 4978 ft,
+      //  completely occluding a 3000 ft peak at 200 ft south!)
+      if (drFt < 0 && Math.abs(dcFt) < 60) {
+        const sFt = -drFt;
+        if (sFt >= 30 && sFt <= 50) return 1200 * M_PER_FT;
+        if (sFt >= 180 && sFt <= 220) return 3000 * M_PER_FT;
+      }
+      return 250 * M_PER_FT;
+    };
+
+    S._viewshedPicking = true;
+    onViewshedMapClick(obs);
+    await vi.waitFor(() => {
+      expect(S._viewshedRunningId).toBeNull();
+      expect(S.viewsheds[0].computedAt).toBeTruthy();
+    }, { timeout: 5000 });
+
+    const rec = S.viewsheds[0];
+    expect(rec.obsElevFt).toBe(250);
+    // Highest visible terrain in VLOS reaches ~1500 ft (occluded 3000 ft south peak ignored) -> max alt ~1650 ft
+    expect(rec.vlosMaxTerrainFt).toBeGreaterThanOrEqual(1450);
+    expect(rec.vlosMaxTerrainFt).toBeLessThanOrEqual(1520);
+    expect(rec.vlosMaxAltFt).toBeGreaterThanOrEqual(1600);
+    expect(rec.vlosMaxAltFt).toBeLessThanOrEqual(1670);
+    // Cumulative BVLOS reaches ~1950 ft along east ramp -> max alt ~2100 ft above takeoff (strictly > VLOS)
+    expect(rec.bvlosMaxTerrainFt).toBeGreaterThanOrEqual(1900);
+    expect(rec.bvlosMaxTerrainFt).toBeLessThanOrEqual(1960);
+    expect(rec.bvlosMaxAltFt).toBeGreaterThanOrEqual(2050);
+    expect(rec.bvlosMaxAltFt).toBeLessThanOrEqual(2110);
+    expect(rec.bvlosMaxAltFt).toBeGreaterThan(rec.vlosMaxAltFt);
+
+    // Observer list row shows compact VLOS / BVLOS max alt with full tooltip
+    const maxEl = document.querySelector('#vsObserverList .vs-obs-maxalt');
+    expect(maxEl).toBeTruthy();
+    expect(maxEl.textContent).toBe(`Max ${rec.vlosMaxAltFt.toLocaleString('en-US')} / ${rec.bvlosMaxAltFt.toLocaleString('en-US')} ft`);
+    expect(maxEl.title).toContain('takeoff 250 ft MSL, + 400 ft AGL');
+
+    // Result line, marker popup, persistence, polygon export, and briefing all include max alt
+    expect(document.getElementById('vsResult').textContent).toContain('Max alt:');
+    expect(rec._marker._popup).toContain('Max alt setting:');
+    expect(rec._marker._popup).toContain('legal ceiling remains AGL above local terrain');
+
+    const persisted = _toPersistable(rec);
+    expect(persisted.obsElevFt).toBe(rec.obsElevFt);
+    expect(persisted.vlosMaxTerrainFt).toBe(rec.vlosMaxTerrainFt);
+    expect(persisted.vlosMaxAltFt).toBe(rec.vlosMaxAltFt);
+    expect(persisted.bvlosMaxTerrainFt).toBe(rec.bvlosMaxTerrainFt);
+    expect(persisted.bvlosMaxAltFt).toBe(rec.bvlosMaxAltFt);
+
+    const polyRecs = _exportViewshedPolygonRecords();
+    const vlosPoly = polyRecs.find(p => p.styleId === 'viewshed');
+    const bvlosPoly = polyRecs.find(p => p.styleId === 'viewshedBvlos');
+    expect(vlosPoly.description).toContain('Max alt setting (VLOS):');
+    expect(bvlosPoly.description).toContain('Max alt setting (BVLOS):');
+
+    const brief = _briefingObserverLines().join('\n');
+    expect(brief).toContain('Max alt setting:');
+    expect(brief).toContain('legal ceiling remains AGL above local terrain');
   });
 });

@@ -23,6 +23,13 @@ const WIRE_CATEGORIES = {
 const CHANGELOG_URL = 'https://github.com/TheCoderPerson/SAR-Preflight/blob/master/CHANGELOG.md';
 const CHANGELOG_ENTRIES = [
   {
+    version: '2026.12.04-a',
+    date: '2026-12-04',
+    changes: [
+      'Viewshed max altitude setting (Terrain tab): each computed observer viewshed now lists the drone controller max-altitude setting (relative to takeoff) needed to maintain that point\'s Drone AGL height over the highest visible bare-earth terrain in the viewshed — computed as ceil((highest visible terrain − takeoff elevation) + Drone AGL), with both VLOS and cumulative VLOS+BVLOS values when BVLOS is enabled. Shown compactly in the observer list (with takeoff/peak breakdown on hover) and in full across the viewshed summary line, observer map popup, briefings (Copy / PDF / Email), and KML/GeoJSON exports, along with a reminder that the legal ceiling remains AGL above local terrain.',
+    ],
+  },
+  {
     version: '2026.12.03-a',
     date: '2026-12-03',
     changes: [

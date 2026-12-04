@@ -14134,6 +14134,8 @@ function _briefingObserverLines() {
         + (hasBvlos && rec.bvlosCoverage != null ? ' / ' + Math.round(rec.bvlosCoverage * 100) + '% of BVLOS visible' : '');
     const rangeStr = hasBvlos ? `VLOS ${rec.vlosFt} ft | BVLOS ${rec.bvlosFt} ft` : `VLOS ${rec.vlosFt} ft`;
     out.push(`  ${rec.name || 'Observer'}: ${(+rec.observer.lat).toFixed(5)}, ${(+rec.observer.lng).toFixed(5)} | Drone ${rec.aglFt} ft AGL | ${rangeStr} | ${cov}`);
+    const maxAlt = typeof formatViewshedMaxAlt === 'function' ? formatViewshedMaxAlt(rec) : null;
+    if (maxAlt) out.push(`    Max alt setting: ${maxAlt.detail} (${maxAlt.reminder})`);
     try {
       const glare = _glareAdvisoryText(rec);
       if (glare) out.push(`    Sun glare today: ${glare} (near-overhead passes can glare any time the sun is up)`);
@@ -17649,8 +17651,10 @@ function _observerPopupHtml(rec) {
     : Math.round(rec.coverage * 100) + '% of VLOS visible'
       + (hasBvlos && rec.bvlosCoverage != null ? ' · ' + Math.round(rec.bvlosCoverage * 100) + '% of BVLOS visible' : '');
   const rangeStr = hasBvlos ? `VLOS ${rec.vlosFt} ft · BVLOS ${rec.bvlosFt} ft` : `VLOS ${rec.vlosFt} ft`;
+  const maxAlt = typeof formatViewshedMaxAlt === 'function' ? formatViewshedMaxAlt(rec) : null;
   let html = `<b>${_esc(rec.name || 'Observer')}</b><br>Drone ${rec.aglFt} ft AGL · ${rangeStr}`
-    + (cov ? `<br>${_esc(cov)}` : '');
+    + (cov ? `<br>${_esc(cov)}` : '')
+    + (maxAlt ? `<br>⬆ Max alt setting: ${_esc(maxAlt.detail)}<br><span style="opacity:0.65">(${_esc(maxAlt.reminder)})</span>` : '');
   try {
     const glare = _glareAdvisory(rec);
     if (glare && glare.shielded) {
@@ -17703,6 +17707,11 @@ function _toPersistable(rec) {
     grid: rec.grid, mask: rec.mask,
     coverage: rec.coverage,
     bvlosCoverage: rec.bvlosCoverage != null ? rec.bvlosCoverage : null,
+    obsElevFt: rec.obsElevFt != null ? rec.obsElevFt : null,
+    vlosMaxTerrainFt: rec.vlosMaxTerrainFt != null ? rec.vlosMaxTerrainFt : null,
+    vlosMaxAltFt: rec.vlosMaxAltFt != null ? rec.vlosMaxAltFt : null,
+    bvlosMaxTerrainFt: (rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt && rec.bvlosMaxTerrainFt != null) ? rec.bvlosMaxTerrainFt : null,
+    bvlosMaxAltFt: (rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt && rec.bvlosMaxAltFt != null) ? rec.bvlosMaxAltFt : null,
     demSource: rec.demSource, canopySource: rec.canopySource,
     buildingCount: rec.buildingCount != null ? rec.buildingCount : null,
     structuresInCanopy: !!rec.structuresInCanopy,
@@ -17781,10 +17790,12 @@ function _renderVisibleViewsheds() {
       if (computed.length === 1) legendParts.push('green = VLOS');
       legendParts.push('orange = BVLOS');
     }
+    const maxAlt = typeof formatViewshedMaxAlt === 'function' ? formatViewshedMaxAlt(rec) : null;
+    const maxAltLabel = maxAlt ? ` · Max alt: ${maxAlt.detail}` : '';
     const suffix = computed.length > 1
       ? ` · ${computed.length} viewsheds shown (${legendParts.join(', ')})`
       : (legendParts.length ? ` · ${legendParts.join(', ')}` : '');
-    r.textContent = `${rec.name}: ${covText} @ ${rec.aglFt} ft AGL · DEM ${rec.demSource} · ${canLabel}${bldLabel}${suffix}`;
+    r.textContent = `${rec.name}: ${covText} @ ${rec.aglFt} ft AGL${maxAltLabel} · DEM ${rec.demSource} · ${canLabel}${bldLabel}${suffix}`;
   }
   buildLayerControl();
 }
@@ -17915,9 +17926,14 @@ function renderObserverList() {
     const bvlosBadge = hasBvlos
       ? `<span style="font-family:var(--font-mono);font-size:9px;color:#f97316;border:1px solid rgba(249,115,22,0.45);border-radius:3px;padding:0 3px;flex-shrink:0;" title="BVLOS max ${r.bvlosFt} ft">BVLOS</span>`
       : '';
+    const maxAlt = typeof formatViewshedMaxAlt === 'function' ? formatViewshedMaxAlt(r) : null;
+    const maxAltSpan = maxAlt
+      ? `<span class="vs-obs-maxalt" title="${_esc(`Max alt setting: ${maxAlt.detail} (${maxAlt.reminder})`)}">${_esc(maxAlt.short)}</span>`
+      : '';
     return `<div class="vs-obs-row${shown ? ' active' : ''}" data-id="${r.id}">`
       + `<span class="vs-obs-name" title="Rename" onclick="renameViewshedPrompt('${r.id}')">${_esc(r.name)}</span>`
       + bvlosBadge
+      + maxAltSpan
       + `<span class="vs-obs-cov"${hasBvlos ? ` title="VLOS ${r.vlosFt} ft / BVLOS ${r.bvlosFt} ft"` : ''}>${_esc(cov)}</span>`
       + `<span class="vs-obs-actions">`
       + `<button title="${shown ? 'Hide' : 'Show'}" onclick="toggleViewshedVisible('${r.id}')">${shown ? '◉' : '○'}</button>`
@@ -18053,12 +18069,15 @@ async function runViewshed(id) {
     if (!dem.demFlat) {
       setStatus('viewshedStatus', 'error', 'NO DEM');
       rec.grid = null; rec.mask = null; rec.coverage = null; rec.bvlosCoverage = null;
+      rec.obsElevFt = null; rec.vlosMaxTerrainFt = null; rec.vlosMaxAltFt = null;
+      rec.bvlosMaxTerrainFt = null; rec.bvlosMaxAltFt = null;
       rec.demSource = 'unavailable'; rec.canopySource = can.canopyFlat ? can.source : null;
       rec.buildingCount = null;
       rec.structuresInCanopy = structures;
       rec.backdrop = null;
       rec.horizon = null;
       rec.computedAt = Date.now();
+      if (rec._marker && rec._marker.setPopupContent) rec._marker.setPopupContent(_observerPopupHtml(rec));
       if (typeof saveViewshed === 'function') await saveViewshed(_toPersistable(rec));
       if (!owned()) return;
       if (rec.visible !== false) _renderVisibleViewsheds();
@@ -18094,6 +18113,14 @@ async function runViewshed(id) {
     try { Diag.alloc('viewshedMask', mask.length); } catch (_) {}
     rec.coverage = viewshedCoverage(grid, mask, obsCol, obsRow, vlosM);
     rec.bvlosCoverage = bvlosM ? viewshedCoverage(grid, mask, obsCol, obsRow, bvlosM, vlosM) : null;
+    const maxAlt = typeof viewshedMaxAltitude === 'function'
+      ? viewshedMaxAltitude(grid, dem.demFlat, mask, obsCol, obsRow, aglFt, !!bvlosM)
+      : null;
+    rec.obsElevFt = maxAlt ? maxAlt.obsElevFt : null;
+    rec.vlosMaxTerrainFt = maxAlt ? maxAlt.vlosMaxTerrainFt : null;
+    rec.vlosMaxAltFt = maxAlt ? maxAlt.vlosMaxAltFt : null;
+    rec.bvlosMaxTerrainFt = maxAlt ? maxAlt.bvlosMaxTerrainFt : null;
+    rec.bvlosMaxAltFt = maxAlt ? maxAlt.bvlosMaxAltFt : null;
     rec.demSource = dem.source;
     rec.canopySource = can.canopyFlat ? can.source : null;
     rec.computedAt = Date.now();

@@ -4,6 +4,10 @@ All notable changes to UAS Preflight Demo, newest first.
 
 > Generated from `CHANGELOG_ENTRIES` in `sar-preflight-core.js` by `build.js` — edit there, not here.
 
+## v2026.12.04-a — 2026-12-04
+
+- Viewshed max altitude setting (Terrain tab): each computed observer viewshed now lists the drone controller max-altitude setting (relative to takeoff) needed to maintain that point's Drone AGL height over the highest visible bare-earth terrain in the viewshed — computed as ceil((highest visible terrain − takeoff elevation) + Drone AGL), with both VLOS and cumulative VLOS+BVLOS values when BVLOS is enabled. Shown compactly in the observer list (with takeoff/peak breakdown on hover) and in full across the viewshed summary line, observer map popup, briefings (Copy / PDF / Email), and KML/GeoJSON exports, along with a reminder that the legal ceiling remains AGL above local terrain.
+
 ## v2026.12.03-a — 2026-12-03
 
 - Viewshed BVLOS mode (Terrain tab): check the new BVLOS option to enter a BVLOS max distance (ft). Placing an observer shows both the green VLOS ring and an orange BVLOS ring, and computes line-of-sight out to the BVLOS distance using the same Drone AGL height — rendering VLOS in green and the BVLOS portion beyond VLOS in orange across 2D, 3D, GeoTIFF/KMZ, and split KML/GeoJSON polygon exports.

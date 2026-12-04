@@ -1,7 +1,7 @@
 const {
-  curvatureDrop, isVisible, computeViewshed, viewshedCoverage, compositeViewsheds,
+  curvatureDrop, isVisible, computeViewshed, viewshedCoverage, viewshedMaxAltitude, formatViewshedMaxAlt, compositeViewsheds,
   buildDSM, sanitizeForKernel, stampBuildingsOnDSM, makeGrid, latLngToCell,
-  PILOT_EYE_M, KERNEL_SENTINEL, VIEWSHED_ACTIVE_BIT, VIEWSHED_BVLOS_BIT,
+  M_PER_FT, PILOT_EYE_M, KERNEL_SENTINEL, VIEWSHED_ACTIVE_BIT, VIEWSHED_BVLOS_BIT,
 } = require('../../sar-preflight-raster.js');
 
 // ============================================================
@@ -195,6 +195,128 @@ describe('viewshedCoverage', () => {
     dsm[4] = 0;
     const clear = computeViewshed({ grid, dem, dsm, obsCol: 0, obsRow: 0, aglM: 2, vlosRangeM: 3, bvlosRangeM: 6 });
     expect(viewshedCoverage(grid, clear, 0, 0, 6, 3)).toBeCloseTo(1, 5);
+  });
+});
+
+// ============================================================
+// viewshedMaxAltitude + formatViewshedMaxAlt
+// ============================================================
+
+describe('viewshedMaxAltitude', () => {
+  it('computes (highest visible terrain - takeoff) + AGL relative to takeoff', () => {
+    // User example: takeoff 250 ft, highest visible point 1500 ft, 400 ft AGL -> 1650 ft above takeoff
+    const grid = { rows: 1, cols: 5, resM: 10 };
+    const dem = new Float32Array([250, 600, 1500, 900, 3000].map(ft => ft * M_PER_FT));
+    // col 4 (3000 ft) is occluded (mask 0) and must NOT affect max altitude
+    const mask = new Uint8Array([1, 1, 1, 1, 0]);
+    const out = viewshedMaxAltitude(grid, dem, mask, 0, 0, 400, false);
+    expect(out).toEqual({
+      obsElevFt: 250,
+      vlosMaxTerrainFt: 1500,
+      vlosMaxAltFt: 1650,
+      bvlosMaxTerrainFt: null,
+      bvlosMaxAltFt: null,
+    });
+  });
+
+  it('on flat or downhill terrain equals AGL without floating-point ceil overshoot', () => {
+    const grid = { rows: 1, cols: 4, resM: 10 };
+    const dem = new Float32Array([1000, 800, 500, 1000].map(ft => ft * M_PER_FT));
+    const mask = new Uint8Array([1, 1, 1, 1]);
+    const out = viewshedMaxAltitude(grid, dem, mask, 0, 0, 200, false);
+    expect(out.obsElevFt).toBe(1000);
+    expect(out.vlosMaxTerrainFt).toBe(1000);
+    expect(out.vlosMaxAltFt).toBe(200);
+  });
+
+  it('rounds fractional elevation gain UP (Math.ceil) to the nearest foot', () => {
+    const grid = { rows: 1, cols: 2, resM: 10 };
+    const dem = new Float32Array([100 * M_PER_FT, 110.2 * M_PER_FT]);
+    const mask = new Uint8Array([1, 1]);
+    const out = viewshedMaxAltitude(grid, dem, mask, 0, 0, 200, false);
+    expect(out.vlosMaxAltFt).toBe(211);
+  });
+
+  it('computes separate VLOS and cumulative BVLOS max alt when BVLOS is enabled', () => {
+    const grid = { rows: 1, cols: 5, resM: 10 };
+    // Takeoff 250 ft, VLOS peak 1500 ft, BVLOS peak 1950 ft, occluded peak 4000 ft
+    const dem = new Float32Array([250, 1500, 1200, 1950, 4000].map(ft => ft * M_PER_FT));
+    const mask = new Uint8Array([1, 1, VIEWSHED_BVLOS_BIT | 1, VIEWSHED_BVLOS_BIT | 1, 0]);
+    const out = viewshedMaxAltitude(grid, dem, mask, 0, 0, 400, true);
+    expect(out).toEqual({
+      obsElevFt: 250,
+      vlosMaxTerrainFt: 1500,
+      vlosMaxAltFt: 1650,
+      bvlosMaxTerrainFt: 1950,
+      bvlosMaxAltFt: 2100,
+    });
+  });
+
+  it('BVLOS max alt is cumulative (>= VLOS max alt) when the highest terrain is inside VLOS or BVLOS sees nothing', () => {
+    const grid = { rows: 1, cols: 4, resM: 10 };
+    const dem = new Float32Array([250, 1500, 900, 700].map(ft => ft * M_PER_FT));
+    const mask = new Uint8Array([1, 1, VIEWSHED_BVLOS_BIT | 1, 0]);
+    const out = viewshedMaxAltitude(grid, dem, mask, 0, 0, 400, true);
+    expect(out.vlosMaxAltFt).toBe(1650);
+    expect(out.bvlosMaxAltFt).toBe(1650);
+    expect(out.bvlosMaxTerrainFt).toBe(1500);
+
+    // Zero visible cells in BVLOS annulus still yields cumulative BVLOS == VLOS
+    const vlosOnlyMask = new Uint8Array([1, 1, 0, 0]);
+    const out2 = viewshedMaxAltitude(grid, dem, vlosOnlyMask, 0, 0, 400, true);
+    expect(out2.bvlosMaxAltFt).toBe(1650);
+    expect(out2.bvlosMaxTerrainFt).toBe(1500);
+  });
+
+  it('handles negative (below-sea-level) takeoff elevations accurately', () => {
+    const grid = { rows: 1, cols: 2, resM: 10 };
+    const dem = new Float32Array([-100 * M_PER_FT, 200 * M_PER_FT]);
+    const mask = new Uint8Array([1, 1]);
+    const out = viewshedMaxAltitude(grid, dem, mask, 0, 0, 400, false);
+    expect(out.obsElevFt).toBe(-100);
+    expect(out.vlosMaxTerrainFt).toBe(200);
+    expect(out.vlosMaxAltFt).toBe(700);
+  });
+
+  it('returns null when observer ground is NaN, mask has no visible VLOS cells, or inputs are invalid', () => {
+    const grid = { rows: 1, cols: 2, resM: 10 };
+    expect(viewshedMaxAltitude(grid, new Float32Array([NaN, 100]), new Uint8Array([1, 1]), 0, 0, 200, false)).toBeNull();
+    expect(viewshedMaxAltitude(grid, new Float32Array([100, 200]), new Uint8Array([0, 0]), 0, 0, 200, false)).toBeNull();
+    expect(viewshedMaxAltitude(grid, new Float32Array([100, 200]), new Uint8Array([1, 1]), 5, 0, 200, false)).toBeNull();
+    expect(viewshedMaxAltitude(grid, new Float32Array([100, 200]), new Uint8Array([1, 1]), 0, 0, NaN, false)).toBeNull();
+    expect(viewshedMaxAltitude(null, null, null, 0, 0, 200, false)).toBeNull();
+  });
+});
+
+describe('formatViewshedMaxAlt', () => {
+  it('returns null when max alt has not been computed', () => {
+    expect(formatViewshedMaxAlt(null)).toBeNull();
+    expect(formatViewshedMaxAlt({ aglFt: 200, vlosFt: 2500 })).toBeNull();
+  });
+
+  it('formats VLOS-only max alt with compact label, takeoff/peak breakdown, and local-AGL reminder', () => {
+    const f = formatViewshedMaxAlt({
+      aglFt: 400, vlosFt: 2500, obsElevFt: 250, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1650,
+    });
+    expect(f.short).toBe('Max 1,650 ft');
+    expect(f.detail).toBe('1,650 ft above takeoff (takeoff 250 ft → peak 1,500 ft MSL + 400 ft AGL)');
+    expect(f.vlosDetail).toBe(f.detail);
+    expect(f.bvlosDetail).toBeNull();
+    expect(f.reminder).toContain('legal ceiling remains AGL above local terrain');
+  });
+
+  it('formats VLOS + BVLOS max alt with both values', () => {
+    const f = formatViewshedMaxAlt({
+      aglFt: 400, vlosFt: 2500, bvlosFt: 5000,
+      obsElevFt: 250, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1650,
+      bvlosMaxTerrainFt: 1950, bvlosMaxAltFt: 2100,
+    });
+    expect(f.short).toBe('Max 1,650 / 2,100 ft');
+    expect(f.detail).toContain('VLOS 1,650 ft (peak 1,500 ft MSL)');
+    expect(f.detail).toContain('BVLOS 2,100 ft (peak 1,950 ft MSL)');
+    expect(f.detail).toContain('takeoff 250 ft MSL, + 400 ft AGL');
+    expect(f.bvlosDetail).toContain('2,100 ft above takeoff');
+    expect(f.bvlosDetail).toContain('VLOS+BVLOS');
   });
 });
 

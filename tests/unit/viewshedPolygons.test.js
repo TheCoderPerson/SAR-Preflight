@@ -250,6 +250,20 @@ describe('viewshedPolygonDescription(rec, part)', () => {
     expect(db).toContain('[BVLOS]');
     expect(db).toContain('35% of BVLOS visible');
   });
+
+  it('includes zone-specific max altitude setting when computed', () => {
+    const vlosRec = { ...rec, aglFt: 400, obsElevFt: 250, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1650 };
+    const dSingle = viewshedPolygonDescription(vlosRec, { index: 1, count: 1, areaM2: 100000 });
+    expect(dSingle).toContain('Max alt setting: 1,650 ft above takeoff (takeoff 250 ft → peak 1,500 ft MSL + 400 ft AGL)');
+    expect(dSingle).toContain('legal ceiling remains AGL above local terrain');
+
+    const bvRec = { ...vlosRec, bvlosFt: 6000, bvlosCoverage: 0.35, bvlosMaxTerrainFt: 1950, bvlosMaxAltFt: 2100 };
+    const dv = viewshedPolygonDescription(bvRec, { index: 1, count: 1, areaM2: 100000, zone: 'vlos' });
+    expect(dv).toContain('Max alt setting (VLOS): 1,650 ft above takeoff');
+    const db = viewshedPolygonDescription(bvRec, { index: 1, count: 1, areaM2: 200000, zone: 'bvlos' });
+    expect(db).toContain('Max alt setting (BVLOS): 2,100 ft above takeoff');
+    expect(db).toContain('VLOS+BVLOS');
+  });
 });
 
 describe('splitViewshedMask(mask)', () => {
