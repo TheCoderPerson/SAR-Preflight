@@ -4,7 +4,7 @@ All notable changes to UAS Preflight Demo, newest first.
 
 > Generated from `CHANGELOG_ENTRIES` in `sar-preflight-core.js` by `build.js` — edit there, not here.
 
-## v2026.12.24-a — 2026-12-24
+## v2026.12.24-b — 2026-12-24
 
 - Status strip: with an area drawn, the overall mission status (red / amber / green), the first limits and advisories, and a countdown of the data sources still loading stay on screen when the data panel is closed. The countdown ends in "all sources loaded", or says how many failed or came from saved data. Tap the strip to open or close the panel. On phones it is always shown; on wide screens it appears while the panel is closed.
 - The assessment now follows the time bar. At a later hour the status, the limits and the advisories are judged for that hour: wind, precipitation (with its type), visibility, icing, Kp index and air quality from their forecasts, and NWS alerts, TFRs and NOTAMs by their published times. Fire, smoke, avalanche and any reading held only for the present are marked "(as of now)". Live aircraft are left out, and an observed low ceiling is listed as "Observed now" with a reminder to check the TAF, because cloud ceiling is not forecast here.
