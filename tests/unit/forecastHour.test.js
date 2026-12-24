@@ -1,6 +1,6 @@
 const core = require('../../sar-preflight-core.js');
 const {
-  viewedTimeInfo, aqiEntryAt, alertPhaseAt, precipKindText, parseSwpcScales, swpcDayAt, solarFlareAdvisories,
+  viewedTimeInfo, aqiEntryAt, alertPhaseAt, precipKindText,
   hrrrMetaUrl, hrrrTileUrl, parseHrrrMeta, hrrrMinuteFor, hrrrCovers, dataSourceSummary, assessRisk, DEFAULT_THRESHOLDS,
 } = core;
 
@@ -46,29 +46,6 @@ describe('forecast-hour lookups', () => {
     const run = isNow => assessRisk({ ...wx, _isNow: isNow }, { maxWind: 5, maxGust: 5 }, { center: 500 }, DEFAULT_THRESHOLDS);
     expect(run(false).cautions.join()).toMatch(/Precipitation forecast unavailable/);
     expect(run(true).cautions.join()).not.toMatch(/Precipitation forecast unavailable/);
-  });
-});
-
-describe('solar flares (SWPC scales)', () => {
-  const body = (r, minor, major) => ({
-    '0': { DateStamp: '2026-12-24', R: { Scale: String(r) }, S: { Scale: '0' }, G: { Scale: '1' } },
-    '1': { DateStamp: '2026-12-24', R: { MinorProb: String(minor), MajorProb: String(major) }, S: { Prob: '5' }, G: { Scale: '2' } },
-  });
-  it('an unusable body is null, never "no flares"', () => {
-    expect(parseSwpcScales({})).toBeNull();
-    expect(parseSwpcScales({ '0': { R: { Scale: null }, S: { Scale: null } } })).toBeNull();
-  });
-  it('a blackout in progress counts now, not at a forecast hour', () => {
-    const s = parseSwpcScales(body(3, 5, 1));
-    expect(solarFlareAdvisories(s, { forecast: false })[0]).toMatch(/R3 in progress/);
-    expect(solarFlareAdvisories(s, { forecast: true, ms: T0 + H, sunlit: true })).toEqual([]);
-  });
-  it('a notable chance counts on a sunlit hour of that UTC day only', () => {
-    const s = parseSwpcScales(body(0, 60, 15));
-    expect(solarFlareAdvisories(s, { forecast: true, ms: T0 + H, sunlit: true })[0]).toMatch(/R1-R2 60%, R3\+ 15%/);
-    expect(solarFlareAdvisories(s, { forecast: true, ms: T0 + H, sunlit: false })).toEqual([]);
-    expect(swpcDayAt(s, T0 + 30 * H)).toBeNull();
-    expect(solarFlareAdvisories(s, { forecast: false })).toEqual([]);
   });
 });
 

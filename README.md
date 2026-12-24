@@ -89,7 +89,6 @@ All data is fetched from free, public APIs. No API keys are required.
 | Sun azimuth and elevation | Calculated (solar position algorithm) | Computed on demand |
 | Moon phase and illumination | Calculated (lunar phase algorithm) | Computed on demand |
 | Geomagnetic Kp index (GNSS accuracy) | [NOAA SWPC](https://www.swpc.noaa.gov/) | ~1 hr |
-| Solar flares: radio blackout and radiation storm levels now, chance per UTC day | [NOAA SWPC scales](https://www.swpc.noaa.gov/noaa-scales-explanation) | ~1 hr |
 | NWS severe weather alerts | [NWS Weather API](https://www.weather.gov/documentation/services-web-api) | ~15 min |
 | Weather radar animation, US (lower 48, Alaska, Hawaii, Puerto Rico/Caribbean, Guam): reflectivity + precipitation type, repainted on-device (green rain, blue snow) | [NOAA/NWS MRMS](https://opengeo.ncep.noaa.gov/) via the NWS GeoServer (WMS) | ~2 min (animation frames 10 min apart) |
 | Forecast radar for the hour on the time bar, lower 48 states, up to ~16 h ahead (model forecast, not an observation) | [NOAA HRRR](https://rapidrefresh.noaa.gov/hrrr/) tiles by the [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/) | Hourly model run |

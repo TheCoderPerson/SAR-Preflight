@@ -51,7 +51,7 @@ beforeEach(() => {
   S.areaCenter = A; S.currentArea = {}; S.areaBounds = null; S.panelOpen = false; S.timeIdx = 0;
   S.nwsAlerts = []; S.tfrs = []; S.importedNotams = []; S.activeFires = []; S.adsbAircraft = []; S.metar = null; S.metarUnverified = false;
   S.faaAirspace = { classAirspace: fc([]), sua: fc([]), tfrs: fc([]), laanc: fc([]), nsRestrictions: fc([]), prohibited: fc([]) };
-  S.fireDataUnverified = false; S.fireDanger = null; S.kp = null; S.kpForecast = null; S.aqi = null; S.aqiHourly = null; S.solarScales = null; S.autoCheck = null;
+  S.fireDataUnverified = false; S.fireDanger = null; S.kp = null; S.kpForecast = null; S.aqi = null; S.aqiHourly = null; S.autoCheck = null;
   S.radarAnim = null; S.radarFcst = null; S.is3D = false;
   app._clearHrrrMetaCache();
   vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -103,6 +103,15 @@ describe('assessment at the selected hour', () => {
     expect(all(a)).toMatch(/Kp 7/);
     expect(all(a)).not.toMatch(/AQI/);
     expect(all(assessAt(9))).toMatch(/AQI 200\) \(as of now\)/);
+  });
+
+  it('a high forecast Kp is an advisory at its own hour only, from the default threshold of 5', () => {
+    S.kp = 3; S.kpForecast = [{ t: T0, kp: 3 }, { t: T0 + 3 * H, kp: 5 }, { t: T0 + 6 * H, kp: 4 }];
+    expect(all(assessAt(0))).not.toMatch(/Kp/);
+    const a = assessAt(3);
+    expect(a.advisories.join()).toMatch(/Geomagnetic Kp 5 — GNSS accuracy may degrade/);
+    expect(a.limits.join()).not.toMatch(/Kp/);
+    expect(all(assessAt(6))).not.toMatch(/Kp/);
   });
 
   it('live aircraft never judge a later hour, and scrubbing never notifies', () => {

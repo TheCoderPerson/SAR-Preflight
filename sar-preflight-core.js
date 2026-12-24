@@ -27,10 +27,9 @@ const CHANGELOG_ENTRIES = [
     date: '2026-12-24',
     changes: [
       'Status strip: with an area drawn, the overall mission status (red / amber / green), the first limits and advisories, and a countdown of the data sources still loading stay on screen when the data panel is closed. The countdown ends in "all sources loaded", or says how many failed or came from saved data. Tap the strip to open or close the panel. On phones it is always shown; on wide screens it appears while the panel is closed.',
-      'The assessment now follows the time bar. At a later hour the status, the limits and the advisories are judged for that hour: wind, precipitation (with its type), visibility, icing, Kp, solar flares and air quality from their forecasts, and NWS alerts, TFRs and NOTAMs by their published times. Fire, smoke, avalanche and any reading held only for the present are marked "(as of now)". Live aircraft are left out, and an observed low ceiling is listed as "Observed now" with a reminder to check the TAF, because cloud ceiling is not forecast here.',
+      'The assessment now follows the time bar. At a later hour the status, the limits and the advisories are judged for that hour: wind, precipitation (with its type), visibility, icing, Kp index and air quality from their forecasts, and NWS alerts, TFRs and NOTAMs by their published times. Fire, smoke, avalanche and any reading held only for the present are marked "(as of now)". Live aircraft are left out, and an observed low ceiling is listed as "Observed now" with a reminder to check the TAF, because cloud ceiling is not forecast here.',
       'A forecast hour cannot be mistaken for now: the strip, time bar, assessment, radar and every forecast section show a blue FORECAST label with the offset and the clock time, and a BACK TO NOW button is always in reach. Briefings, PDF, print and the mission log state the hour too.',
       'Forecast radar: move the time bar ahead and the map shows that hour from NOAA\'s HRRR model in place of the current radar (lower 48 states, up to about 16 hours ahead). It is a model forecast, not an observation. Past the end of the model run, or outside its area, no radar is shown and the panel says why.',
-      'Solar flares: new section in the GNSS tab with NOAA\'s current radio blackout and radiation storm levels and the daily chance of flares. A blackout in progress, or a notable chance on a daylight forecast hour, adds an advisory.',
       'Phone data panel: everything now scrolls as one page, so a long limits list can no longer hide its own collapse button or block the sections below it. The tab row stays on screen, and the collapse button is larger and sits beside the status.',
       'Time bar: step buttons move one hour at a time, and the track is easier to drag on a phone. The map zoom buttons no longer cover it, or the open data panel.',
     ],
@@ -1258,59 +1257,6 @@ function alertPhaseAt(alert, ms) {
   if (Number.isFinite(ends) && ms >= ends) return 'ended';
   if (Number.isFinite(onset) && ms < onset) return 'upcoming';
   return 'active';
-}
-
-// --- NOAA space weather scales (SWPC noaa-scales.json) ---
-// Keys: "0" = observed now, "-1" = the past 24 h, "1".."3" = one forecast per
-// UTC day. Values arrive as strings, null where a field does not apply.
-// R = flare radio blackout, S = solar radiation storm, G = geomagnetic storm.
-// Returns { observed: {r, s, g}, days: [{ date, rMinor, rMajor, sProb, g }] },
-// or null when the body is not usable (never "no flares").
-function parseSwpcScales(json) {
-  if (!json || typeof json !== 'object' || !json['0'] || !json['0'].R) return null;
-  const num = v => (v == null || v === '' || !Number.isFinite(Number(v))) ? null : Number(v);
-  const o = json['0'];
-  const observed = { r: num(o.R && o.R.Scale), s: num(o.S && o.S.Scale), g: num(o.G && o.G.Scale) };
-  if (observed.r == null && observed.s == null) return null;
-  const days = ['1', '2', '3'].map(k => json[k]).filter(d => d && /^\d{4}-\d{2}-\d{2}$/.test(d.DateStamp || '')).map(d => ({
-    date: d.DateStamp,
-    rMinor: num(d.R && d.R.MinorProb), rMajor: num(d.R && d.R.MajorProb),
-    sProb: num(d.S && d.S.Prob), g: num(d.G && d.G.Scale),
-  }));
-  return { observed, days };
-}
-
-// SWPC's forecast for the UTC day containing `ms`, or null.
-function swpcDayAt(scales, ms) {
-  if (!scales || !Array.isArray(scales.days) || !Number.isFinite(ms)) return null;
-  const key = new Date(ms).toISOString().slice(0, 10);
-  return scales.days.find(d => d.date === key) || null;
-}
-
-// When a flare is worth an advisory: any blackout or S2+ radiation storm in
-// progress now; for a forecast hour, SWPC's chance for that UTC day at or above
-// these. Flares act on the sunlit side of the Earth, so a night hour carries
-// no flare-forecast advisory.
-const FLARE_MINOR_PROB_PCT = 50; // R1-R2
-const FLARE_MAJOR_PROB_PCT = 10; // R3 and up
-function solarFlareAdvisories(scales, opts) {
-  const o = opts || {};
-  const out = [];
-  if (!scales) return out;
-  if (!o.forecast) {
-    const r = scales.observed.r, s = scales.observed.s;
-    if (r >= 1) out.push(`Solar flare radio blackout R${r} in progress — HF radio degraded${r >= 4 ? ', GNSS errors likely' : ', watch GNSS'}`);
-    if (s >= 2) out.push(`Solar radiation storm S${s} in progress — GNSS and satellite links may degrade`);
-    return out;
-  }
-  const d = swpcDayAt(scales, o.ms);
-  if (!d || o.sunlit === false) return out;
-  const major = d.rMajor != null && d.rMajor >= FLARE_MAJOR_PROB_PCT;
-  const minor = d.rMinor != null && d.rMinor >= FLARE_MINOR_PROB_PCT;
-  if (major || minor) {
-    out.push(`Solar flares possible (R1-R2 ${d.rMinor == null ? '?' : d.rMinor}%, R3+ ${d.rMajor == null ? '?' : d.rMajor}% that UTC day) — HF radio and GNSS may degrade`);
-  }
-  return out;
 }
 
 // --- HRRR forecast radar (NOAA model, tiles by the Iowa Environmental Mesonet) ---
@@ -7952,7 +7898,6 @@ if (typeof module !== 'undefined' && module.exports) {
     assessmentDisplay, assessmentLabelForLog, limitsProfileInfo,
     HTTP_STATUS_MEANINGS, httpStatusMeaning, describeSourceError, dataSourceRowState, dataSourceAdvisories, dataSourceSummary,
     viewedTimeInfo, aqiEntryAt, alertPhaseAt, precipKindText,
-    parseSwpcScales, swpcDayAt, solarFlareAdvisories, FLARE_MINOR_PROB_PCT, FLARE_MAJOR_PROB_PCT,
     HRRR_MAX_MINUTE, HRRR_TILE_MAX_ZOOM, hrrrMetaUrl, hrrrTileUrl, parseHrrrMeta, hrrrMinuteFor, hrrrCovers, hrrrLegendGradient,
     WIRE_CATEGORIES, CHANGELOG_ENTRIES, CHANGELOG_URL, lerp, lerpBearing, degToCompass, haversine, wmoCodeToText,
     parseSectionalEdition, currentSectionalCycle,

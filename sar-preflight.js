@@ -1610,7 +1610,7 @@ function _dropAreaData() {
 // Freshness lines belong to an area, except global (Kp) and map-view (canopy)
 // sources; a new area's failed fetch must not count the old area's data as
 // "prior data for this area". Area-bound source errors go with it.
-const AREA_GLOBAL_SECTIONS = ['spaceWx', 'solarFlares'];
+const AREA_GLOBAL_SECTIONS = ['spaceWx'];
 const VIEW_ERROR_SOURCES = /^(Canopy|Sun shadow|Viewshed|DEM \(3DEP\))/;
 function _resetAreaSectionMeta() {
   Object.keys(SECTION_DEFS).forEach(k => {
@@ -1619,7 +1619,7 @@ function _resetAreaSectionMeta() {
   Object.keys(S.dataSourceErrors || {}).forEach(src => { if (!VIEW_ERROR_SOURCES.test(src)) delete S.dataSourceErrors[src]; });
   // Answer times too: "OK · 2m ago" spoke for the previous area (Kp is global).
   Object.keys(S.dataSourceOkAt || {}).forEach(src => {
-    if (!VIEW_ERROR_SOURCES.test(src) && src !== 'Kp Index' && src !== 'Solar Flares') delete S.dataSourceOkAt[src];
+    if (!VIEW_ERROR_SOURCES.test(src) && src !== 'Kp Index') delete S.dataSourceOkAt[src];
   });
 }
 
@@ -1768,7 +1768,6 @@ async function processArea(layer, type) {
       if (isNewArea && S._areaGen === areaGen && !S._adsbPolling) { startAdsbPolling(); adsbRestarted = true; }
     }),
     fetchSunMoon(center.lat, center.lng),
-    fetchSolarFlares(),
     renderNotamsTab(center.lat, center.lng),
     answered('restrictions', fetchLiveRestrictions(center, bounds)),
     fetchWireHazards(bounds),
@@ -1840,7 +1839,6 @@ const DATA_SOURCE_LIST = [
   { name: 'Aviation Wx', label: 'Aviation Wx (METAR)' },
   { name: 'NWS Alerts', meta: 'alerts' },
   { name: 'Kp Index', meta: 'spaceWx' },
-  { name: 'Solar Flares', meta: 'solarFlares' },
   { name: 'Radar', poll: true },
   { name: 'Forecast Radar', label: 'Forecast Radar (HRRR)', poll: true, onDemand: true, banner: false },
   { name: 'Elevation', meta: 'elevation' },
@@ -2142,7 +2140,6 @@ const SECTION_CELLS = {
             'windMax', 'windGustMax', 'windDir', 'windImpact', 'windGustFactor', 'windShear', 'windTurbulence'],
   airQuality: ['wxAQI', 'wxPM25', 'wxPM10', 'wxOzone'],
   spaceWx: ['wxKp', 'satKp', 'satAccuracy', 'satAssessment'],
-  solarFlares: ['satFlare', 'satRadStorm'],
   airspace: {
     faa: ['airClass', 'airLAANC', 'airLAANCAlt', 'airMOA', 'airRestricted', 'airProhibited', 'airTFR', 'airNSRestrict'],
     airports: ['airNearAirport', 'airNearDist', 'airHeliports'],
@@ -2295,11 +2292,6 @@ const SECTION_DEFS = {
     label: 'Space Weather', computes: 'assessment',
     fetch: () => fetchKpIndex(),
     lines: [{ id: 'meta_spacewx', button: true }],
-  },
-  solarFlares: {
-    label: 'Solar Flares', computes: 'assessment',
-    fetch: () => fetchSolarFlares(),
-    lines: [{ id: 'meta_solarflares', button: true }],
   },
   alerts: {
     label: 'Weather Alerts', computes: 'assessment',
@@ -2694,7 +2686,6 @@ function refreshPanelForHour() {
     if (kp != null) { S.kp = kp; renderKp(kp); }
   }
   renderAqi();
-  renderSolarFlares();
   // Response time: departure follows the selected hour (stored route data, no request).
   if (typeof recomputeResponseForHour === 'function') recomputeResponseForHour();
   reapplyStaleCells();
@@ -2718,7 +2709,7 @@ function updateTimeContextBanner() {
   el.style.display = 'block';
   el.innerHTML = `<strong>FORECAST ${_esc(v.offset)} — ${_esc(v.zoned)}</strong><br>` +
     (v.past ? '<b>THIS HOUR HAS ALREADY PASSED: tap REFRESH for a new forecast.</b> ' : '<b>NOT CURRENT CONDITIONS.</b> ') +
-    'Weather, wind, Kp, solar flares, air quality and flight times are for this hour. Cloud ceiling is not forecast here: check the TAF. ' +
+    'Weather, wind, Kp, air quality and flight times are for this hour. Cloud ceiling is not forecast here: check the TAF. ' +
     'Airspace, fire, smoke and land data are current-time and may change.' +
     '<div class="tcb-btns">' +
     '<button type="button" onclick="stepTimeBar(-1)">&#8249; 1 H</button>' +
@@ -3571,80 +3562,6 @@ async function fetchKpIndex() {
   } finally {
     trackFetchEnd('Kp Index');
   }
-}
-
-// ============================================================
-// API: NOAA SWPC SPACE WEATHER SCALES — solar flares (FREE, no key, CORS *)
-// Observed R (flare radio blackout) and S (radiation storm) levels, plus SWPC's
-// probabilities for today and the next two UTC days. Global, like Kp.
-// ============================================================
-async function fetchSolarFlares() {
-  const tok = _beginRequest('solarFlares', { global: true });
-  trackFetchStart('Solar Flares');
-  const commit = (scales, patch) => {
-    S.solarScales = scales;
-    renderSolarFlares();
-    markSection('solarFlares', patch);
-    if (S.currentArea) computeAssessment();
-  };
-  try {
-    const res = await _fetchTimed('https://services.swpc.noaa.gov/products/noaa-scales.json', WX_TIMEOUT_MS, { signal: tok.signal });
-    if (!res || !res.ok) throw new Error('Space weather scales HTTP ' + (res ? res.status : 'no response'));
-    const sw = _swCacheStamp(res);
-    const data = await res.json();
-    if (!_requestCurrent(tok)) return;
-    const scales = parseSwpcScales(data);
-    if (!scales) throw new Error('Space weather scales response malformed');
-    clearDataSourceError('Solar Flares');
-    if (!sw && typeof cacheApiResponse === 'function') cacheApiResponse('swpc_scales', 'global', data);
-    commit(sw ? _agedSolarScales(scales, sw.cachedAt) : scales, _freshPatch(sw));
-  } catch (e) {
-    if (!_requestCurrent(tok)) return;
-    console.warn('Solar flare fetch failed', e);
-    const msg = e && e.message ? e.message : String(e);
-    let rec = null;
-    if (typeof getCachedApiResponse === 'function') {
-      try { rec = await getCachedApiResponse('swpc_scales', 'global'); } catch (err) { console.warn('Solar flare cache fallback failed:', err); }
-      if (!_requestCurrent(tok)) return;
-    }
-    const old = rec && rec.data ? parseSwpcScales(rec.data) : null;
-    if (old) commit(_agedSolarScales(old, rec.timestamp), { status: 'cached', cachedAt: rec.timestamp, error: msg });
-    else markSection('solarFlares', { status: 'error', error: msg });
-  } finally {
-    trackFetchEnd('Solar Flares');
-  }
-}
-
-// A stored copy still holds SWPC's per-day chances, but its "observed now" is
-// only as good as its age: past 3 h (or undated) it says nothing about now.
-function _agedSolarScales(scales, storedAt) {
-  if (storedAt && Date.now() - storedAt <= 3 * 3600 * 1000) return scales;
-  return Object.assign({}, scales, { observed: { r: null, s: null, g: null } });
-}
-
-// Solar-flare cells for the selected hour: what is observed at NOW, SWPC's
-// chance for that UTC day at a forecast hour.
-function renderSolarFlares() {
-  const sc = S.solarScales;
-  if (!sc) return;
-  const v = _viewedTime();
-  const day = swpcDayAt(sc, v.ms || Date.now());
-  const p = n => n == null ? '?' : n + '%';
-  const rTxt = day ? `R1-R2 ${p(day.rMinor)}, R3+ ${p(day.rMajor)}` : 'not available';
-  const sTxt = day ? `S1+ ${p(day.sProb)}` : 'not available';
-  const likely = !!(day && ((day.rMinor || 0) >= FLARE_MINOR_PROB_PCT || (day.rMajor || 0) >= FLARE_MAJOR_PROB_PCT));
-  if (v.forecast) {
-    setText('satFlare', `Chance that UTC day: ${rTxt}`);
-    setColor('satFlare', !day || likely ? 'amber' : 'green');
-    setText('satRadStorm', `Chance that UTC day: ${sTxt}`);
-    setColor('satRadStorm', !day || (day.sProb || 0) >= 10 ? 'amber' : 'green');
-    return;
-  }
-  const { r, s } = sc.observed;
-  setText('satFlare', `${r == null ? 'Not reported' : r ? `R${r} IN PROGRESS` : 'None now (R0)'} · chance today: ${rTxt}`);
-  setColor('satFlare', r >= 3 ? 'red' : r == null || r >= 1 || likely ? 'amber' : 'green');
-  setText('satRadStorm', `${s == null ? 'Not reported' : s ? `S${s} IN PROGRESS` : 'None now (S0)'} · chance today: ${sTxt}`);
-  setColor('satRadStorm', s >= 3 ? 'red' : s == null || s >= 1 ? 'amber' : 'green');
 }
 
 // ============================================================
@@ -11311,8 +11228,8 @@ function computeAssessment(snap) {
   // Live, effective thresholds (defaults < active profile < edited inputs).
   const thresholds = readActiveThresholds();
   // WHICH TIME is being judged. At a forecast hour (refMs set) everything with
-  // a forecast or a schedule is judged AT that hour: weather, wind, Kp, solar
-  // flares, air quality, NWS alert and TFR/NOTAM periods. What exists only as
+  // a forecast or a schedule is judged AT that hour: weather, wind, Kp,
+  // air quality, NWS alert and TFR/NOTAM periods. What exists only as
   // of now stays listed but says so (nowTag); an observation of the present
   // (METAR, live traffic) never decides a future hour. At NOW nothing changes.
   const snapMs = snap._isNow === false && snap._time != null ? new Date(snap._time).getTime() : NaN;
@@ -11614,13 +11531,6 @@ function computeAssessment(snap) {
   const kp = kpThen != null ? kpThen : S.kp;
   if (kp != null && thresholds.kpCaution != null && kp >= thresholds.kpCaution) {
     addAdvisory(`Geomagnetic Kp ${kp} — GNSS accuracy may degrade`);
-  }
-
-  // Solar flares (NOAA SWPC): a blackout in progress now, or a notable chance
-  // on the forecast hour's day (sunlit hours only).
-  if (S.solarScales) {
-    const sun = fcst && S.areaCenter ? calcSunPosition(S.areaCenter.lat, S.areaCenter.lng, new Date(refMs)) : null;
-    solarFlareAdvisories(S.solarScales, { forecast: fcst, ms: refMs, sunlit: sun ? sun.elevation > 0 : undefined }).forEach(addAdvisory);
   }
 
   // Air quality — hazardous AQI (often wildfire smoke) is NO-GO; unhealthy is CAUTION
@@ -14704,7 +14614,7 @@ function _briefingTimeLines() {
     out.push(`Weather valid: FORECAST +${idx}h (valid time unknown)`);
   }
   if (idx) {
-    out.push('NOTE: Weather, wind, Kp, solar flares, air quality, ops estimates and the assessment are for the FORECAST hour above '
+    out.push('NOTE: Weather, wind, Kp, air quality, ops estimates and the assessment are for the FORECAST hour above '
       + '(NWS alerts, TFRs and NOTAMs by their published times). Cloud ceiling is not forecast. '
       + 'Airspace, fire, smoke, observed METAR and live traffic are CURRENT-TIME and may change.');
   }
@@ -21360,7 +21270,7 @@ if (typeof module !== 'undefined' && module.exports) {
     radarToggle, radarStep, updateRadarTime,
     _syncRadarToTime, _loadForecastRadar, _leaveForecastRadar, _resolveHrrrFrame, _radarIsOn, _clearHrrrMetaCache,
     stepTimeBar, timeBarToNow, _viewedTime, _markViewedTime, updateStatusStrip,
-    renderAqi, fetchSolarFlares, renderSolarFlares, _assessmentTimeNote, _assessTextForExport,
+    renderAqi, _assessmentTimeNote, _assessTextForExport,
     openExport, closeExport, doExport, doExportGeoJson, getKMLCoords, populateExportModal,
     downloadBlob, exportRasterGeoTiff, exportRasterKmz, gatherVisibleLayerFolders, buildSunWindFolders,
     exportAllViewshedGeoTiffs, exportAllViewshedKmz, _exportObserverRecords, _exportViewshedPolygonRecords,
