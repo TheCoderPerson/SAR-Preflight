@@ -23,6 +23,19 @@ const WIRE_CATEGORIES = {
 const CHANGELOG_URL = 'https://github.com/TheCoderPerson/SAR-Preflight/blob/master/CHANGELOG.md';
 const CHANGELOG_ENTRIES = [
   {
+    version: '2026.12.24-a',
+    date: '2026-12-24',
+    changes: [
+      'Status strip: with an area drawn, the overall mission status (red / amber / green), the first limits and advisories, and a countdown of the data sources still loading stay on screen when the data panel is closed. The countdown ends in "all sources loaded", or says how many failed or came from saved data. Tap the strip to open or close the panel. On phones it is always shown; on wide screens it appears while the panel is closed.',
+      'The assessment now follows the time bar. At a later hour the status, the limits and the advisories are judged for that hour: wind, precipitation (with its type), visibility, icing, Kp, solar flares and air quality from their forecasts, and NWS alerts, TFRs and NOTAMs by their published times. Fire, smoke, avalanche and any reading held only for the present are marked "(as of now)". Live aircraft are left out, and an observed low ceiling is listed as "Observed now" with a reminder to check the TAF, because cloud ceiling is not forecast here.',
+      'A forecast hour cannot be mistaken for now: the strip, time bar, assessment, radar and every forecast section show a blue FORECAST label with the offset and the clock time, and a BACK TO NOW button is always in reach. Briefings, PDF, print and the mission log state the hour too.',
+      'Forecast radar: move the time bar ahead and the map shows that hour from NOAA\'s HRRR model in place of the current radar (lower 48 states, up to about 16 hours ahead). It is a model forecast, not an observation. Past the end of the model run, or outside its area, no radar is shown and the panel says why.',
+      'Solar flares: new section in the GNSS tab with NOAA\'s current radio blackout and radiation storm levels and the daily chance of flares. A blackout in progress, or a notable chance on a daylight forecast hour, adds an advisory.',
+      'Phone data panel: everything now scrolls as one page, so a long limits list can no longer hide its own collapse button or block the sections below it. The tab row stays on screen, and the collapse button is larger and sits beside the status.',
+      'Time bar: step buttons move one hour at a time, and the track is easier to drag on a phone. The map zoom buttons no longer cover it, or the open data panel.',
+    ],
+  },
+  {
     version: '2026.12.04-a',
     date: '2026-12-04',
     changes: [
@@ -1194,6 +1207,158 @@ function kpAtTime(rows, dateMs) {
   return best ? best.kp : null;
 }
 
+// --- The hour being viewed ---
+// Everything that names the time-bar hour reads this one description, so the
+// status strip, banner, time bar, radar and briefings can never disagree about
+// which time they show. times: hourly ISO/ms list; idx: 0 = NOW.
+// Returns { forecast, idx, ms, offset ('NOW' | '+5h'), clock ('Thu 1:00 PM'),
+// zoned (with the zone), hour ('1 PM'), past (that hour is already over: the
+// forecast on screen is old) }.
+function viewedTimeInfo(times, idx, opts) {
+  const o = opts || {};
+  const i = Math.round(Number(idx) || 0);
+  if (i <= 0) return { forecast: false, idx: 0, ms: null, offset: 'NOW', clock: '', zoned: '', hour: '', past: false };
+  const ms = times && times[i] != null ? new Date(times[i]).getTime() : NaN;
+  const ok = Number.isFinite(ms);
+  const fmt = f => {
+    if (!ok) return 'time unknown';
+    const base = Object.assign({ hour12: true }, f);
+    try { return new Date(ms).toLocaleString('en-US', Object.assign({ timeZone: o.tz }, base)).replace(/,/g, ''); }
+    catch (_) { return new Date(ms).toLocaleString('en-US', base).replace(/,/g, ''); }
+  };
+  return {
+    forecast: true, idx: i, ms: ok ? ms : null, offset: `+${i}h`,
+    clock: fmt({ weekday: 'short', hour: 'numeric', minute: '2-digit' }),
+    zoned: fmt({ weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }),
+    hour: fmt({ hour: 'numeric' }),
+    past: ok && ms + 3600 * 1000 <= (o.nowMs == null ? Date.now() : o.nowMs),
+  };
+}
+
+// The hourly air-quality forecast entry covering `ms`, or null when the
+// forecast does not reach it. hourly: Open-Meteo arrays, time in unix seconds.
+function aqiEntryAt(hourly, ms) {
+  if (!hourly || !Array.isArray(hourly.time) || !Number.isFinite(ms)) return null;
+  let best = -1, bestD = Infinity;
+  hourly.time.forEach((t, i) => {
+    const tMs = typeof t === 'number' ? t * 1000 : NaN;
+    const d = Math.abs(tMs - ms);
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  if (best < 0 || bestD > 45 * 60 * 1000) return null;
+  const at = k => { const v = Array.isArray(hourly[k]) ? hourly[k][best] : null; return v == null || !Number.isFinite(Number(v)) ? null : Number(v); };
+  return { us_aqi: at('us_aqi'), pm2_5: at('pm2_5'), pm10: at('pm10'), ozone: at('ozone') };
+}
+
+// Where a weather alert stands at `ms`: 'active', 'upcoming' (onset later) or
+// 'ended'. Only a stated event end can end it: with no `ends`, it counts.
+function alertPhaseAt(alert, ms) {
+  const onset = alert && alert.onset ? Date.parse(alert.onset) : NaN;
+  const ends = alert && alert.ends ? Date.parse(alert.ends) : NaN;
+  if (Number.isFinite(ends) && ms >= ends) return 'ended';
+  if (Number.isFinite(onset) && ms < onset) return 'upcoming';
+  return 'active';
+}
+
+// --- NOAA space weather scales (SWPC noaa-scales.json) ---
+// Keys: "0" = observed now, "-1" = the past 24 h, "1".."3" = one forecast per
+// UTC day. Values arrive as strings, null where a field does not apply.
+// R = flare radio blackout, S = solar radiation storm, G = geomagnetic storm.
+// Returns { observed: {r, s, g}, days: [{ date, rMinor, rMajor, sProb, g }] },
+// or null when the body is not usable (never "no flares").
+function parseSwpcScales(json) {
+  if (!json || typeof json !== 'object' || !json['0'] || !json['0'].R) return null;
+  const num = v => (v == null || v === '' || !Number.isFinite(Number(v))) ? null : Number(v);
+  const o = json['0'];
+  const observed = { r: num(o.R && o.R.Scale), s: num(o.S && o.S.Scale), g: num(o.G && o.G.Scale) };
+  if (observed.r == null && observed.s == null) return null;
+  const days = ['1', '2', '3'].map(k => json[k]).filter(d => d && /^\d{4}-\d{2}-\d{2}$/.test(d.DateStamp || '')).map(d => ({
+    date: d.DateStamp,
+    rMinor: num(d.R && d.R.MinorProb), rMajor: num(d.R && d.R.MajorProb),
+    sProb: num(d.S && d.S.Prob), g: num(d.G && d.G.Scale),
+  }));
+  return { observed, days };
+}
+
+// SWPC's forecast for the UTC day containing `ms`, or null.
+function swpcDayAt(scales, ms) {
+  if (!scales || !Array.isArray(scales.days) || !Number.isFinite(ms)) return null;
+  const key = new Date(ms).toISOString().slice(0, 10);
+  return scales.days.find(d => d.date === key) || null;
+}
+
+// When a flare is worth an advisory: any blackout or S2+ radiation storm in
+// progress now; for a forecast hour, SWPC's chance for that UTC day at or above
+// these. Flares act on the sunlit side of the Earth, so a night hour carries
+// no flare-forecast advisory.
+const FLARE_MINOR_PROB_PCT = 50; // R1-R2
+const FLARE_MAJOR_PROB_PCT = 10; // R3 and up
+function solarFlareAdvisories(scales, opts) {
+  const o = opts || {};
+  const out = [];
+  if (!scales) return out;
+  if (!o.forecast) {
+    const r = scales.observed.r, s = scales.observed.s;
+    if (r >= 1) out.push(`Solar flare radio blackout R${r} in progress — HF radio degraded${r >= 4 ? ', GNSS errors likely' : ', watch GNSS'}`);
+    if (s >= 2) out.push(`Solar radiation storm S${s} in progress — GNSS and satellite links may degrade`);
+    return out;
+  }
+  const d = swpcDayAt(scales, o.ms);
+  if (!d || o.sunlit === false) return out;
+  const major = d.rMajor != null && d.rMajor >= FLARE_MAJOR_PROB_PCT;
+  const minor = d.rMinor != null && d.rMinor >= FLARE_MINOR_PROB_PCT;
+  if (major || minor) {
+    out.push(`Solar flares possible (R1-R2 ${d.rMinor == null ? '?' : d.rMinor}%, R3+ ${d.rMajor == null ? '?' : d.rMajor}% that UTC day) — HF radio and GNSS may degrade`);
+  }
+  return out;
+}
+
+// --- HRRR forecast radar (NOAA model, tiles by the Iowa Environmental Mesonet) ---
+// Simulated reflectivity with precipitation type, 3 km, lower 48 only: one
+// frame every 15 minutes out to 18 hours from the model run. Each minute's
+// metadata names the run it came from; the tile URL then pins that run, so a
+// frame can never silently change to another time.
+const HRRR_META_URL = 'https://mesonet.agron.iastate.edu/data/gis/images/4326/hrrr/refp_';
+const HRRR_TILE_URL = 'https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/hrrr::REFP-F';
+const HRRR_MAX_MINUTE = 1080;
+const HRRR_STEP_MIN = 15;
+const HRRR_TILE_MAX_ZOOM = 8;
+function hrrrMetaUrl(minute) { return `${HRRR_META_URL}${String(minute).padStart(4, '0')}.json`; }
+function hrrrTileUrl(initMs, minute) {
+  const run = new Date(initMs).toISOString().slice(0, 16).replace(/[-T:]/g, '');
+  return `${HRRR_TILE_URL}${String(minute).padStart(4, '0')}-${run}/{z}/{x}/{y}.png`;
+}
+// Frame metadata → { initMs, minute, validMs }, or null when unusable.
+function parseHrrrMeta(json) {
+  if (!json) return null;
+  const initMs = Date.parse(json.model_init_utc);
+  const minute = Number(json.forecast_minute);
+  if (!Number.isFinite(initMs) || !Number.isFinite(minute)) return null;
+  return { initMs, minute, validMs: initMs + minute * 60000 };
+}
+// Forecast minute of the frame nearest `targetMs` in a run, or null when the
+// run does not reach it.
+function hrrrMinuteFor(initMs, targetMs) {
+  const m = Math.round((targetMs - initMs) / 60000 / HRRR_STEP_MIN) * HRRR_STEP_MIN;
+  return m >= 0 && m <= HRRR_MAX_MINUTE ? m : null;
+}
+// Inside the model's lower-48 domain? (Its east and west edges lean outward
+// going north.)
+function hrrrCovers(lat, lng) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < 21.5 || lat > 50) return false;
+  const lean = (Math.min(lat, 47.8) - 21.1) * 0.427;
+  return lng >= -122.7 - lean && lng <= -72.3 + lean;
+}
+// Legend stops as the tiles are drawn (light → heavy, 5 to 55 dBZ).
+const HRRR_LEGEND = {
+  rain: ['#d6efd0', '#a0d99b', '#5ab769', '#228a44', '#006c2c', '#00441b', '#ffe81a', '#ffb700', '#ffa000'],
+  snow: ['#b4dae6', '#81c0d5', '#3399bb', '#0073a2', '#004d88', '#001a66', '#8d003b', '#d81b6a', '#cd8bc2'],
+  ice: ['#ffeee6', '#fc8a6a', '#ef3b2c', '#a50f15', '#67000d'],
+};
+function hrrrLegendGradient(kind) {
+  return `linear-gradient(to right, ${(HRRR_LEGEND[kind] || HRRR_LEGEND.rain).join(', ')})`;
+}
+
 // --- Density Altitude ---
 
 // `surfacePressureHPa` is STATION pressure (Open-Meteo `surface_pressure`),
@@ -1239,6 +1404,20 @@ function assessPropIcing(tempF, dewF) {
   return { risk: 'None', level: 'green', severity: 'none', reason: null };
 }
 
+// Precipitation type named by a WMO weather code ("snow", "freezing rain", …),
+// or '' when the code is not precipitation.
+function precipKindText(code) {
+  const c = Number(code);
+  if (code == null || !Number.isFinite(c)) return '';
+  if (c === 56 || c === 57) return 'freezing drizzle';
+  if (c >= 51 && c <= 55) return 'drizzle';
+  if (c === 66 || c === 67) return 'freezing rain';
+  if ((c >= 61 && c <= 65) || (c >= 80 && c <= 82)) return 'rain';
+  if ((c >= 71 && c <= 77) || c === 85 || c === 86) return 'snow';
+  if (c >= 95 && c <= 99) return 'thunderstorm';
+  return '';
+}
+
 // --- Risk Assessment ---
 
 function assessRisk(wx, wind, elev, maxWindTol, thresholds) {
@@ -1275,7 +1454,9 @@ function assessRisk(wx, wind, elev, maxWindTol, thresholds) {
     issues.push(`Wind ${hasWind ? maxWind : '?'}/${hasGust ? maxGust : '?'}g exceeds limits`);
   }
   if (hasVis && vis < t.visNoGo) { issues.push(`Visibility ${vis.toFixed(1)} mi`); }
-  if (precip > t.precipNoGo) { issues.push(`Precip ${precip}%`); }
+  const precipKind = precipKindText(wx.weather_code);
+  const precipTxt = `Precip ${precip}%${precipKind ? ` (${precipKind})` : ''}`;
+  if (precip > t.precipNoGo) { issues.push(precipTxt); }
   if (weatherCode >= t.weatherCodeNoGo) { issues.push('Thunderstorm activity'); }
   if (hasTemp && t.tempColdNoGo != null && temp < t.tempColdNoGo) { issues.push(`Temp ${Math.round(temp)}°F below aircraft limit`); }
   if (hasTemp && t.tempHotNoGo != null && temp > t.tempHotNoGo) { issues.push(`Temp ${Math.round(temp)}°F above aircraft limit`); }
@@ -1299,7 +1480,12 @@ function assessRisk(wx, wind, elev, maxWindTol, thresholds) {
     cautions.push(`Elevation missing, assuming ${ASSUMED_ELEV_FT.toLocaleString('en-US')} ft (worst case) for flight-time estimates — verify launch is below the aircraft service ceiling`
       + (t.serviceCeiling != null ? ` (${t.serviceCeiling.toLocaleString('en-US')} ft)` : ''));
   }
-  if (precip > t.precipCaution && precip <= t.precipNoGo) { cautions.push(`Precip ${precip}%`); }
+  if (precip > t.precipCaution && precip <= t.precipNoGo) { cautions.push(precipTxt); }
+  // A forecast hour with no precipitation value was not forecast dry.
+  if (wx._isNow === false && num(wx.precipitation_probability) == null) {
+    unavailable.push('precipitation');
+    cautions.push('Precipitation forecast unavailable for this hour');
+  }
   if (hasTemp && temp < t.tempCaution && !(t.tempColdNoGo != null && temp < t.tempColdNoGo)) { cautions.push('Cold — battery impact'); }
   if (hasTemp && t.tempHotCaution != null && temp > t.tempHotCaution && !(t.tempHotNoGo != null && temp > t.tempHotNoGo)) { cautions.push('Heat — battery/motor stress'); }
   if (hasElev && centerElev > t.elevCaution) { cautions.push('High elevation'); }
@@ -1487,6 +1673,36 @@ function dataSourceRowState(inp) {
   })();
   if (o.active && !(o.poll && base.state !== 'waiting')) return { state: 'updating', at: null };
   return base;
+}
+
+// One line for the status strip: how many sources are still to answer, then
+// how the check came out. rows: dataSourceRows(). opts.loading: the area's
+// first pass is still running, so a source that has not started yet is still to
+// come; after it, such a source was simply not checked and is reported as that.
+// Returns { total, left, ok, cached, error, waiting, text, tone } with tone
+// 'loading' | 'ok' | 'warn' | 'error'.
+function dataSourceSummary(rows, opts) {
+  const loading = !!(opts && opts.loading);
+  const c = { ok: 0, cached: 0, error: 0, updating: 0, waiting: 0 };
+  let total = 0;
+  (rows || []).forEach(r => { if (r && r.state in c) { c[r.state]++; total++; } });
+  const left = c.updating + (loading ? c.waiting : 0);
+  let text, tone;
+  if (left) {
+    tone = 'loading';
+    text = c.error ? `${left} OF ${total} LEFT \u00B7 ${c.error} FAILED` : `${left} OF ${total} SOURCES LEFT`;
+  } else if (!total) {
+    tone = 'loading'; text = loading ? 'CHECKING SOURCES' : '';
+  } else if (c.error) {
+    tone = 'error'; text = `\u26A0 ${c.error} OF ${total} SOURCES FAILED`;
+  } else if (c.waiting) {
+    tone = 'warn'; text = `\u26A0 ${c.waiting} OF ${total} NOT CHECKED`;
+  } else if (c.cached) {
+    tone = 'warn'; text = `\u2713 ${total} SOURCES \u00B7 ${c.cached} CACHED`;
+  } else {
+    tone = 'ok'; text = `\u2713 ALL ${total} SOURCES LOADED`;
+  }
+  return { total, left, ok: c.ok, cached: c.cached, error: c.error, waiting: c.waiting, text, tone };
 }
 
 // The advisory lines the DATA SOURCES list contributes to the banner — always
@@ -7734,7 +7950,10 @@ if (typeof module !== 'undefined' && module.exports) {
     ascentFromElevations, hikeTimeMin, chooseHikePlan,
     formatDurationMin, formatMilesKm, summarizeResponseDest, responseBreakdownText, responseRouteKey,
     assessmentDisplay, assessmentLabelForLog, limitsProfileInfo,
-    HTTP_STATUS_MEANINGS, httpStatusMeaning, describeSourceError, dataSourceRowState, dataSourceAdvisories,
+    HTTP_STATUS_MEANINGS, httpStatusMeaning, describeSourceError, dataSourceRowState, dataSourceAdvisories, dataSourceSummary,
+    viewedTimeInfo, aqiEntryAt, alertPhaseAt, precipKindText,
+    parseSwpcScales, swpcDayAt, solarFlareAdvisories, FLARE_MINOR_PROB_PCT, FLARE_MAJOR_PROB_PCT,
+    HRRR_MAX_MINUTE, HRRR_TILE_MAX_ZOOM, hrrrMetaUrl, hrrrTileUrl, parseHrrrMeta, hrrrMinuteFor, hrrrCovers, hrrrLegendGradient,
     WIRE_CATEGORIES, CHANGELOG_ENTRIES, CHANGELOG_URL, lerp, lerpBearing, degToCompass, haversine, wmoCodeToText,
     parseSectionalEdition, currentSectionalCycle,
     RV_UB_RAIN, RV_UB_SNOW, RADAR_PALETTES, RADAR_PALETTE_DEFAULT, rainViewerTileUrl, normalizeRadarPalette,

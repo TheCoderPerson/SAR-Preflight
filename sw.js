@@ -199,7 +199,10 @@ function routeStrategy(url) {
   // Radar tiles — network-only (time-sensitive). NWS radar (NOAA GeoServer):
   // its GetCapabilities URL never changes, so the cache-first default would
   // pin the first time list (and with it, frozen radar) forever.
+  // The HRRR forecast radar's frame details are at one URL per forecast minute,
+  // so a cached copy would name an old model run as the current one.
   if (url.includes('tilecache.rainviewer.com') ||
+      url.includes('mesonet.agron.iastate.edu') ||
       url.includes('opengeo.ncep.noaa.gov'))    return 'network-only';
 
   // Place/address search — network-only. This layer does its OWN IndexedDB

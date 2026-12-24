@@ -39,6 +39,9 @@
   --panel-width: 480px;
   --header-height: 48px;
   --footer-height: 22px;
+  /* Colour of anything showing a FORECAST hour instead of the present. */
+  --forecast: #7db4ff;
+  --forecast-solid: #2563eb;
 }
 /* Full light theme (mode "light"). Mode "light-map" keeps this dark palette and
    only swaps the basemap, so it does NOT match this selector. */
@@ -58,6 +61,7 @@
   --accent-red: #dc2626;
   --accent-cyan: #0e7490;
   --accent-purple: #7c3aed;
+  --forecast: #1d4ed8;
 }
 /* The glassy map overlays use a hardcoded dark wash; flip them in full light. */
 [data-theme="light"] .map-info,
@@ -147,7 +151,9 @@ body {
   background: var(--bg-primary);
   color: var(--text-primary);
   height: 100vh;
+  height: 100dvh; /* phones: 100vh runs under the browser's own bars */
   overflow: hidden;
+  --strip-height: 0px; /* status strip, when shown (see .status-strip) */
 }
 
 /* Header */
@@ -197,7 +203,56 @@ body {
 }
 
 /* Main Layout */
-.main { display: flex; height: calc(100vh - var(--header-height) - var(--footer-height)); }
+.main {
+  display: flex;
+  height: calc(100vh - var(--header-height) - var(--strip-height) - var(--footer-height));
+  height: calc(100dvh - var(--header-height) - var(--strip-height) - var(--footer-height));
+}
+
+/* Status strip: overall mission status, the time it is for, and how many data
+   sources are still loading. Under the header whenever an area is drawn and
+   the data panel is not already showing it: always on phones, and on wide
+   screens while the panel is closed. Tap = open / close the panel. */
+.status-strip {
+  display: none; width: 100%; height: var(--strip-height); position: relative; z-index: 950;
+  align-items: stretch; gap: 8px; padding: 0 0 0 10px; text-align: left; cursor: pointer;
+  background: var(--bg-secondary); color: var(--text-primary);
+  border: none; border-bottom: 1px solid var(--border); border-left: 5px solid var(--text-muted);
+  font-family: var(--font-mono); font-size: 11px; overflow: hidden;
+}
+.status-strip.go { border-left-color: var(--accent-green); }
+.status-strip.caution { border-left-color: var(--accent-amber); }
+.status-strip.nogo { border-left-color: var(--accent-red); }
+.ss-main { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 3px; }
+.ss-row { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+.ss-badge {
+  flex-shrink: 0; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-size: 11px;
+  letter-spacing: 0.5px; background: var(--text-muted); color: #fff;
+}
+.status-strip.go .ss-badge { background: #22c55e; color: #04240f; }
+.status-strip.caution .ss-badge { background: #f59e0b; color: #2b1a00; }
+.status-strip.nogo .ss-badge { background: #dc2626; color: #fff; }
+.ss-sources { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 10px; font-weight: 600; color: var(--text-secondary); }
+.ss-sources.loading { color: var(--accent-cyan); }
+.ss-sources.ok { color: var(--accent-green); }
+.ss-sources.warn { color: var(--accent-amber); }
+.ss-sources.error { color: var(--accent-red); }
+.ss-time { flex-shrink: 0; font-size: 10px; font-weight: 700; color: var(--text-secondary); }
+.ss-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 10px; color: var(--text-secondary); }
+.status-strip.forecast { background: repeating-linear-gradient(135deg, rgba(37,99,235,0.20) 0 10px, rgba(37,99,235,0.10) 10px 20px), var(--bg-secondary); }
+.status-strip.forecast .ss-time { background: var(--forecast-solid); color: #fff; padding: 1px 6px; border-radius: 3px; }
+.ss-open {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: center; min-width: 52px; padding: 0 6px;
+  border-left: 1px solid var(--border); font-size: 10px; font-weight: 600; color: var(--accent-cyan);
+}
+/* Share of the sources that have answered, along the bottom edge. */
+.ss-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; pointer-events: none; }
+.ss-progress > i { display: block; height: 100%; width: 0; background: var(--accent-cyan); transition: width 0.25s ease; }
+.ss-progress.done { display: none; }
+@media (min-width: 901px) {
+  body.has-area.panel-closed { --strip-height: 44px; }
+  body.has-area.panel-closed .status-strip { display: flex; }
+}
 .map-container { flex: 1; position: relative; }
 #map { width: 100%; height: 100%; }
 
@@ -273,6 +328,7 @@ body {
   background: var(--accent-cyan); border-radius: 2px;
   transform: translateX(-1px); pointer-events: none;
 }
+.timebar-track { touch-action: none; } /* a drag scrubs; it never scrolls the page */
 .timebar-labels {
   display: flex; justify-content: space-between; width: 100%;
   font-family: var(--font-mono); font-size: 7px; color: var(--text-muted);
@@ -287,6 +343,21 @@ body {
 }
 .tb-wind { color: var(--accent-blue); }
 .tb-sun { color: var(--accent-amber); }
+.tb-wind, .tb-sun { flex: 1 1 0; min-width: 0; white-space: nowrap; }
+.tb-sun { text-align: right; }
+.tb-btn {
+  flex-shrink: 0; min-width: 28px; height: 26px; padding: 0 6px; border-radius: 4px; cursor: pointer;
+  background: var(--bg-tertiary); border: 1px solid var(--border); color: var(--text-primary);
+  font-family: var(--font-mono); font-size: 12px; line-height: 1;
+}
+.tb-btn:hover { border-color: var(--accent-blue); }
+.tb-btn:disabled { opacity: 0.35; cursor: default; }
+.tb-now { display: none; font-size: 10px; font-weight: 700; background: var(--forecast-solid); border-color: var(--forecast-solid); color: #fff; white-space: nowrap; }
+/* A future hour is selected: the whole bar says so. */
+.timebar.forecast { border: 2px solid var(--forecast-solid); }
+.timebar.forecast .timebar-readout { background: var(--forecast-solid); color: #fff; font-weight: 700; padding: 1px 8px; border-radius: 3px; white-space: nowrap; }
+.timebar.forecast .timebar-fill, .timebar.forecast .timebar-thumb { background: var(--forecast); }
+.timebar.forecast .tb-now { display: inline-block; }
 
 /* Radar Controls */
 .radar-controls {
@@ -305,6 +376,8 @@ body {
 .radar-legend .rl-lbl + .rl-bar + .rl-lbl { margin-left: 6px; }
 .radar-src { font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.5px; color: var(--accent-cyan); margin-left: 4px; }
 .radar-src.fallback { color: var(--accent-amber); }
+.radar-controls.forecast { border: 2px solid var(--forecast-solid); max-width: 300px; }
+.radar-controls.forecast #radarTime { background: var(--forecast-solid); color: #fff !important; font-weight: 700; padding: 2px 6px; border-radius: 3px; }
 
 /* Canopy edit mode — bottom-center toolbar over the map */
 .canopy-edit-bar {
@@ -368,8 +441,8 @@ body {
   background: rgba(10,14,20,0.92); border: 1px solid var(--border); border-radius: 6px;
   padding: 8px; backdrop-filter: blur(8px); width: 200px;
   display: flex; flex-direction: column;
-  max-height: calc(100vh - 120px);
-  max-height: calc(100dvh - 120px);
+  max-height: calc(100vh - 120px - var(--strip-height));
+  max-height: calc(100dvh - 120px - var(--strip-height));
 }
 .layer-control h4 {
   font-family: var(--font-mono); font-size: 10px; font-weight: 600; color: var(--text-muted);
@@ -382,8 +455,8 @@ body {
 .layer-control > h4 { position: sticky; top: 0; background: inherit; z-index: 1; }
 #layerList {
   overflow-y: auto; -webkit-overflow-scrolling: touch;
-  max-height: calc(100vh - 160px);
-  max-height: calc(100dvh - 160px);
+  max-height: calc(100vh - 160px - var(--strip-height));
+  max-height: calc(100dvh - 160px - var(--strip-height));
 }
 .layer-control.collapsed h4 { margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
 .layer-control.collapsed h4::after { content: '▸'; }
@@ -408,10 +481,17 @@ body {
 /* Side Panel */
 .side-panel {
   width: var(--panel-width); background: var(--bg-secondary); border-left: 1px solid var(--border);
-  display: flex; flex-direction: column; transition: transform 0.3s ease, width 0.3s ease; overflow: hidden;
+  display: flex; flex-direction: column; transition: transform 0.3s ease, width 0.3s ease;
+  /* The panel itself scrolls when what sits above the tabs (advisories, data
+     sources) leaves too little room. Never overflow:hidden here: a long list
+     then squeezed the tabs to nothing with no way to reach them. */
+  overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--border) transparent;
   flex-shrink: 0;
 }
-.side-panel.collapsed { transform: translateX(100%); width: 0; border: none; }
+.side-panel > * { flex-shrink: 0; }
+.side-panel select, .side-panel input, .side-panel textarea { max-width: 100%; }
+.side-panel.collapsed { transform: translateX(100%); width: 0; border: none; overflow: hidden; }
 
 /* ========= TAB NAVIGATION — FIXED ========= */
 .tab-nav-wrapper {
@@ -441,8 +521,8 @@ body {
 .tab-btn.active { color: var(--accent-cyan); border-bottom-color: var(--accent-cyan); }
 
 /* Tab Content */
-.tab-content {
-  flex: 1; overflow-y: auto; padding: 0;
+.side-panel > .tab-content {
+  flex: 1 0 0; min-height: 55%; overflow-y: auto; padding: 0;
   scrollbar-width: thin; scrollbar-color: var(--border) transparent;
 }
 .tab-content::-webkit-scrollbar { width: 4px; }
@@ -457,6 +537,9 @@ body {
   display: flex; align-items: center; gap: 6px;
 }
 .data-section-title .indicator { width: 8px; height: 8px; border-radius: 2px; }
+/* On every section that follows the time bar; empty (hidden) at NOW. */
+.fcst-chip { background: var(--forecast-solid); color: #fff; font-size: 9px; letter-spacing: 0.5px; padding: 2px 6px; border-radius: 3px; white-space: nowrap; }
+.fcst-chip:empty { display: none; }
 .data-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; }
 .data-grid.three-col { grid-template-columns: 1fr 1fr 1fr; }
 .data-cell { background: var(--bg-tertiary); padding: 8px 10px; border-radius: 4px; }
@@ -576,8 +659,13 @@ body {
 .assess-toggle {
   flex-shrink: 0; align-self: flex-start; background: none; border: 1px solid var(--border);
   color: var(--text-secondary); border-radius: 4px; cursor: pointer;
-  font-size: 10px; line-height: 1; padding: 5px 7px; min-width: 28px; min-height: 24px;
+  font-family: var(--font-mono); font-size: 10px; line-height: 1; padding: 5px 7px; min-width: 28px; min-height: 24px;
 }
+/* Which time the status, limits and advisories are for. */
+.assess-time { margin-bottom: 4px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; color: var(--accent-green); }
+.assess-time.forecast { display: inline-block; background: var(--forecast-solid); color: #fff; font-size: 11px; padding: 3px 8px; border-radius: 3px; }
+.assessment-banner.forecast { box-shadow: inset 4px 0 0 var(--forecast-solid); }
+.assessment-banner.collapsed .assess-time:not(.forecast) { display: none; }
 .assess-toggle:hover { color: var(--text-primary); border-color: var(--text-muted); }
 /* Collapsed: badge + the first item on one line; the profile line and the
    operational-area bar are hidden to give the tabs the room (mostly mobile). */
@@ -589,10 +677,17 @@ body {
 /* "Viewing a forecast hour, not NOW" banner above the data panel. */
 .time-context-banner {
   padding: 7px 16px; border-bottom: 1px solid var(--border);
-  background: rgba(61,139,253,0.14); color: var(--text-primary);
+  background: var(--forecast-solid); color: #fff;
   font-family: var(--font-mono); font-size: 11px; line-height: 1.4;
 }
-.time-context-banner strong { color: #3d8bfd; letter-spacing: 0.5px; }
+.time-context-banner strong { color: #fff; font-size: 13px; letter-spacing: 0.5px; }
+.tcb-btns { display: flex; gap: 6px; margin-top: 6px; }
+.tcb-btns button {
+  flex: 1; min-height: 32px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.6); background: rgba(255,255,255,0.12);
+  color: #fff; font-family: var(--font-mono); font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.tcb-btns button.tcb-now { flex: 2; background: #fff; color: #1e3a8a; }
+.tcb-btns button:disabled { opacity: 0.4; cursor: default; }
 
 /* Area Info Bar */
 .area-info-bar {
@@ -837,28 +932,63 @@ select.api-input { cursor: pointer; }
   }
   .header-actions.open { display: flex; }
   .header-status { font-size: 9px; }
+  body.has-area { --strip-height: 48px; }
+  body.has-area .status-strip { display: flex; }
+  /* The strip opens and closes the panel; the button is for "no area yet". */
+  body.has-area .mobile-panel-close { display: none; }
+  body.has-area #fetchActivity { display: none !important; } /* the strip counts the sources */
   .side-panel {
-    position: absolute; right: 0; top: var(--header-height);
-    width: 100vw; height: calc(100vh - var(--header-height) - var(--footer-height)); z-index: 900;
+    position: absolute; right: 0; top: calc(var(--header-height) + var(--strip-height));
+    width: 100vw; z-index: 900;
+    height: calc(100vh - var(--header-height) - var(--strip-height) - var(--footer-height));
+    height: calc(100dvh - var(--header-height) - var(--strip-height) - var(--footer-height));
   }
+  /* Phones: ONE scroller for the whole panel. Everything in it (advisories,
+     data sources, area details, the open tab) is reached by one swipe. The tab
+     row sticks to the bottom while it is still below the screen and to the top
+     once scrolled past, so any section is always one tap away. */
+  .side-panel > .tab-content { flex: 0 0 auto; min-height: 100%; overflow: visible; padding-bottom: 24px; }
+  .side-panel > .tab-nav-wrapper {
+    position: sticky; top: 0; bottom: 0; z-index: 6; background: var(--bg-secondary);
+    border-top: 1px solid var(--border); box-shadow: 0 0 10px rgba(0,0,0,0.45);
+  }
+  .tab-btn { padding: 13px 14px; }
+  .tab-scroll-btn { width: 36px; }
+  /* Badge and collapse button on their own row, the list full width below. */
+  .assessment-banner { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
+  .assess-toggle { order: 1; margin-left: auto; align-self: center; min-width: 84px; min-height: 40px; font-size: 11px; color: var(--text-primary); }
+  .assess-body { order: 2; flex: 1 0 100%; }
   .app-footer .footer-verify { display: none; }
   .side-panel .tab-bar { overflow-x: auto; flex-wrap: nowrap; }
   .side-panel .tab-btn { flex-shrink: 0; }
   .mobile-panel-close { display: block; }
+  .mobile-panel-close { min-height: 44px; }
   .map-info {
-    top: auto; bottom: 64px; left: 12px; right: auto; transform: none;
+    top: auto; bottom: 88px; left: 12px; right: auto; transform: none;
     font-size: 9px; padding: 4px 8px;
     max-width: calc(100% - 24px); white-space: nowrap;
   }
-  .radar-controls { bottom: 90px; }
+  .radar-controls { bottom: 116px; transform: scale(0.9); }
   .timebar { bottom: 4px; padding: 4px 8px; }
-  .layer-control { width: 170px; max-height: calc(100vh - 96px); max-height: calc(100dvh - 96px); }
-  #layerList { max-height: calc(100vh - 200px); max-height: calc(100dvh - 200px); }
+  .leaflet-top, .leaflet-bottom { z-index: 800; } /* Leaflet's 1000 drew the zoom buttons over the open data panel */
+  .leaflet-bottom.leaflet-right { bottom: 88px; } /* zoom buttons clear of the time bar */
+  .timebar-track { height: 34px; } /* finger-sized */
+  .timebar-bg, .timebar-fill { top: 15px; height: 4px; }
+  .timebar-thumb { top: 8px; width: 5px; height: 18px; transform: translateX(-2px); }
+  .tb-btn { min-width: 34px; height: 34px; }
+  .timebar-labels { font-size: 9px; }
+  .layer-control { width: 170px; max-height: calc(100vh - 96px - var(--strip-height)); max-height: calc(100dvh - 96px - var(--strip-height)); }
+  #layerList { max-height: calc(100vh - 200px - var(--strip-height)); max-height: calc(100dvh - 200px - var(--strip-height)); }
   .layer-control.collapsed h4 { margin-bottom: 0; }
   :root { --panel-width: 100vw; }
 }
 @media (max-width: 560px) {
   .header-logo { display: none; }
+}
+/* Smallest phones: the source count must not be cut off beside a long badge. */
+@media (max-width: 380px) {
+  .status-strip .ss-sources { font-size: 9.5px; letter-spacing: 0; }
+  .status-strip .ss-badge { font-size: 11px; padding-left: 6px; padding-right: 6px; letter-spacing: 0; }
 }
 </style>
 </head>
@@ -889,6 +1019,22 @@ select.api-input { cursor: pointer; }
     <span id="refreshCountdown" style="color:var(--accent-cyan);font-size:10px;display:none;"></span>
   </div>
 </div>
+
+<!-- Overall status + data-source countdown; filled by updateStatusStrip() -->
+<button type="button" class="status-strip" id="statusStrip" onclick="togglePanel()" aria-controls="sidePanel" title="Open or close the data panel">
+  <span class="ss-main">
+    <span class="ss-row">
+      <span class="ss-badge" id="ssBadge">LOADING</span>
+      <span class="ss-sources" id="ssSources"></span>
+    </span>
+    <span class="ss-row">
+      <span class="ss-time" id="ssTime">NOW</span>
+      <span class="ss-text" id="ssText"></span>
+    </span>
+  </span>
+  <span class="ss-open" id="ssOpen">DETAILS</span>
+  <span class="ss-progress" id="ssProgress"><i></i></span>
+</button>
 
 <div class="main">
   <div class="map-container">
@@ -1005,6 +1151,7 @@ select.api-input { cursor: pointer; }
       <span class="radar-legend" id="radarLegend" title="Light → heavy. The rain/snow split is an estimate (NWS: MRMS precipitation type; RainViewer: its own) and can be off near the snow line; sleet and freezing rain are not shown separately. Source and colors: Config → Weather radar.">
         <span class="rl-lbl" data-label="rain">RAIN</span><span class="rl-bar" data-kind="rain"></span>
         <span class="rl-lbl" data-label="snow">SNOW</span><span class="rl-bar" data-kind="snow"></span>
+        <span class="rl-lbl" data-label="ice" style="display:none;">ICE</span><span class="rl-bar" data-kind="ice" style="display:none;"></span>
       </span>
     </div>
     <div class="timebar" id="timeBar">
@@ -1014,11 +1161,14 @@ select.api-input { cursor: pointer; }
         <span class="tb-sun" id="tbSun">--</span>
       </div>
       <div class="timebar-row">
+        <button type="button" class="tb-btn" id="tbPrev" onclick="stepTimeBar(-1)" title="One hour earlier" aria-label="One hour earlier">&#8249;</button>
         <div class="timebar-track" id="tbTrack">
           <div class="timebar-bg"></div>
           <div class="timebar-fill" id="tbFill"></div>
           <div class="timebar-thumb" id="tbThumb"></div>
         </div>
+        <button type="button" class="tb-btn" id="tbNext" onclick="stepTimeBar(1)" title="One hour later" aria-label="One hour later">&#8250;</button>
+        <button type="button" class="tb-btn tb-now" id="tbNow" onclick="timeBarToNow()" title="Return to current conditions">NOW</button>
       </div>
       <div class="timebar-labels" id="tbLabels"></div>
     </div>
@@ -1027,16 +1177,17 @@ select.api-input { cursor: pointer; }
   <!-- Side Panel -->
   <div class="side-panel" id="sidePanel">
     <button class="mobile-panel-close" onclick="togglePanel()">&#10005; Close Panel</button>
+    <div class="time-context-banner" id="panelTimeContext" style="display:none;"></div>
     <div class="assessment-banner" id="assessmentBanner" style="display:none;">
       <span class="assessment-badge go" id="assessBadge">NOMINAL</span>
       <div class="assess-body">
+        <div class="assess-time" id="assessTime">NOW &middot; CURRENT CONDITIONS</div>
         <div class="assess-demo" id="assessDemo" onclick="showDisclaimer()" title="Tap to read the full disclaimer">&#9888; Demonstration only &mdash; not for flight-safety decisions &mdash; use authorized sources</div>
         <span id="assessText">All conditions nominal</span>
         <div class="assess-profile" id="assessProfile"></div>
       </div>
-      <button type="button" class="assess-toggle" id="assessToggle" onclick="toggleAssessmentCollapsed()" aria-expanded="true" aria-controls="assessmentBanner areaInfoBar" title="Collapse advisories and area info">&#9650;</button>
+      <button type="button" class="assess-toggle" id="assessToggle" onclick="toggleAssessmentCollapsed()" aria-expanded="true" aria-controls="assessmentBanner areaInfoBar" title="Collapse advisories and area info">&#9650; HIDE</button>
     </div>
-    <div class="time-context-banner" id="panelTimeContext" style="display:none;"></div>
     <div class="area-info-bar" id="areaInfoBar" style="display:none;">
       <div class="area-info-item">CENTER: <strong id="areaCenter">--</strong></div>
       <div class="area-info-item">AREA: <strong id="areaSize">--</strong></div>
@@ -1049,16 +1200,16 @@ select.api-input { cursor: pointer; }
     <div class="tab-nav-wrapper">
       <button class="tab-scroll-btn" id="tabScrollLeft" onclick="scrollTabs(-1)">◂</button>
       <div class="tab-nav" id="tabNav">
-        <button class="tab-btn active" data-tab="wx" onclick="switchTab('wx')">Weather</button>
-        <button class="tab-btn" data-tab="wind" onclick="switchTab('wind')">Wind</button>
-        <button class="tab-btn" data-tab="airspace" onclick="switchTab('airspace')">Airspace</button>
-        <button class="tab-btn" data-tab="traffic" onclick="switchTab('traffic')">Traffic</button>
-        <button class="tab-btn" data-tab="terrain" onclick="switchTab('terrain')">Terrain</button>
-        <button class="tab-btn" data-tab="astro" onclick="switchTab('astro')">Sun/Moon</button>
-        <button class="tab-btn" data-tab="sats" onclick="switchTab('sats')">GNSS</button>
-        <button class="tab-btn" data-tab="notams" onclick="switchTab('notams')">NOTAMs</button>
-        <button class="tab-btn" data-tab="ops" onclick="switchTab('ops')">Ops</button>
-        <button class="tab-btn" data-tab="config" onclick="switchTab('config')">Config</button>
+        <button class="tab-btn active" data-tab="wx" onclick="switchTab('wx', true)">Weather</button>
+        <button class="tab-btn" data-tab="wind" onclick="switchTab('wind', true)">Wind</button>
+        <button class="tab-btn" data-tab="airspace" onclick="switchTab('airspace', true)">Airspace</button>
+        <button class="tab-btn" data-tab="traffic" onclick="switchTab('traffic', true)">Traffic</button>
+        <button class="tab-btn" data-tab="terrain" onclick="switchTab('terrain', true)">Terrain</button>
+        <button class="tab-btn" data-tab="astro" onclick="switchTab('astro', true)">Sun/Moon</button>
+        <button class="tab-btn" data-tab="sats" onclick="switchTab('sats', true)">GNSS</button>
+        <button class="tab-btn" data-tab="notams" onclick="switchTab('notams', true)">NOTAMs</button>
+        <button class="tab-btn" data-tab="ops" onclick="switchTab('ops', true)">Ops</button>
+        <button class="tab-btn" data-tab="config" onclick="switchTab('config', true)">Config</button>
       </div>
       <button class="tab-scroll-btn" id="tabScrollRight" onclick="scrollTabs(1)">▸</button>
     </div>
@@ -1082,7 +1233,7 @@ select.api-input { cursor: pointer; }
         </div>
         <div class="data-section">
           <div class="data-section-title">
-            <div class="indicator" style="background:var(--accent-cyan)"></div>Current Conditions
+            <div class="indicator" style="background:var(--accent-cyan)"></div><span id="wxCondTitle">Current Conditions</span><span class="fcst-chip"></span>
             <span class="fetch-status" id="wxStatus"></span>
           </div>
           <div class="section-meta" id="meta_wx"></div>
@@ -1096,7 +1247,7 @@ select.api-input { cursor: pointer; }
           </div>
         </div>
         <div class="data-section">
-          <div class="data-section-title"><div class="indicator" style="background:var(--accent-green)"></div>Visibility &amp; Clouds</div>
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-green)"></div>Visibility &amp; Clouds<span class="fcst-chip"></span></div>
           <div class="section-meta" id="meta_vis"></div>
           <div class="data-grid">
             <div class="data-cell"><div class="data-label">Visibility</div><div class="data-value" id="wxVis">-- mi</div></div>
@@ -1108,7 +1259,7 @@ select.api-input { cursor: pointer; }
           </div>
         </div>
         <div class="data-section">
-          <div class="data-section-title"><div class="indicator" style="background:var(--accent-amber)"></div>Precipitation &amp; Hazards</div>
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-amber)"></div>Precipitation &amp; Hazards<span class="fcst-chip"></span></div>
           <div class="section-meta" id="meta_precip"></div>
           <div class="data-grid">
             <div class="data-cell"><div class="data-label">Precip Prob</div><div class="data-value" id="wxPrecip">--%</div></div>
@@ -1121,7 +1272,7 @@ select.api-input { cursor: pointer; }
           </div>
         </div>
         <div class="data-section">
-          <div class="data-section-title"><div class="indicator" style="background:var(--accent-purple)"></div>Air Quality</div>
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-purple)"></div>Air Quality<span class="fcst-chip"></span></div>
           <div class="section-meta" id="meta_aqi"></div>
           <div class="data-grid">
             <div class="data-cell"><div class="data-label">AQI (US)</div><div class="data-value" id="wxAQI">--</div></div>
@@ -1141,7 +1292,7 @@ select.api-input { cursor: pointer; }
       <div id="tab-wind" class="tab-panel" style="display:none;">
         <div class="data-section">
           <div class="data-section-title">
-            <div class="indicator" style="background:var(--accent-cyan)"></div>Wind Profile by Altitude
+            <div class="indicator" style="background:var(--accent-cyan)"></div>Wind Profile by Altitude<span class="fcst-chip"></span>
             <span class="fetch-status" id="windStatus"></span>
           </div>
           <div class="section-meta" id="meta_wind"></div>
@@ -1156,7 +1307,7 @@ select.api-input { cursor: pointer; }
           </table>
         </div>
         <div class="data-section">
-          <div class="data-section-title"><div class="indicator" style="background:var(--accent-amber)"></div>Wind Assessment</div>
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-amber)"></div>Wind Assessment<span class="fcst-chip"></span></div>
           <div class="data-grid">
             <div class="data-cell"><div class="data-label">Max Sustained</div><div class="data-value" id="windMax">--</div></div>
             <div class="data-cell"><div class="data-label">Max Gust</div><div class="data-value" id="windGustMax">--</div></div>
@@ -1413,7 +1564,7 @@ select.api-input { cursor: pointer; }
       <!-- GNSS Tab -->
       <div id="tab-sats" class="tab-panel" style="display:none;">
         <div class="data-section">
-          <div class="data-section-title"><div class="indicator" style="background:var(--accent-green)"></div>GNSS Satellite Availability</div>
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-green)"></div>GNSS Satellite Availability<span class="fcst-chip"></span></div>
           <table class="wind-table"><thead><tr><th>Altitude</th><th>Expected Sats</th><th>PDOP</th><th>Quality</th></tr></thead>
             <tbody id="satTableBody">
               <tr><td>Below 100 ft</td><td>--</td><td>--</td><td>--</td></tr>
@@ -1424,13 +1575,22 @@ select.api-input { cursor: pointer; }
           </table>
         </div>
         <div class="data-section">
-          <div class="data-section-title"><div class="indicator" style="background:var(--accent-amber)"></div>Space Weather</div>
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-amber)"></div>Space Weather<span class="fcst-chip"></span></div>
           <div class="section-meta" id="meta_spacewx"></div>
           <div class="data-grid">
             <div class="data-cell"><div class="data-label">Kp Index</div><div class="data-value" id="satKp">--</div></div>
             <div class="data-cell"><div class="data-label">GPS Accuracy</div><div class="data-value sm" id="satAccuracy">--</div></div>
             <div class="data-cell full"><div class="data-label">GNSS Assessment</div><div class="data-value sm" id="satAssessment">--</div></div>
           </div>
+        </div>
+        <div class="data-section">
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-amber)"></div>Solar Flares<span class="fcst-chip"></span></div>
+          <div class="section-meta" id="meta_solarflares"></div>
+          <div class="data-grid">
+            <div class="data-cell full"><div class="data-label">Flare Radio Blackouts (R scale)</div><div class="data-value sm" id="satFlare">--</div></div>
+            <div class="data-cell full"><div class="data-label">Solar Radiation Storms (S scale)</div><div class="data-value sm" id="satRadStorm">--</div></div>
+          </div>
+          <div style="font-size:10px;color:var(--text-muted);margin-top:6px;line-height:1.4;">NOAA Space Weather Prediction Center. Forecasts are per UTC day, not per hour. Flare effects reach the sunlit side of the Earth: HF radio first, GNSS positioning in severe events (R4 and up).</div>
         </div>
         <div class="data-section">
           <div class="data-section-title"><div class="indicator" style="background:var(--accent-red)"></div>Terrain Masking</div>
@@ -1553,7 +1713,7 @@ select.api-input { cursor: pointer; }
           </div>
         </div>
         <div class="data-section">
-          <div class="data-section-title"><div class="indicator" style="background:var(--accent-cyan)"></div>Battery Performance Estimate</div>
+          <div class="data-section-title"><div class="indicator" style="background:var(--accent-cyan)"></div>Battery Performance Estimate<span class="fcst-chip"></span></div>
           <div class="data-grid">
             <div class="data-cell"><div class="data-label">Temp Factor</div><div class="data-value" id="opsTempFactor">--</div></div>
             <div class="data-cell"><div class="data-label">Alt Factor</div><div class="data-value" id="opsAltFactor">--</div></div>
@@ -1622,7 +1782,7 @@ select.api-input { cursor: pointer; }
         <div class="data-section">
           <div class="data-section-title"><div class="indicator" style="background:var(--accent-cyan)"></div>Data Sources</div>
           <p style="font-size:11px;color:var(--text-muted);margin-bottom:8px;line-height:1.5;">
-            <strong style="color:var(--accent-green);">FREE — No key needed:</strong> Open-Meteo (weather, wind, AQI), USGS 3DEP elevation, Sunrise-Sunset.org
+            <strong style="color:var(--accent-green);">FREE — No key needed:</strong> Open-Meteo (weather, wind, AQI), USGS 3DEP elevation, Sunrise-Sunset.org, NOAA SWPC (Kp, solar flares), NOAA HRRR forecast radar via the Iowa Environmental Mesonet
           </p>
           <div class="api-config">
             <div class="data-label">Auto-Refresh Interval</div>
@@ -1651,7 +1811,7 @@ select.api-input { cursor: pointer; }
               <option value="auto" selected>Auto: NWS (NOAA MRMS) in the US, RainViewer elsewhere or if NWS is down (default)</option>
               <option value="rainviewer">RainViewer only</option>
             </select>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;"><b>NWS</b> radar is NOAA's Multi-Radar/Multi-Sensor (MRMS) mosaic, the data behind radar.weather.gov: a new image about every 2 minutes and NOAA's own precipitation type (rain, snow, hail). It covers the lower 48, Alaska, Hawaii, Puerto Rico/Caribbean and Guam, chosen by the operational area (or the map center). Outside those, or whenever NWS fails, the app uses <b>RainViewer</b> (worldwide, 10-minute frames) and the radar panel's source tag turns amber. The radar checks for a newer image every 5 minutes while you are viewing the latest frame.</div>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:4px;line-height:1.4;"><b>NWS</b> radar is NOAA's Multi-Radar/Multi-Sensor (MRMS) mosaic, the data behind radar.weather.gov: a new image about every 2 minutes and NOAA's own precipitation type (rain, snow, hail). It covers the lower 48, Alaska, Hawaii, Puerto Rico/Caribbean and Guam, chosen by the operational area (or the map center). Outside those, or whenever NWS fails, the app uses <b>RainViewer</b> (worldwide, 10-minute frames) and the radar panel's source tag turns amber. The radar checks for a newer image every 5 minutes while you are viewing the latest frame. <br><b>Forecast radar:</b> move the time bar to a later hour and the map shows that hour from NOAA's HRRR model (3 km, lower 48 states, up to about 16 hours ahead; tiles by the Iowa Environmental Mesonet). It is a model forecast in its own colors, not an observation: storms can form elsewhere, earlier or later.</div>
           </div>
           <div class="api-config">
             <div class="data-label">Weather radar colors</div>

@@ -83,7 +83,7 @@ beforeEach(() => {
   S.nwsAlerts = []; S.nwsAlertsUnverified = false; S.nwsAlertsSource = null; S.nwsAlertsAt = null;
   S.tfrs = []; S.importedNotams = []; S.activeFires = []; S.adsbAircraft = [];
   S.faaAirspace = { classAirspace: fc([]), sua: fc([]), tfrs: fc([]), laanc: fc([]), nsRestrictions: fc([]), prohibited: fc([]) };
-  S.kp = null; S.aqi = null; S.metar = null; S.metarUnverified = false; S.fireDanger = null; S.autoCheck = null;
+  S.kp = null; S.aqi = null; S.metar = null; S.metarUnverified = false; S.fireDanger = null; S.fireDataUnverified = false; S.autoCheck = null;
   S.landStatus = null; S.cellStatus = null; S.hmsSmoke = null; S.avalanche = null; S.publicLands = null;
   S.timeIdx = 0; S.lzs = [];
   S.areaType = 'RECTANGLE';

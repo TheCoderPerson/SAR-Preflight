@@ -11,6 +11,7 @@ const ENDPOINT_TTL = {
   weather:    30 * 60 * 1000,       // 30 min
   aqi:        30 * 60 * 1000,       // 30 min
   kp:         60 * 60 * 1000,       // 1 hr
+  swpc_scales: 60 * 60 * 1000,      // 1 hr — NOAA solar-flare levels and daily chances
   elevation:  7 * 24 * 60 * 60000,  // 7 days
   sunrise:    24 * 60 * 60 * 1000,  // 24 hr
   overpass:   7 * 24 * 60 * 60000,  // 7 days
