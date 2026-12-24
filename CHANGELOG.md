@@ -4,6 +4,19 @@ All notable changes to UAS Preflight Demo, newest first.
 
 > Generated from `CHANGELOG_ENTRIES` in `sar-preflight-core.js` by `build.js` — edit there, not here.
 
+## v2026.12.24-b — 2026-12-24
+
+- Status strip: with an area drawn, the overall mission status (red / amber / green), the first limits and advisories, and a countdown of the data sources still loading stay on screen when the data panel is closed. The countdown ends in "all sources loaded", or says how many failed or came from saved data. Tap the strip to open or close the panel. On phones it is always shown; on wide screens it appears while the panel is closed.
+- The assessment now follows the time bar. At a later hour the status, the limits and the advisories are judged for that hour: wind, precipitation (with its type), visibility, icing, Kp index and air quality from their forecasts, and NWS alerts, TFRs and NOTAMs by their published times. Fire, smoke, avalanche and any reading held only for the present are marked "(as of now)". Live aircraft are left out, and an observed low ceiling is listed as "Observed now" with a reminder to check the TAF, because cloud ceiling is not forecast here.
+- A forecast hour cannot be mistaken for now: the strip, time bar, assessment, radar and every forecast section show a blue FORECAST label with the offset and the clock time, and a BACK TO NOW button is always in reach. Briefings, PDF, print and the mission log state the hour too.
+- Forecast radar: move the time bar ahead and the map shows that hour from NOAA's HRRR model in place of the current radar (lower 48 states, up to about 16 hours ahead). It is a model forecast, not an observation. Past the end of the model run, or outside its area, no radar is shown and the panel says why.
+- Phone data panel: everything now scrolls as one page, so a long limits list can no longer hide its own collapse button or block the sections below it. The tab row stays on screen, and the collapse button is larger and sits beside the status.
+- Time bar: step buttons move one hour at a time, and the track is easier to drag on a phone. The map zoom buttons no longer cover it, or the open data panel.
+
+## v2026.12.04-a — 2026-12-04
+
+- Viewshed max altitude setting (Terrain tab): each computed observer viewshed now lists the drone controller max-altitude setting (relative to takeoff) needed to maintain that point's Drone AGL height over the highest visible bare-earth terrain in the viewshed — computed as ceil((highest visible terrain − takeoff elevation) + Drone AGL), with both VLOS and cumulative VLOS+BVLOS values when BVLOS is enabled. Shown compactly in the observer list (with takeoff/peak breakdown on hover) and in full across the viewshed summary line, observer map popup, briefings (Copy / PDF / Email), and KML/GeoJSON exports, along with a reminder that the legal ceiling remains AGL above local terrain.
+
 ## v2026.12.03-a — 2026-12-03
 
 - Viewshed BVLOS mode (Terrain tab): check the new BVLOS option to enter a BVLOS max distance (ft). Placing an observer shows both the green VLOS ring and an orange BVLOS ring, and computes line-of-sight out to the BVLOS distance using the same Drone AGL height — rendering VLOS in green and the BVLOS portion beyond VLOS in orange across 2D, 3D, GeoTIFF/KMZ, and split KML/GeoJSON polygon exports.

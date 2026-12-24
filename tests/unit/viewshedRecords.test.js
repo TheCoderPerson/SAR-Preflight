@@ -15,6 +15,11 @@ describe('makeViewshedRecord', () => {
     expect(r.mask).toBeNull();
     expect(r.coverage).toBeNull();
     expect(r.bvlosCoverage).toBeNull();
+    expect(r.obsElevFt).toBeNull();
+    expect(r.vlosMaxTerrainFt).toBeNull();
+    expect(r.vlosMaxAltFt).toBeNull();
+    expect(r.bvlosMaxTerrainFt).toBeNull();
+    expect(r.bvlosMaxAltFt).toBeNull();
     expect(r.visible).toBe(true); // new observers show immediately
     expect(r.buildingCount).toBeNull(); // buildings not included until a compute stamps them
   });
@@ -54,12 +59,24 @@ describe('makeViewshedRecord', () => {
   });
 
   it('keeps bvlosFt and bvlosCoverage when bvlosFt > vlosFt, and drops bvlosFt <= vlosFt to null', () => {
-    const ok = makeViewshedRecord({ id: 'b1', observer: { lat: 1, lng: 2 }, vlosFt: 2500, bvlosFt: 5000, bvlosCoverage: 0.42 });
+    const ok = makeViewshedRecord({
+      id: 'b1', observer: { lat: 1, lng: 2 }, vlosFt: 2500, bvlosFt: 5000, bvlosCoverage: 0.42,
+      obsElevFt: 0, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1700, bvlosMaxTerrainFt: 1950, bvlosMaxAltFt: 2150,
+    });
     expect(ok.bvlosFt).toBe(5000);
     expect(ok.bvlosCoverage).toBe(0.42);
-    const same = makeViewshedRecord({ id: 'b2', observer: { lat: 1, lng: 2 }, vlosFt: 2500, bvlosFt: 2500, bvlosCoverage: 0.42 });
+    expect(ok.obsElevFt).toBe(0); // sea level preserved, never null
+    expect(ok.vlosMaxAltFt).toBe(1700);
+    expect(ok.bvlosMaxAltFt).toBe(2150);
+    const same = makeViewshedRecord({
+      id: 'b2', observer: { lat: 1, lng: 2 }, vlosFt: 2500, bvlosFt: 2500, bvlosCoverage: 0.42,
+      vlosMaxAltFt: 1700, bvlosMaxTerrainFt: 1950, bvlosMaxAltFt: 2150,
+    });
     expect(same.bvlosFt).toBeNull();
     expect(same.bvlosCoverage).toBeNull();
+    expect(same.vlosMaxAltFt).toBe(1700);
+    expect(same.bvlosMaxTerrainFt).toBeNull();
+    expect(same.bvlosMaxAltFt).toBeNull();
     const smaller = makeViewshedRecord({ id: 'b3', observer: { lat: 1, lng: 2 }, vlosFt: 2500, bvlosFt: 1000 });
     expect(smaller.bvlosFt).toBeNull();
   });
@@ -116,6 +133,27 @@ describe('observerKmlDescription', () => {
     expect(desc).toContain('VLOS range: 2500 ft');
     expect(desc).toContain('BVLOS max distance: 6000 ft');
     expect(desc).toContain('80% of VLOS visible / 45% of BVLOS visible');
+  });
+
+  it('includes max altitude setting breakdown and local-AGL reminder when computed (plain text)', () => {
+    const vlosDesc = observerKmlDescription({
+      name: 'Peak', observer: { lat: 38.7, lng: -120.9 }, aglFt: 400, vlosFt: 2500,
+      grid: {}, mask: new Uint8Array(1), coverage: 0.7,
+      obsElevFt: 250, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1650,
+    });
+    expect(vlosDesc).toContain('Max alt setting: 1,650 ft above takeoff (takeoff 250 ft → peak 1,500 ft MSL + 400 ft AGL)');
+    expect(vlosDesc).toContain('legal ceiling remains AGL above local terrain');
+    expect(vlosDesc).not.toMatch(/[<>]/);
+
+    const bvlosDesc = observerKmlDescription({
+      name: 'Peak BVLOS', observer: { lat: 38.7, lng: -120.9 }, aglFt: 400, vlosFt: 2500, bvlosFt: 5000,
+      grid: {}, mask: new Uint8Array(1), coverage: 0.7, bvlosCoverage: 0.5,
+      obsElevFt: 250, vlosMaxTerrainFt: 1500, vlosMaxAltFt: 1650,
+      bvlosMaxTerrainFt: 1950, bvlosMaxAltFt: 2100,
+    });
+    expect(bvlosDesc).toContain('VLOS 1,650 ft (peak 1,500 ft MSL)');
+    expect(bvlosDesc).toContain('BVLOS 2,100 ft (peak 1,950 ft MSL)');
+    expect(bvlosDesc).not.toMatch(/[<>]/);
   });
 });
 

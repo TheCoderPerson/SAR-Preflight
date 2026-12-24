@@ -79,7 +79,7 @@ All data is fetched from free, public APIs. No API keys are required.
 | Upper winds (80m, 120m, 180m) | [Open-Meteo](https://open-meteo.com/) | ~30 min |
 | Freezing level (0 °C isotherm, icing-aloft flag) | [Open-Meteo](https://open-meteo.com/) | ~30 min |
 | Observed ceiling, visibility & flight category (VFR/MVFR/IFR/LIFR) for the Part 107 cloud-clearance gate | [NWS station observations](https://www.weather.gov/documentation/services-web-api) (`api.weather.gov`, includes the raw METAR — aviationweather.gov blocks browser CORS) | ~hourly |
-| Air quality (AQI, PM2.5, PM10, ozone) | [Open-Meteo Air Quality](https://open-meteo.com/) | ~30 min |
+| Air quality (AQI, PM2.5, PM10, ozone), now and by forecast hour | [Open-Meteo Air Quality](https://open-meteo.com/) | ~30 min |
 | Cursor elevation | [Open-Meteo Elevation](https://open-meteo.com/) | Static |
 | Terrain elevation grid | [USGS 3DEP](https://www.usgs.gov/3d-elevation-program) (fallback: [Open-Meteo elevation](https://open-meteo.com/en/docs/elevation-api)) | Static |
 | Terrain DEM — viewshed (best-available, ~3 m effective) **and** ADS-B traffic AGL (cached area raster + per-aircraft `getSamples` point sampling) | [USGS 3DEP](https://www.usgs.gov/3d-elevation-program) Elevation ImageServer (CORS-enabled) | Static |
@@ -91,6 +91,7 @@ All data is fetched from free, public APIs. No API keys are required.
 | Geomagnetic Kp index (GNSS accuracy) | [NOAA SWPC](https://www.swpc.noaa.gov/) | ~1 hr |
 | NWS severe weather alerts | [NWS Weather API](https://www.weather.gov/documentation/services-web-api) | ~15 min |
 | Weather radar animation, US (lower 48, Alaska, Hawaii, Puerto Rico/Caribbean, Guam): reflectivity + precipitation type, repainted on-device (green rain, blue snow) | [NOAA/NWS MRMS](https://opengeo.ncep.noaa.gov/) via the NWS GeoServer (WMS) | ~2 min (animation frames 10 min apart) |
+| Forecast radar for the hour on the time bar, lower 48 states, up to ~16 h ahead (model forecast, not an observation) | [NOAA HRRR](https://rapidrefresh.noaa.gov/hrrr/) tiles by the [Iowa Environmental Mesonet](https://mesonet.agron.iastate.edu/) | Hourly model run |
 | Weather radar animation elsewhere, and automatic fallback when NWS radar fails (Config → Weather radar source) | [RainViewer](https://www.rainviewer.com/) | ~10 min |
 | GOES-East GeoColor cloud imagery (Weather Imagery layer) | [NASA GIBS](https://nasa-gibs.github.io/gibs-api-docs/) / NOAA GOES-East | ~10 min |
 | Lightning strike density (Weather Imagery layer) | [NOAA nowCOAST](https://nowcoast.noaa.gov/) via WMS | ~15 min |

@@ -1082,6 +1082,7 @@ function clearArea() {
   S.dataSourceErrors = {};
   S.dataSourceOkAt = {};
   S._dsAdvisorySig = '';
+  S._areaLoading = null;
   const dsWarn = document.getElementById('dataSourceWarning');
   if (dsWarn) dsWarn.remove();
   document.getElementById('noAreaOverlay').style.display = '';
@@ -1093,6 +1094,7 @@ function clearArea() {
   if (alertSection) alertSection.style.display = 'none';
   const forecastSection = document.getElementById('forecastSection');
   if (forecastSection) forecastSection.style.display = 'none';
+  updateStatusStrip();
 }
 // ============================================================
 // GO TO — coordinates, place name, or address
@@ -1512,6 +1514,7 @@ function _renderAssessmentLoading() {
   if (badge) { badge.textContent = 'LOADING'; badge.className = 'assessment-badge'; }
   const textEl = document.getElementById('assessText');
   if (textEl) { textEl.textContent = 'Loading data for this area…'; textEl.title = ''; }
+  updateStatusStrip();
 }
 
 // A NEW area starts from an empty panel. Drawing an area does not clear the
@@ -1554,7 +1557,7 @@ const AREA_DATA_LAYERS = ['airports', 'nws_alerts', 'cell_towers', 'fire_perimet
 function _dropAreaData() {
   // Weather, air quality, terrain
   if (S.wxAreaKey != null || (S.wx && Object.keys(S.wx).length)) _dropWeatherState();
-  S.aqi = null; S.aqiAreaKey = null;
+  _dropAqi();
   S.elev = {}; S.cellStatus = null; S.lzs = [];
   // Observed ceiling / visibility
   S.metar = null; S.metarUnverified = false; S.metarUnverifiedReason = null;
@@ -1710,6 +1713,7 @@ async function processArea(layer, type) {
     }
   }
   S.areaCenter = center; S.areaBounds = bounds; S.currentArea = layer;
+  S._areaLoading = areaGen; // cleared below once every lookup has settled
   // A different area (another centre, or the same centre with other bounds —
   // half the sources are queried by bounding box) starts from nothing: the
   // previous area's data is dropped, the panel is blanked, and the banner
@@ -1788,6 +1792,7 @@ async function processArea(layer, type) {
   // processArea computes the derived data — don't overwrite it with ours.
   if (S._areaGen !== areaGen) return;
   // Every fetch has settled: nothing may still claim to be updating.
+  S._areaLoading = null;
   AREA_BLANK_SECTIONS.forEach(_settleSectionUpdating);
 
   // Start ADS-B polling (needs elevation data for AGL). A new area already
@@ -1835,6 +1840,7 @@ const DATA_SOURCE_LIST = [
   { name: 'NWS Alerts', meta: 'alerts' },
   { name: 'Kp Index', meta: 'spaceWx' },
   { name: 'Radar', poll: true },
+  { name: 'Forecast Radar', label: 'Forecast Radar (HRRR)', poll: true, onDemand: true, banner: false },
   { name: 'Elevation', meta: 'elevation' },
   { name: 'Sun/Moon', meta: 'solar' },
   { name: 'TFR', meta: 'tfr' },
@@ -1906,6 +1912,7 @@ function _queueDataSourceStatus() {
     _dsStatusQueued = false;
     if (!S.areaCenter) return;
     showDataSourceStatus();
+    updateStatusStrip();
     const sig = dataSourceAdvisories(dataSourceRows()).join('|');
     // Only once this area's banner has been computed (before that it reads
     // LOADING and the weather commit computes it).
@@ -1930,6 +1937,7 @@ async function retryFailedSource(source) {
     'Utility Circuits': () => fetchUtilityWires(bounds),
     'NWS Alerts': () => fetchNWSAlerts(lat, lng),
     'Radar': () => fetchRadar(),
+    'Forecast Radar': () => _loadForecastRadar(),
     'FAA Airspace': () => fetchFAAairspace(bounds),
     'FAA Obstacles': () => fetchFaaObstacles(bounds),
     'Protected Areas': () => fetchProtectedAreas(bounds),
@@ -1990,8 +1998,10 @@ async function retryAllFailed() {
 const DS_LIST_COLLAPSED_KEY = 'sar_ds_list_collapsed';
 function _dsListCollapsed() {
   if (S._dsListCollapsed == null) {
-    let v = false;
-    try { v = localStorage.getItem(DS_LIST_COLLAPSED_KEY) === '1'; } catch (_) {}
+    // Until the viewer chooses, phones start with the summary line only: the
+    // full list is about 25 rows ahead of the weather.
+    let v = typeof window !== 'undefined' && window.innerWidth <= 900;
+    try { const saved = localStorage.getItem(DS_LIST_COLLAPSED_KEY); if (saved != null) v = saved === '1'; } catch (_) {}
     S._dsListCollapsed = v;
   }
   return S._dsListCollapsed;
@@ -2505,6 +2515,11 @@ function snapshotAtIdx(idx) {
   return wxAtHour(S.wx && S.wx.hourly, idx, S.wx || {});
 }
 
+// The time-bar hour as every readout describes it (see viewedTimeInfo).
+function _viewedTime(idx) {
+  return viewedTimeInfo(S.wx && S.wx.hourly && S.wx.hourly.time, idx == null ? (S.timeIdx || 0) : idx, { tz: _localTZ() });
+}
+
 // Render the Weather tab from a snapshot (defaults to the selected hour).
 function renderWeather(snap) {
   snap = snap || snapshotAtIdx(S.timeIdx || 0);
@@ -2670,28 +2685,111 @@ function refreshPanelForHour() {
     const kp = kpAtTime(S.kpForecast, new Date(snap._time).getTime());
     if (kp != null) { S.kp = kp; renderKp(kp); }
   }
+  renderAqi();
   // Response time: departure follows the selected hour (stored route data, no request).
   if (typeof recomputeResponseForHour === 'function') recomputeResponseForHour();
   reapplyStaleCells();
   if (S.currentArea) { computeOpsData(snap); computeAssessment(snap); }
   updateTimeContextBanner();
+  _markViewedTime();
+  updateStatusStrip();
 }
 
 // Show/hide the "viewing a forecast hour, not NOW" banner above the data panel.
 function updateTimeContextBanner() {
   const el = document.getElementById('panelTimeContext');
   if (!el) return;
-  const idx = S.timeIdx || 0;
-  const hourly = S.wx && S.wx.hourly;
-  if (!idx || !hourly || !hourly.time || !hourly.time[idx]) {
+  const v = _viewedTime();
+  if (!v.forecast || v.ms == null) {
     el.style.display = 'none';
     el.innerHTML = '';
     return;
   }
-  const tstr = new Date(hourly.time[idx]).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: _localTZ() });
+  const n = _timeBarHours();
   el.style.display = 'block';
-  el.innerHTML = `<strong>FORECAST +${idx}h — ${tstr}</strong> (not current). ` +
-    `Airspace, TFRs, fire &amp; live traffic shown are current-time and may change.`;
+  el.innerHTML = `<strong>FORECAST ${_esc(v.offset)} — ${_esc(v.zoned)}</strong><br>` +
+    (v.past ? '<b>THIS HOUR HAS ALREADY PASSED: tap REFRESH for a new forecast.</b> ' : '<b>NOT CURRENT CONDITIONS.</b> ') +
+    'Weather, wind, Kp, air quality and flight times are for this hour. Cloud ceiling is not forecast here: check the TAF. ' +
+    'Airspace, fire, smoke and land data are current-time and may change.' +
+    '<div class="tcb-btns">' +
+    '<button type="button" onclick="stepTimeBar(-1)">&#8249; 1 H</button>' +
+    '<button type="button" class="tcb-now" onclick="timeBarToNow()">BACK TO NOW</button>' +
+    `<button type="button" onclick="stepTimeBar(1)"${v.idx >= n - 1 ? ' disabled' : ''}>1 H &#8250;</button></div>`;
+}
+
+// Hours the time bar can select (0 when there is no hourly forecast).
+function _timeBarHours() {
+  const t = S.wx && S.wx.hourly && S.wx.hourly.time;
+  return t ? Math.min(t.length, 24) : 0;
+}
+
+// Mark everything that follows the time bar with the hour it is showing. The
+// panel's section titles carry it too: "Current Conditions" over tomorrow's
+// weather is exactly the misreading this prevents.
+function _markViewedTime() {
+  if (typeof document === 'undefined') return;
+  const v = _viewedTime();
+  const label = v.forecast ? `FORECAST ${v.clock}` : '';
+  document.querySelectorAll('.fcst-chip').forEach(el => { el.textContent = label; });
+  const title = document.getElementById('wxCondTitle');
+  if (title) title.textContent = v.forecast ? 'Forecast Conditions' : 'Current Conditions';
+  const banner = document.getElementById('assessmentBanner');
+  if (banner) banner.classList.toggle('forecast', v.forecast);
+  const at = document.getElementById('assessTime');
+  if (at) {
+    at.textContent = v.forecast ? `FORECAST ${v.offset} \u00B7 ${v.clock} \u00B7 NOT CURRENT` : 'NOW \u00B7 CURRENT CONDITIONS';
+    at.classList.toggle('forecast', v.forecast);
+  }
+  const bar = document.getElementById('timeBar');
+  if (bar) bar.classList.toggle('forecast', v.forecast);
+  const n = _timeBarHours();
+  const prev = document.getElementById('tbPrev'), next = document.getElementById('tbNext');
+  if (prev) prev.disabled = v.idx <= 0;
+  if (next) next.disabled = v.idx >= n - 1;
+}
+
+// ---- Status strip ----
+// The overall status, the time it is for and the data-source countdown, under
+// the header. It is the only place these show while the data panel is closed,
+// so it reads the SAME computed state as the panel and adds no judgement.
+function updateStatusStrip() {
+  if (typeof document === 'undefined' || !document.body) return;
+  const has = !!S.currentArea;
+  const cls = document.body.classList;
+  const before = cls.contains('has-area') + '|' + cls.contains('panel-closed');
+  cls.toggle('has-area', has);
+  cls.toggle('panel-closed', !S.panelOpen);
+  // The strip takes its height from the map: tell the maps.
+  if (before !== has + '|' + !S.panelOpen) setTimeout(_resizeMaps, 0);
+  const strip = document.getElementById('statusStrip');
+  if (!strip || !has) return;
+  const a = S.assessment;
+  const v = _viewedTime();
+  strip.className = 'status-strip' + (a ? ' ' + a.cls : '') + (v.forecast ? ' forecast' : '');
+  const set = (id, t) => { const el = document.getElementById(id); if (el && el.textContent !== t) el.textContent = t; };
+  set('ssBadge', a ? a.label : 'LOADING');
+  set('ssTime', v.forecast ? `FORECAST ${v.offset} \u00B7 ${v.clock}` : 'NOW');
+  const items = a ? a.limits.concat(a.advisories) : [];
+  set('ssText', a ? (items.length ? items.join(' \u2022 ') : 'All conditions nominal') : 'Loading data for this area\u2026');
+  set('ssOpen', S.panelOpen ? '\u2715 CLOSE' : 'DETAILS');
+  // A disabled feed is not a source left to load.
+  const rows = dataSourceRows().filter(row => !(row.name === 'ADS-B' && !S._adsbEnabled));
+  const sum = dataSourceSummary(rows, { loading: S._areaLoading != null && S._areaLoading === S._areaGen });
+  set('ssSources', sum.text);
+  const srcEl = document.getElementById('ssSources');
+  if (srcEl) srcEl.className = 'ss-sources ' + sum.tone;
+  const prog = document.getElementById('ssProgress');
+  if (prog) {
+    prog.className = 'ss-progress' + (sum.left ? '' : ' done');
+    const bar = prog.firstElementChild;
+    if (bar) bar.style.width = (sum.total ? Math.round(100 * (sum.total - sum.left) / sum.total) : 0) + '%';
+  }
+  strip.setAttribute('aria-expanded', String(!!S.panelOpen));
+}
+
+function _resizeMaps() {
+  if (S.map && typeof S.map.invalidateSize === 'function') S.map.invalidateSize();
+  if (S.map3d && typeof S.map3d.resize === 'function') S.map3d.resize();
 }
 
 // ============================================================
@@ -2789,19 +2887,33 @@ function _commitWeather(wx, k, src, keepHourly) {
     if (typeof hideTimeBar === 'function') hideTimeBar();
   }
   updateTimeContextBanner();
+  _markViewedTime();
 }
+
+// Air quality for the selected hour: the current reading at NOW, the hourly
+// forecast at a later hour ("Not forecast" where it does not reach).
+function renderAqi() {
+  if (!S.aqiCurrent) return; // nothing held: the cells keep what the fetch left
+  const v = _viewedTime();
+  const c = v.forecast ? (aqiEntryAt(S.aqiHourly, v.ms) || {}) : S.aqiCurrent;
+  // A null AQI is "not reported", not a green "null".
+  const aqiKnown = c.us_aqi != null && Number.isFinite(Number(c.us_aqi));
+  setText('wxAQI', aqiKnown ? `${c.us_aqi}` : v.forecast ? 'Not forecast' : 'Not reported');
+  setColor('wxAQI', !aqiKnown ? null : c.us_aqi < 50 ? 'green' : c.us_aqi < 100 ? 'amber' : 'red');
+  if (c.pm2_5 != null || v.forecast) setText('wxPM25', `${c.pm2_5?.toFixed(1) ?? '--'} µg/m³`);
+  setText('wxPM10', `${c.pm10?.toFixed(1) ?? '--'} µg/m³`);
+  setText('wxOzone', `${c.ozone?.toFixed(1) ?? '--'} µg/m³`);
+}
+
+function _dropAqi() { S.aqi = null; S.aqiCurrent = null; S.aqiHourly = null; S.aqiAreaKey = null; }
 
 function _commitAqi(aqi, k, src) {
   const c = aqi.current;
   S.aqi = c.us_aqi;  // expose for the risk assessment (AQI gate)
+  S.aqiCurrent = c;
+  S.aqiHourly = aqi.hourly && Array.isArray(aqi.hourly.time) ? aqi.hourly : null;
   S.aqiAreaKey = k;
-  // A null AQI is "not reported", not a green "null".
-  const aqiKnown = c.us_aqi != null && Number.isFinite(Number(c.us_aqi));
-  setText('wxAQI', aqiKnown ? `${c.us_aqi}` : 'Not reported');
-  setColor('wxAQI', !aqiKnown ? null : c.us_aqi < 50 ? 'green' : c.us_aqi < 100 ? 'amber' : 'red');
-  if (c.pm2_5 != null) setText('wxPM25', `${c.pm2_5.toFixed(1)} µg/m³`);
-  setText('wxPM10', `${c.pm10?.toFixed(1) ?? '--'} µg/m³`);
-  setText('wxOzone', `${c.ozone?.toFixed(1) ?? '--'} µg/m³`);
+  renderAqi();
   markSection('airQuality', src.live
     ? { status: 'live', updatedAt: Date.now(), error: null }
     : { status: 'cached', cachedAt: src.cachedAt, updatedAt: null, error: src.error || null });
@@ -2854,7 +2966,7 @@ async function _aqiFailed(err, k, tok) {
     _commitAqi(rec.data, k, _idbCachedSrc(rec, msg));
     return;
   }
-  if (S.aqiAreaKey !== k) { S.aqi = null; S.aqiAreaKey = null; }
+  if (S.aqiAreaKey !== k) _dropAqi();
   markSection('airQuality', { status: 'error', error: msg });
 }
 
@@ -2911,7 +3023,7 @@ async function fetchWeather(lat, lng) {
   // not only if that request fails. While the answer is on its way, neither
   // the panel nor the assessment may show or judge this area by it.
   if (S.wxAreaKey != null && S.wxAreaKey !== k) { _dropWeatherState(); _blankSectionCells(['weather']); }
-  if (S.aqiAreaKey != null && S.aqiAreaKey !== k) { S.aqi = null; S.aqiAreaKey = null; _blankSectionCells(['airQuality']); }
+  if (S.aqiAreaKey != null && S.aqiAreaKey !== k) { _dropAqi(); _blankSectionCells(['airQuality']); }
   trackFetchStart('Weather');
   setStatus('wxStatus', 'loading', 'Fetching...');
   setStatus('windStatus', 'loading', 'Fetching...');
@@ -2929,7 +3041,8 @@ async function fetchWeather(lat, lng) {
       `&timeformat=unixtime&forecast_hours=24`;
 
     const aqiUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lng}` +
-      `&current=us_aqi,pm2_5,pm10,ozone&timezone=auto`;
+      `&current=us_aqi,pm2_5,pm10,ozone&hourly=us_aqi,pm2_5,pm10,ozone&forecast_hours=24` +
+      `&timezone=auto&timeformat=unixtime`;
 
     // Weather and AQI succeed or fail independently: one bad answer must not
     // discard the other's valid result.
@@ -3416,7 +3529,7 @@ async function fetchKpIndex() {
     if (!rows.length) throw new Error('Kp response malformed');
     if (!_requestCurrent(tok)) return;
     S.kpForecast = rows;
-    const kp = kpAtTime(S.kpForecast, Date.now()) ?? 2;
+    const kp = kpAtTime(S.kpForecast, _viewedTime().ms || Date.now()) ?? 2;
     S.kp = kp;  // expose for the risk assessment (Kp caution gate)
     renderKp(kp);
 
@@ -3439,7 +3552,7 @@ async function fetchKpIndex() {
         const cachedRows = cached && cached.data ? _parseKpForecast(cached.data) : [];
         if (cachedRows.length) {   // never invent a Kp from an unreadable copy
           S.kpForecast = cachedRows;
-          const kp = kpAtTime(S.kpForecast, Date.now());
+          const kp = kpAtTime(S.kpForecast, _viewedTime().ms || Date.now());
           S.kp = kp;  // expose for the risk assessment (Kp caution gate)
           renderKp(kp);
           markSection('spaceWx', { status: 'cached', cachedAt: cached.timestamp, error: _kpErrMsg });
@@ -5666,6 +5779,7 @@ function _mapNwsAlertFeatures(features) {
     description: f.properties.description,
     instruction: f.properties.instruction,
     onset: f.properties.onset,
+    ends: f.properties.ends, // when the hazard ends (`expires` is only the message's own expiry)
     expires: f.properties.expires,
     senderName: f.properties.senderName,
     geometry: f.geometry,
@@ -9292,7 +9406,9 @@ async function fetchRadar(opts) {
 
     // Show the most recent frame at 0.5 opacity (a background refresh keeps
     // a radar the user had hidden, hidden).
-    const show = !(o.background && prev && !wasVisible);
+    // At a forecast hour the observed frames stay off the map: the HRRR frame
+    // for that hour is showing (see _syncRadarToTime), and NOW brings them back.
+    const show = !(o.background && prev && !wasVisible) && !S.radarFcst;
     if (show) {
       const last = layers[layers.length - 1];
       last.setOpacity(0.5);
@@ -9562,6 +9678,18 @@ function _radar3dSource(layer) {
 function updateRadarLegend() {
   const el = document.getElementById('radarLegend');
   if (!el) return;
+  const fcst = !!S.radarFcst;
+  el.querySelectorAll('[data-kind="ice"], [data-label="ice"]').forEach(n => { n.style.display = fcst ? '' : 'none'; });
+  if (fcst) { // the model tiles come in their own colors, whatever the palette
+    el.style.display = S.radarFcst.state === 'none' || S.radarFcst.state === 'error' ? 'none' : '';
+    ['rain', 'snow', 'ice'].forEach(k => {
+      const bar = el.querySelector(`[data-kind="${k}"]`), lbl = el.querySelector(`[data-label="${k}"]`);
+      if (bar) { bar.style.background = hrrrLegendGradient(k); bar.style.display = ''; }
+      if (lbl) { lbl.textContent = k.toUpperCase(); lbl.style.display = ''; }
+    });
+    return;
+  }
+  el.style.display = '';
   const pal = getRadarPalette();
   const src = S.radarAnim && S.radarAnim.source;
   const oneBar = src === 'nws' && radarPaletteIsIdentity(pal);
@@ -9580,6 +9708,14 @@ function updateRadarLegend() {
 function updateRadarSourceLabel() {
   const el = document.getElementById('radarSource');
   if (!el) return;
+  const f = S.radarFcst;
+  if (f) {
+    const run = f.frame ? ` ${new Date(f.frame.initMs).toISOString().slice(11, 13)}Z RUN` : '';
+    el.textContent = f.state === 'ok' ? `HRRR MODEL${run}` : f.state === 'loading' ? 'LOADING HRRR\u2026' : `NO FORECAST RADAR: ${f.reason}`;
+    el.title = 'NOAA HRRR model forecast of radar, 3 km, lower 48 states, via the Iowa Environmental Mesonet. A forecast, not an observation: showers and storms can form elsewhere, earlier or later.';
+    el.classList.toggle('fallback', f.state === 'none' || f.state === 'error');
+    return;
+  }
   const a = S.radarAnim;
   if (!a || !a.source) { el.textContent = ''; el.title = ''; el.classList.remove('fallback'); return; }
   const nws = a.source === 'nws';
@@ -9589,7 +9725,199 @@ function updateRadarSourceLabel() {
   el.classList.toggle('fallback', !nws && !!a.fallback && a.fallback !== 'outside NWS radar coverage');
 }
 
+// ------------------------------------------------------------
+// FORECAST RADAR — with the time bar on a future hour, the map shows NOAA's
+// HRRR model radar for THAT hour instead of the latest observed image. The two
+// are never on the map together, and current radar never stays up at a future
+// hour: where the model has no frame, the panel says so and the map shows none.
+//
+// S.radarFcst (null at NOW) = { on, targetMs, state, reason, layer, url, frame }
+//   on    — the Weather Radar row is checked
+//   state — 'loading' | 'ok' | 'none' (no frame exists) | 'error' (request failed)
+// ------------------------------------------------------------
+const HRRR_TIMEOUT_MS = 30000;      // the metadata server sometimes takes ~15 s
+const HRRR_META_KEEP_MS = 5 * 60 * 1000;
+const FCST_RADAR_DEBOUNCE_MS = 300; // while the thumb is being dragged
+const FCST_RADAR_OPACITY = 0.6;
+let _fcstRadarTimer = null;
+let _hrrrMeta = {};                 // minute → { at, meta }
+
+function _radarObservedVisible() {
+  const a = S.radarAnim;
+  return !!(a && a.layers && a.layers.some(l => S.map.hasLayer(l) && l.options.opacity > 0));
+}
+// Is the Weather Radar row on (whichever radar it is showing)?
+function _radarIsOn() { return S.radarFcst ? S.radarFcst.on : _radarObservedVisible(); }
+
+function _syncRadarToTime() {
+  if (!S.map) return;
+  const v = _viewedTime();
+  if (!v.forecast || v.ms == null) { _leaveForecastRadar(); return; }
+  let f = S.radarFcst;
+  if (!f) {
+    // Follows the row as the user left it; with no observed radar loaded
+    // (it failed), the forecast still shows unless PLANS hides radar.
+    const on = S.radarAnim ? _radarObservedVisible() : !_plansSuppressed('radar');
+    _stopRadarPlayback();
+    (S.radarAnim && S.radarAnim.layers || []).forEach(l => { if (S.map.hasLayer(l)) l.setOpacity(0); });
+    f = S.radarFcst = { on, targetMs: null, state: 'loading', reason: '', layer: null, url: null, frame: null };
+    if (!S.radarAnim && document.getElementById('layerList')) buildLayerControl(); // the row did not exist
+  }
+  if (f.targetMs === v.ms) { _renderForecastRadarPanel(); return; }
+  f.targetMs = v.ms;
+  _dropForecastRadarLayer(); // another hour's frame must not sit under this hour's label
+  f.state = 'loading'; f.reason = '';
+  _renderForecastRadarPanel();
+  if (_fcstRadarTimer) clearTimeout(_fcstRadarTimer);
+  _fcstRadarTimer = f.on ? setTimeout(() => { _fcstRadarTimer = null; _loadForecastRadar(); }, FCST_RADAR_DEBOUNCE_MS) : null;
+}
+
+function _dropForecastRadarLayer() {
+  const f = S.radarFcst;
+  if (!f) return;
+  if (f.layer && S.map.hasLayer(f.layer)) S.map.removeLayer(f.layer);
+  const had = !!f.layer;
+  f.layer = null; f.url = null; f.frame = null;
+  if (had && S.is3D && typeof sync3d === 'function') sync3d();
+}
+
+// Back at NOW: the observed radar returns as it was.
+function _leaveForecastRadar() {
+  const f = S.radarFcst;
+  if (!f) return;
+  if (_fcstRadarTimer) { clearTimeout(_fcstRadarTimer); _fcstRadarTimer = null; }
+  _cancelRequest('radarFcst');
+  _dropForecastRadarLayer();
+  S.radarFcst = null;
+  if (S.dataSourceErrors && S.dataSourceErrors['Forecast Radar']) { delete S.dataSourceErrors['Forecast Radar']; _queueDataSourceStatus(); }
+  const a = S.radarAnim;
+  const frame = a && a.layers && a.layers[a.index];
+  if (f.on && frame) { if (!S.map.hasLayer(frame)) frame.addTo(S.map); frame.setOpacity(0.5); }
+  const controls = document.getElementById('radarControls');
+  if (controls) { controls.classList.remove('forecast'); controls.style.display = f.on && frame ? 'flex' : 'none'; }
+  const play = document.getElementById('radarPlayBtn');
+  if (play) play.style.display = '';
+  updateRadarTime();
+  updateRadarLegend();
+  updateRadarSourceLabel();
+  if (!a && document.getElementById('layerList')) buildLayerControl();
+  if (S.is3D && typeof sync3d === 'function') sync3d();
+}
+
+function _clearHrrrMetaCache() { _hrrrMeta = {}; }
+async function _fetchHrrrMeta(minute, signal) {
+  const held = _hrrrMeta[minute];
+  if (held && Date.now() - held.at < HRRR_META_KEEP_MS) return held.meta;
+  const res = await _fetchTimed(hrrrMetaUrl(minute), HRRR_TIMEOUT_MS, { signal });
+  if (!res || !res.ok) throw new Error('HRRR HTTP ' + (res ? res.status : 'no response'));
+  const meta = parseHrrrMeta(await res.json());
+  if (!meta) throw new Error('HRRR frame details malformed');
+  _hrrrMeta[minute] = { at: Date.now(), meta };
+  return meta;
+}
+
+// The newest run's frame nearest targetMs: { initMs, minute, validMs }, or
+// { endsMs } when the run stops short of it. While a new run is being
+// published, minutes come from two different runs, so the run named by the
+// frame itself decides — asked again until minute and run agree.
+async function _resolveHrrrFrame(targetMs, signal) {
+  const hour = 3600 * 1000;
+  let initMs = Math.floor(Date.now() / hour) * hour - 2 * hour; // usual publication delay
+  for (let i = 0; i < 5; i++) {
+    const want = hrrrMinuteFor(initMs, targetMs);
+    // Past the end of the assumed run: ask its last frame which run is current.
+    const minute = want == null ? HRRR_MAX_MINUTE : want;
+    const meta = await _fetchHrrrMeta(minute, signal);
+    if (meta.initMs === initMs) {
+      return want == null ? { endsMs: initMs + HRRR_MAX_MINUTE * 60000 } : { initMs, minute, validMs: initMs + minute * 60000 };
+    }
+    initMs = meta.initMs;
+  }
+  throw new Error('HRRR run is changing, try again in a minute');
+}
+
+async function _loadForecastRadar() {
+  const f = S.radarFcst;
+  if (!f || !f.on || f.targetMs == null) return;
+  const target = f.targetMs;
+  const tok = _beginRequest('radarFcst', { global: true }); // tied to the selected hour, not to the area load
+  const live = () => _requestCurrent(tok) && S.radarFcst === f && f.targetMs === target;
+  const finish = (state, reason) => { f.state = state; f.reason = reason || ''; _renderForecastRadarPanel(); };
+  const clock = ms => new Date(ms).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', timeZone: _localTZ() }).replace(',', '');
+  const c = _radarCenter();
+  if (!c || !hrrrCovers(c.lat, c.lng)) { finish('none', 'covers the lower 48 states only'); return; }
+  _dropForecastRadarLayer();
+  finish('loading');
+  trackFetchStart('Forecast Radar');
+  try {
+    const frame = await _resolveHrrrFrame(target, tok.signal);
+    if (!live()) return;
+    if (frame.endsMs != null) {
+      clearDataSourceError('Forecast Radar');
+      finish('none', `model ends ${clock(frame.endsMs)}`);
+      return;
+    }
+    if (Math.abs(frame.validMs - target) > 30 * 60000) { finish('none', 'no frame near this hour'); return; }
+    f.frame = frame;
+    f.url = hrrrTileUrl(frame.initMs, frame.minute);
+    const layer = L.tileLayer(f.url, {
+      opacity: FCST_RADAR_OPACITY, maxNativeZoom: HRRR_TILE_MAX_ZOOM, maxZoom: 18, zIndex: 500, crossOrigin: 'anonymous',
+      attribution: 'Forecast radar: NOAA HRRR via Iowa Environmental Mesonet',
+    });
+    f.layer = layer;
+    // A run of failed tiles with none drawn is a failure, not "no rain".
+    let bad = 0, good = 0;
+    if (typeof layer.on === 'function') {
+      layer.on('tileload', () => {
+        good++;
+        if (f.layer === layer && f.state === 'error') { clearDataSourceError('Forecast Radar'); finish('ok'); }
+      });
+      layer.on('tileerror', () => {
+        if (f.layer !== layer || good || ++bad !== 4) return;
+        recordDataSourceError('Forecast Radar', new Error('HRRR map tiles failed to load'));
+        finish('error', 'map tiles failed to load');
+      });
+    }
+    layer.addTo(S.map);
+    clearDataSourceError('Forecast Radar');
+    finish('ok');
+    if (S.is3D && typeof sync3d === 'function') sync3d();
+  } catch (e) {
+    if (!live()) return;
+    console.warn('Forecast radar failed:', e);
+    recordDataSourceError('Forecast Radar', e);
+    finish('error', 'could not be loaded');
+  } finally {
+    trackFetchEnd('Forecast Radar');
+  }
+}
+
+// The radar panel at a forecast hour: which hour, which model run, or why the
+// map shows no radar.
+function _renderForecastRadarPanel() {
+  const f = S.radarFcst;
+  if (!f || typeof document === 'undefined') return;
+  const controls = document.getElementById('radarControls');
+  if (controls) { controls.classList.add('forecast'); controls.style.display = f.on ? 'flex' : 'none'; }
+  const play = document.getElementById('radarPlayBtn');
+  if (play) play.style.display = 'none'; // the hour comes from the time bar
+  updateRadarTime();
+  updateRadarLegend();
+  updateRadarSourceLabel();
+}
+
+function _stopRadarPlayback() {
+  const a = S.radarAnim;
+  if (!a || !a.playing) return;
+  clearInterval(a.interval);
+  a.interval = null;
+  a.playing = false;
+  const btn = document.getElementById('radarPlayBtn');
+  if (btn) btn.innerHTML = '&#9654;';
+}
+
 function radarToggle() {
+  if (S.radarFcst) return; // no playback at a forecast hour
   if (!S.radarAnim || !S.radarAnim.layers || S.radarAnim.layers.length === 0) return;
   if (S.radarAnim.playing) {
     clearInterval(S.radarAnim.interval);
@@ -9606,6 +9934,7 @@ function radarToggle() {
 }
 
 function radarStep(dir) {
+  if (S.radarFcst) { stepTimeBar(dir); return; } // the radar follows the time bar
   if (!S.radarAnim || !S.radarAnim.layers || S.radarAnim.layers.length === 0) return;
   const layers = S.radarAnim.layers;
   const oldIdx = S.radarAnim.index;
@@ -9628,6 +9957,7 @@ function radarStep(dir) {
 
 function updateRadarTime() {
   const el = document.getElementById('radarTime');
+  if (el && S.radarFcst) { el.textContent = `FORECAST ${_viewedTime().clock}`; return; }
   if (!el || !S.radarAnim || !S.radarAnim.frames) { if (el) el.textContent = '--'; return; }
   const frame = S.radarAnim.frames[S.radarAnim.index];
   if (frame && frame.time) {
@@ -10454,8 +10784,9 @@ function _updateTimeBar(frac) {
 
   // Time readout
   const dt = new Date(hourly.time[idx]);
+  const view = _viewedTime();
   const timeEl = document.getElementById('tbTime');
-  if (timeEl) timeEl.textContent = idx === 0 ? 'NOW' : dt.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: _localTZ() });
+  if (timeEl) timeEl.textContent = view.forecast ? `${view.offset} \u00B7 ${view.clock}` : 'NOW';
 
   // Wind values
   const windSpd = hourly.wind_speed_10m?.[idx];
@@ -10476,9 +10807,21 @@ function _updateTimeBar(frac) {
   if (typeof _update3dLight === 'function') _update3dLight();
   if (typeof _updateShadowForTime === 'function') _updateShadowForTime();
 
+  // Radar: observed frames at NOW, the HRRR model at a later hour.
+  _syncRadarToTime();
+
   // Re-render the data panel (weather / wind / ops / assessment) for this hour.
   refreshPanelForHour();
 }
+
+// One hour earlier / later, and straight back to the present.
+function stepTimeBar(dir) {
+  const n = _timeBarHours();
+  if (n < 2) return;
+  const idx = Math.max(0, Math.min(n - 1, (S.timeIdx || 0) + dir));
+  _updateTimeBar(idx / (n - 1));
+}
+function timeBarToNow() { _updateTimeBar(0); }
 
 // --- Wind direction arrow (blue) on map ---
 function _updateWindArrow(dir, speed) {
@@ -10547,7 +10890,10 @@ function hideTimeBar() {
   if (S._sunArrow) { S.map.removeLayer(S._sunArrow); S._sunArrow = null; }
   // Return the panel to NOW when the area / timeline is cleared.
   S.timeIdx = 0;
+  _syncRadarToTime();
   updateTimeContextBanner();
+  _markViewedTime();
+  updateStatusStrip();
 }
 
 // ============================================================
@@ -10881,9 +11227,16 @@ function computeAssessment(snap) {
   snap = snap || snapshotAtIdx(S.timeIdx || 0);
   // Live, effective thresholds (defaults < active profile < edited inputs).
   const thresholds = readActiveThresholds();
-  // Weather-driven gates use the selected-hour snapshot; the overlays below
-  // (NWS/TFR/NOTAM/airspace/fire/ADS-B/Kp/AQI) remain current-time — the
-  // timeline banner notes this when a forecast hour is selected.
+  // WHICH TIME is being judged. At a forecast hour (refMs set) everything with
+  // a forecast or a schedule is judged AT that hour: weather, wind, Kp,
+  // air quality, NWS alert and TFR/NOTAM periods. What exists only as
+  // of now stays listed but says so (nowTag); an observation of the present
+  // (METAR, live traffic) never decides a future hour. At NOW nothing changes.
+  const snapMs = snap._isNow === false && snap._time != null ? new Date(snap._time).getTime() : NaN;
+  const refMs = Number.isFinite(snapMs) ? snapMs : null;
+  const fcst = refMs != null;
+  const view = _viewedTime(fcst ? snap._idx : 0);
+  const nowTag = fcst ? ' (as of now)' : '';
   const result = assessRisk(snap, S.wind, S.elev, thresholds.maxWindTol, thresholds);
   result.issues = result.issues || [];
   result.cautions = result.cautions || [];
@@ -10906,7 +11259,14 @@ function computeAssessment(snap) {
   // that has aged past METAR_RETAIN_MAX_MS no longer gates, and anything not
   // current is reported unverified below.
   const metarAge = (S.metar && S.metar.ok) ? metarAgeState(S.metar) : null;
-  if (S.metar && S.metar.ok && (metarAge === 'current' || metarAge === 'retained')) {
+  if (fcst && S.metar && S.metar.ok && (metarAge === 'current' || metarAge === 'retained')) {
+    // A forecast hour: the observation is no limit for it, but a low ceiling
+    // or poor visibility right now is worth knowing (and no ceiling forecast
+    // is held that could clear it).
+    const cc = assessCloudClearance(S.metar.ceilingFt, S.metar.visSm, thresholds.maxAltAGL, thresholds);
+    const srcTxt = metarSourcesText(S.metar);
+    cc.issues.concat(cc.cautions).forEach(s => addAdvisory(`Observed now: ${s} (${srcTxt}) — check the TAF for ${view.clock}`));
+  } else if (S.metar && S.metar.ok && (metarAge === 'current' || metarAge === 'retained')) {
     const cc = assessCloudClearance(S.metar.ceilingFt, S.metar.visSm, thresholds.maxAltAGL, thresholds);
     const srcTxt = metarSourcesText(S.metar);
     cc.issues.forEach(s => addLimit(`${s} (${srcTxt})`));
@@ -10918,7 +11278,7 @@ function computeAssessment(snap) {
   // A failed / empty METAR check is not "no ceiling or visibility limit".
   // Nor is an observation that is not CURRENT (fetched old, or aged since).
   const metarAged = !!(S.metar && S.metar.ok && metarAge !== 'current');
-  if ((S.metarUnverified || metarAged) && S.currentArea) {
+  if ((S.metarUnverified || metarAged) && S.currentArea && !fcst) {
     const m = S.metar && S.metar.ok ? S.metar : null;
     const gates = m && (metarAge === 'current' || metarAge === 'retained');
     const age = m ? metarObsAgeMs(m) : null;
@@ -10939,7 +11299,7 @@ function computeAssessment(snap) {
         if (!(dens.includes('medium') || dens.includes('heavy'))) return false;
         return geoJsonOuterRings(f.geometry).some(r => polygonsIntersect(r, areaPoly));
       });
-      if (hit) addAdvisory('Wildfire smoke plume over area — reduced visibility/VLOS');
+      if (hit) addAdvisory('Wildfire smoke plume over area — reduced visibility/VLOS' + nowTag);
     }
   }
 
@@ -10954,16 +11314,25 @@ function computeAssessment(snap) {
     });
     if (danger) {
       const p = danger.properties || {};
-      addAdvisory(avalancheWarningActive(p) ? 'Avalanche warning in effect for area' : `Avalanche danger level ${p.danger_level} — ground-team hazard`);
+      addAdvisory((avalancheWarningActive(p) ? 'Avalanche warning in effect for area' : `Avalanche danger level ${p.danger_level} — ground-team hazard`) + nowTag);
     }
   }
 
   // Integrate NWS severe weather alerts into assessment
   if (S.nwsAlerts && S.nwsAlerts.length > 0) {
-    const severeAlerts = S.nwsAlerts.filter(a => a.severity === 'Extreme' || a.severity === 'Severe');
-    const moderateAlerts = S.nwsAlerts.filter(a => a.severity === 'Moderate');
-    if (severeAlerts.length > 0) addLimit(`NWS: ${severeAlerts.map(a => a.event).join(', ')}`);
-    if (moderateAlerts.length > 0) addAdvisory(`NWS: ${moderateAlerts.map(a => a.event).join(', ')}`);
+    // At a forecast hour an alert whose stated end has passed by then drops to
+    // an advisory (it can be extended); one that has not begun yet still counts
+    // in full, with its start time.
+    const at = iso => new Date(iso).toLocaleString('en-US', { timeZone: _localTZ(), weekday: 'short', hour: 'numeric', minute: '2-digit' }).replace(',', '');
+    const phase = a => fcst ? alertPhaseAt(a, refMs) : 'active';
+    const name = a => a.event + (phase(a) === 'upcoming' ? ` (starts ${at(a.onset)})` : '');
+    const counting = S.nwsAlerts.filter(a => phase(a) !== 'ended');
+    const severeAlerts = counting.filter(a => a.severity === 'Extreme' || a.severity === 'Severe');
+    const moderateAlerts = counting.filter(a => a.severity === 'Moderate');
+    if (severeAlerts.length > 0) addLimit(`NWS: ${severeAlerts.map(name).join(', ')}`);
+    if (moderateAlerts.length > 0) addAdvisory(`NWS: ${moderateAlerts.map(name).join(', ')}`);
+    S.nwsAlerts.filter(a => phase(a) === 'ended' && /^(Extreme|Severe|Moderate)$/.test(a.severity))
+      .forEach(a => addAdvisory(`NWS: ${a.event} ends ${at(a.ends)}, before this hour — may be extended`));
   }
   // A failed alert check with no cached copy is not "no alerts".
   if (S.nwsAlertsUnverified && S.currentArea) {
@@ -10976,10 +11345,10 @@ function computeAssessment(snap) {
     const areaPoly = currentAreaPolygon();
     if (areaPoly) {
       const intersecting = filterTfrsIntersectingArea(S.tfrs, areaPoly);
-      const activeHits = intersecting.filter(t => isTfrActiveNow(t, Date.now()));
+      const activeHits = intersecting.filter(t => isTfrActiveNow(t, refMs || Date.now()));
       const inactive = intersecting.filter(t => !activeHits.includes(t));
       if (activeHits.length) addLimit('Active TFR over area: ' + activeHits.map(t => t.id).join(', '));
-      if (inactive.length) addAdvisory('TFR over area not currently active — verify times: ' + inactive.map(t => t.id).join(', '));
+      if (inactive.length) addAdvisory(`TFR over area not ${fcst ? 'active at ' + view.clock : 'currently active'} — verify times: ` + inactive.map(t => t.id).join(', '));
     }
   }
 
@@ -10989,7 +11358,7 @@ function computeAssessment(snap) {
     const areaPoly = currentAreaPolygon();
     if (areaPoly) {
       const hits = S.importedNotams.filter(n => n.polygons && n.polygons.length &&
-        n.polygons.some(r => polygonsIntersect(r, areaPoly)) && isTfrActiveNow(n, Date.now()));
+        n.polygons.some(r => polygonsIntersect(r, areaPoly)) && isTfrActiveNow(n, refMs || Date.now()));
       if (hits.length) addAdvisory('NOTAM over area — review: ' + hits.map(n => n.id).join(', '));
     }
   }
@@ -11131,9 +11500,9 @@ function computeAssessment(snap) {
     // A fire whose distance is unknown cannot be ruled out as near.
     const nearFires = S.activeFires.filter(f => f.distNm == null || f.distNm < fireNoGoNm);
     if (nearFires.length > 0) {
-      addLimit(`Active fire within ${fireNoGoNm}nm: ` + nearFires.map(f => f.name + (f.distNm === 0 ? ' (launch inside perimeter)' : f.distNm == null ? ' (distance unknown)' : '')).join(', '));
+      addLimit(`Active fire within ${fireNoGoNm}nm: ` + nearFires.map(f => f.name + (f.distNm === 0 ? ' (launch inside perimeter)' : f.distNm == null ? ' (distance unknown)' : '')).join(', ') + nowTag);
     } else if (S.activeFires.some(f => f.distNm < fireCautionNm)) {
-      addAdvisory(`Active fire within ${fireCautionNm}nm — monitor for TFRs`);
+      addAdvisory(`Active fire within ${fireCautionNm}nm — monitor for TFRs` + nowTag);
     }
   }
   if (S.fireDanger && S.fireDanger.ercPct >= 90) {
@@ -11144,7 +11513,8 @@ function computeAssessment(snap) {
   }
 
   // Integrate ADS-B traffic into assessment (CAUTION only, never NO-GO)
-  if (S.adsbAircraft && S.adsbAircraft.length > 0) {
+  // Aircraft in the air now say nothing about the traffic at a later hour.
+  if (!fcst && S.adsbAircraft && S.adsbAircraft.length > 0) {
     const emergencyAc = S.adsbAircraft.filter(ac =>
       ac.squawk === '7500' || ac.squawk === '7600' || ac.squawk === '7700' ||
       (ac.emergency && ac.emergency !== 'none')
@@ -11157,16 +11527,24 @@ function computeAssessment(snap) {
   }
 
   // Geomagnetic (Kp) CAUTION — elevated Kp degrades GNSS positioning
-  if (S.kp != null && thresholds.kpCaution != null && S.kp >= thresholds.kpCaution) {
-    addAdvisory(`Geomagnetic Kp ${S.kp} — GNSS accuracy may degrade`);
+  const kpThen = fcst ? kpAtTime(S.kpForecast, refMs) : null;
+  const kp = kpThen != null ? kpThen : S.kp;
+  if (kp != null && thresholds.kpCaution != null && kp >= thresholds.kpCaution) {
+    addAdvisory(`Geomagnetic Kp ${kp} — GNSS accuracy may degrade`);
   }
 
   // Air quality — hazardous AQI (often wildfire smoke) is NO-GO; unhealthy is CAUTION
-  if (S.aqi != null) {
-    if (thresholds.aqiNoGo != null && S.aqi >= thresholds.aqiNoGo) {
-      addLimit(`Hazardous air quality (AQI ${S.aqi})`);
-    } else if (thresholds.aqiCaution != null && S.aqi >= thresholds.aqiCaution) {
-      addAdvisory(`Unhealthy air quality / smoke (AQI ${S.aqi})`);
+  // (the hourly forecast at a later hour; the current reading, said to be so, where
+  // that forecast has no value).
+  const aqiThen = fcst ? aqiEntryAt(S.aqiHourly, refMs) : null;
+  const aqiIsThen = !!(aqiThen && aqiThen.us_aqi != null);
+  const aqi = aqiIsThen ? aqiThen.us_aqi : S.aqi;
+  if (aqi != null) {
+    const tag = aqiIsThen ? '' : nowTag;
+    if (thresholds.aqiNoGo != null && aqi >= thresholds.aqiNoGo) {
+      addLimit(`Hazardous air quality (AQI ${aqi})` + tag);
+    } else if (thresholds.aqiCaution != null && aqi >= thresholds.aqiCaution) {
+      addAdvisory(`Unhealthy air quality / smoke (AQI ${aqi})` + tag);
     }
   }
 
@@ -11193,7 +11571,9 @@ function computeAssessment(snap) {
   // (limits first, then advisories); the decision stays with the RPIC.
   const display = assessmentDisplay(result);
 
-  S.assessment = { level: result.level, label: display.label, cls: display.cls, limits: display.limits, advisories: display.advisories, text: display.text };
+  S.assessment = { level: result.level, label: display.label, cls: display.cls, limits: display.limits, advisories: display.advisories, text: display.text,
+    // The hour this was judged for; null = the present.
+    forecast: fcst ? { ms: refMs, offset: view.offset, when: view.zoned } : null };
   const badge = document.getElementById('assessBadge');
   badge.textContent = display.label;
   badge.className = 'assessment-badge ' + display.cls;
@@ -11201,7 +11581,23 @@ function computeAssessment(snap) {
   textEl.textContent = display.text;
   textEl.title = display.text; // full listing on hover while collapsed to one line
   renderAssessProfile();
-  if (typeof checkAndNotify === 'function') checkAndNotify(S.assessment); // no-op unless notifications enabled; fires on entry into limits only
+  updateStatusStrip();
+  // No-op unless notifications are enabled; fires on entry into limits only.
+  // Never for a forecast hour: scrubbing is not a change in conditions.
+  if (!fcst && typeof checkAndNotify === 'function') checkAndNotify(S.assessment);
+}
+
+// "FORECAST FOR Thu 1:00 PM PST (+5h), NOT CURRENT", or '' for the present:
+// goes wherever the assessment is copied out of the app (briefing, PDF, print,
+// mission log), where no blue banner travels with it.
+function _assessmentTimeNote() {
+  const f = S.assessment && S.assessment.forecast;
+  return f ? `FORECAST FOR ${f.when} (${f.offset}), NOT CURRENT` : '';
+}
+function _assessTextForExport() {
+  const t = document.getElementById('assessText')?.textContent || '';
+  const note = _assessmentTimeNote();
+  return note ? `[${note}] ${t}` : t;
 }
 
 // "Limits from Config profile: <name>" under the advisories: which Config →
@@ -11243,7 +11639,7 @@ function _setAssessCollapsed(on, persist) {
   if (banner) banner.classList.toggle('collapsed', S.assessCollapsed);
   if (panel) panel.classList.toggle('assess-collapsed', S.assessCollapsed);
   if (btn) {
-    btn.innerHTML = S.assessCollapsed ? '&#9660;' : '&#9650;';
+    btn.innerHTML = S.assessCollapsed ? '&#9660; SHOW' : '&#9650; HIDE';
     btn.setAttribute('aria-expanded', String(!S.assessCollapsed));
     btn.title = S.assessCollapsed ? 'Expand advisories and area info' : 'Collapse advisories and area info';
   }
@@ -12051,9 +12447,25 @@ function togglePanel() {
   document.getElementById('btnPanel').classList.toggle('active');
   // Close hamburger menu when toggling panel
   document.getElementById('headerActions')?.classList.remove('open');
-  setTimeout(() => { S.map.invalidateSize(); if (S.map3d) S.map3d.resize(); }, 350);
+  updateStatusStrip();
+  setTimeout(() => { S.map.invalidateSize(); if (S.map3d) S.map3d.resize(); if (S.panelOpen) _centerActiveTab(); }, 350);
 }
-function switchTab(tab) {
+// Scrolls the tab ROW only. scrollIntoView also scrolls every ancestor,
+// including a panel that could not be scrolled back by hand: opening a tab
+// pushed the advisories and their collapse button off the top for good.
+// Does nothing while the panel is closed (no width to center in); opening the
+// panel calls it again.
+function _centerActiveTab() {
+  const nav = document.getElementById('tabNav');
+  const btn = nav && nav.querySelector('.tab-btn.active');
+  if (!btn || nav.clientWidth <= btn.offsetWidth) return;
+  nav.scrollLeft = btn.offsetLeft - nav.offsetLeft - (nav.clientWidth - btn.offsetWidth) / 2;
+}
+// `reveal` (a tap on the tab itself): also bring the tab's content to the top
+// of the panel. On phones the panel is one long scroller and the tab row sticks
+// to its bottom edge while the advisories are on screen, so without this a tap
+// would change a section that is still off screen.
+function switchTab(tab, reveal) {
   S.activeTab = tab;
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.tab-panel').forEach(p => p.style.display = 'none');
@@ -12061,8 +12473,8 @@ function switchTab(tab) {
   if (panel) panel.style.display = '';
   if (!S.currentArea) document.getElementById('noAreaState').style.display = '';
   else document.getElementById('noAreaState').style.display = 'none';
-  const btn = document.querySelector(`.tab-btn[data-tab="${tab}"]`);
-  if (btn) btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  _centerActiveTab();
+  if (reveal) _revealTabContent();
   if (tab === 'notams' && typeof renderAutoCheckStatus === 'function') renderAutoCheckStatus();
   if (tab === 'config' && document.getElementById('osmPacksSection')) {
     _loadInstalledOsmPacks(false).then(() => renderOsmPackUI()).catch(() => {});
@@ -12070,6 +12482,20 @@ function switchTab(tab) {
       refreshOsmPackManifests(false).catch(() => {});
     }
   }
+}
+
+// Put the start of the open tab right under the tab row. Uses the content's own
+// position: the row is sticky, so its offset is not where it belongs.
+function _revealTabContent() {
+  const panel = document.getElementById('sidePanel');
+  const content = document.getElementById('tabContent');
+  const row = content && content.previousElementSibling;
+  if (!panel || !content || !row) return;
+  content.scrollTop = 0; // wide screens: the tab area has its own scrollbar
+  if (panel.scrollHeight - panel.clientHeight < 1) return;
+  const onPhone = typeof window !== 'undefined' && window.innerWidth <= 900;
+  const y = content.offsetTop - row.offsetHeight;
+  if (onPhone) panel.scrollTop = y;
 }
 
 // Helpers for the layer-control rows added below (used by the newer overlays).
@@ -12145,9 +12571,9 @@ function buildLayerControl() {
   }
 
   // Radar overlay
-  if (S.radarAnim && S.radarAnim.layers && S.radarAnim.layers.length > 0) {
+  if (S.radarFcst || (S.radarAnim && S.radarAnim.layers && S.radarAnim.layers.length > 0)) {
     html += _sectionOpen('radar', 'Radar');
-    const radarOn = S.radarAnim.layers.some(l => S.map.hasLayer(l) && l.options.opacity > 0);
+    const radarOn = _radarIsOn();
     html += `<div class="layer-item${radarOn ? ' active' : ''}" data-layer="radar" onclick="toggleLayer('radar',this)">
       <div class="layer-check"></div><div class="layer-color" style="background:#22c55e"></div><span>Weather Radar</span>
     </div>`;
@@ -12586,7 +13012,16 @@ function setLayerVisible(id, on) {
     }
   } else if (id === 'radar') {
     // Toggle radar frame + its play panel together
-    if (S.radarAnim && S.radarAnim.layers) {
+    if (S.radarFcst) {
+      // A forecast hour is selected: the row drives the HRRR frame, and the
+      // observed frames stay off until the time bar is back at NOW.
+      const f = S.radarFcst;
+      if (f.on !== on) {
+        f.on = on;
+        if (on) _loadForecastRadar();
+        else { _cancelRequest('radarFcst'); _dropForecastRadarLayer(); f.state = 'loading'; }
+      }
+    } else if (S.radarAnim && S.radarAnim.layers) {
       const layer = S.radarAnim.layers[S.radarAnim.index];
       if (on) { if (!S.map.hasLayer(layer)) layer.addTo(S.map); layer.setOpacity(0.5); }
       else {
@@ -12680,7 +13115,7 @@ const PLANS_OFF_LAYERS = ['radar', 'adsb_aircraft', 'adsb_trails', 'swap_radius'
 
 // Radar is not an S.mapLayers entry — its frames live on S.radarAnim.
 function _plansLayerExists(id) {
-  if (id === 'radar') return !!(S.radarAnim && S.radarAnim.layers && S.radarAnim.layers.length);
+  if (id === 'radar') return !!(S.radarFcst || (S.radarAnim && S.radarAnim.layers && S.radarAnim.layers.length));
   return _layerHasFeatures(id);
 }
 
@@ -14134,6 +14569,8 @@ function _briefingObserverLines() {
         + (hasBvlos && rec.bvlosCoverage != null ? ' / ' + Math.round(rec.bvlosCoverage * 100) + '% of BVLOS visible' : '');
     const rangeStr = hasBvlos ? `VLOS ${rec.vlosFt} ft | BVLOS ${rec.bvlosFt} ft` : `VLOS ${rec.vlosFt} ft`;
     out.push(`  ${rec.name || 'Observer'}: ${(+rec.observer.lat).toFixed(5)}, ${(+rec.observer.lng).toFixed(5)} | Drone ${rec.aglFt} ft AGL | ${rangeStr} | ${cov}`);
+    const maxAlt = typeof formatViewshedMaxAlt === 'function' ? formatViewshedMaxAlt(rec) : null;
+    if (maxAlt) out.push(`    Max alt setting: ${maxAlt.detail} (${maxAlt.reminder})`);
     try {
       const glare = _glareAdvisoryText(rec);
       if (glare) out.push(`    Sun glare today: ${glare} (near-overhead passes can glare any time the sun is up)`);
@@ -14177,8 +14614,9 @@ function _briefingTimeLines() {
     out.push(`Weather valid: FORECAST +${idx}h (valid time unknown)`);
   }
   if (idx) {
-    out.push('NOTE: Weather, wind, Kp, ops estimates and the weather limits in the assessment are for the FORECAST hour above. '
-      + 'Airspace, TFRs, NOTAMs, NWS alerts, fire, observed METAR and live traffic are CURRENT-TIME and may change.');
+    out.push('NOTE: Weather, wind, Kp, air quality, ops estimates and the assessment are for the FORECAST hour above '
+      + '(NWS alerts, TFRs and NOTAMs by their published times). Cloud ceiling is not forecast. '
+      + 'Airspace, fire, smoke, observed METAR and live traffic are CURRENT-TIME and may change.');
   }
   return out;
 }
@@ -14209,7 +14647,8 @@ function buildBriefingText() {
   // Assessment
   const badge = document.getElementById('assessBadge')?.textContent || '--';
   const assessText = document.getElementById('assessText')?.textContent || '';
-  lines.push(`ASSESSMENT: ${badge}`);
+  const timeNote = _assessmentTimeNote();
+  lines.push(`ASSESSMENT: ${badge}${timeNote ? ` — ${timeNote}` : ''}`);
   if (assessText) lines.push(assessText);
   lines.push('');
 
@@ -14291,7 +14730,7 @@ function generatePDFBriefing() {
   const rpic = document.getElementById('cfgRPIC')?.value || 'Not specified';
   const aircraft = (S.activeProfile && (S.activeProfile.model || S.activeProfile.name)) || 'Default';
   const assessBadge = document.getElementById('assessBadge')?.textContent || '--';
-  const assessText = document.getElementById('assessText')?.textContent || '';
+  const assessText = _assessTextForExport();
   const now = new Date();
   const dateStr = now.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   const timeLocal = now.toLocaleTimeString('en-US', { hour12: false, timeZone: _localTZ() });
@@ -14616,7 +15055,7 @@ function shareBriefingEmail() {
 
 function _openEmailBriefingWindow(mapDataUrl) {
   const assessBadge = document.getElementById('assessBadge')?.textContent || '--';
-  const assessText = document.getElementById('assessText')?.textContent || '';
+  const assessText = _assessTextForExport();
   const badgeColor = _assessBadgeColor();
   const rpic = document.getElementById('cfgRPIC')?.value || 'Not specified';
   const aircraft = (S.activeProfile && (S.activeProfile.model || S.activeProfile.name)) || 'Default';
@@ -15068,7 +15507,8 @@ async function logMission() {
       // operator saw — the badge never shows a verdict word.
       level: (S.assessment && S.assessment.level) || null,
       label: document.getElementById('assessBadge')?.textContent,
-      text: document.getElementById('assessText')?.textContent,
+      text: _assessTextForExport(),
+      forecastFor: S.assessment && S.assessment.forecast ? new Date(S.assessment.forecast.ms).toISOString() : null,
     },
     wx: {
       temp: S.wx.temperature_2m,
@@ -17649,8 +18089,10 @@ function _observerPopupHtml(rec) {
     : Math.round(rec.coverage * 100) + '% of VLOS visible'
       + (hasBvlos && rec.bvlosCoverage != null ? ' · ' + Math.round(rec.bvlosCoverage * 100) + '% of BVLOS visible' : '');
   const rangeStr = hasBvlos ? `VLOS ${rec.vlosFt} ft · BVLOS ${rec.bvlosFt} ft` : `VLOS ${rec.vlosFt} ft`;
+  const maxAlt = typeof formatViewshedMaxAlt === 'function' ? formatViewshedMaxAlt(rec) : null;
   let html = `<b>${_esc(rec.name || 'Observer')}</b><br>Drone ${rec.aglFt} ft AGL · ${rangeStr}`
-    + (cov ? `<br>${_esc(cov)}` : '');
+    + (cov ? `<br>${_esc(cov)}` : '')
+    + (maxAlt ? `<br>⬆ Max alt setting: ${_esc(maxAlt.detail)}<br><span style="opacity:0.65">(${_esc(maxAlt.reminder)})</span>` : '');
   try {
     const glare = _glareAdvisory(rec);
     if (glare && glare.shielded) {
@@ -17703,6 +18145,11 @@ function _toPersistable(rec) {
     grid: rec.grid, mask: rec.mask,
     coverage: rec.coverage,
     bvlosCoverage: rec.bvlosCoverage != null ? rec.bvlosCoverage : null,
+    obsElevFt: rec.obsElevFt != null ? rec.obsElevFt : null,
+    vlosMaxTerrainFt: rec.vlosMaxTerrainFt != null ? rec.vlosMaxTerrainFt : null,
+    vlosMaxAltFt: rec.vlosMaxAltFt != null ? rec.vlosMaxAltFt : null,
+    bvlosMaxTerrainFt: (rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt && rec.bvlosMaxTerrainFt != null) ? rec.bvlosMaxTerrainFt : null,
+    bvlosMaxAltFt: (rec.bvlosFt != null && rec.bvlosFt > rec.vlosFt && rec.bvlosMaxAltFt != null) ? rec.bvlosMaxAltFt : null,
     demSource: rec.demSource, canopySource: rec.canopySource,
     buildingCount: rec.buildingCount != null ? rec.buildingCount : null,
     structuresInCanopy: !!rec.structuresInCanopy,
@@ -17781,10 +18228,12 @@ function _renderVisibleViewsheds() {
       if (computed.length === 1) legendParts.push('green = VLOS');
       legendParts.push('orange = BVLOS');
     }
+    const maxAlt = typeof formatViewshedMaxAlt === 'function' ? formatViewshedMaxAlt(rec) : null;
+    const maxAltLabel = maxAlt ? ` · Max alt: ${maxAlt.detail}` : '';
     const suffix = computed.length > 1
       ? ` · ${computed.length} viewsheds shown (${legendParts.join(', ')})`
       : (legendParts.length ? ` · ${legendParts.join(', ')}` : '');
-    r.textContent = `${rec.name}: ${covText} @ ${rec.aglFt} ft AGL · DEM ${rec.demSource} · ${canLabel}${bldLabel}${suffix}`;
+    r.textContent = `${rec.name}: ${covText} @ ${rec.aglFt} ft AGL${maxAltLabel} · DEM ${rec.demSource} · ${canLabel}${bldLabel}${suffix}`;
   }
   buildLayerControl();
 }
@@ -17915,9 +18364,14 @@ function renderObserverList() {
     const bvlosBadge = hasBvlos
       ? `<span style="font-family:var(--font-mono);font-size:9px;color:#f97316;border:1px solid rgba(249,115,22,0.45);border-radius:3px;padding:0 3px;flex-shrink:0;" title="BVLOS max ${r.bvlosFt} ft">BVLOS</span>`
       : '';
+    const maxAlt = typeof formatViewshedMaxAlt === 'function' ? formatViewshedMaxAlt(r) : null;
+    const maxAltSpan = maxAlt
+      ? `<span class="vs-obs-maxalt" title="${_esc(`Max alt setting: ${maxAlt.detail} (${maxAlt.reminder})`)}">${_esc(maxAlt.short)}</span>`
+      : '';
     return `<div class="vs-obs-row${shown ? ' active' : ''}" data-id="${r.id}">`
       + `<span class="vs-obs-name" title="Rename" onclick="renameViewshedPrompt('${r.id}')">${_esc(r.name)}</span>`
       + bvlosBadge
+      + maxAltSpan
       + `<span class="vs-obs-cov"${hasBvlos ? ` title="VLOS ${r.vlosFt} ft / BVLOS ${r.bvlosFt} ft"` : ''}>${_esc(cov)}</span>`
       + `<span class="vs-obs-actions">`
       + `<button title="${shown ? 'Hide' : 'Show'}" onclick="toggleViewshedVisible('${r.id}')">${shown ? '◉' : '○'}</button>`
@@ -18053,12 +18507,15 @@ async function runViewshed(id) {
     if (!dem.demFlat) {
       setStatus('viewshedStatus', 'error', 'NO DEM');
       rec.grid = null; rec.mask = null; rec.coverage = null; rec.bvlosCoverage = null;
+      rec.obsElevFt = null; rec.vlosMaxTerrainFt = null; rec.vlosMaxAltFt = null;
+      rec.bvlosMaxTerrainFt = null; rec.bvlosMaxAltFt = null;
       rec.demSource = 'unavailable'; rec.canopySource = can.canopyFlat ? can.source : null;
       rec.buildingCount = null;
       rec.structuresInCanopy = structures;
       rec.backdrop = null;
       rec.horizon = null;
       rec.computedAt = Date.now();
+      if (rec._marker && rec._marker.setPopupContent) rec._marker.setPopupContent(_observerPopupHtml(rec));
       if (typeof saveViewshed === 'function') await saveViewshed(_toPersistable(rec));
       if (!owned()) return;
       if (rec.visible !== false) _renderVisibleViewsheds();
@@ -18094,6 +18551,14 @@ async function runViewshed(id) {
     try { Diag.alloc('viewshedMask', mask.length); } catch (_) {}
     rec.coverage = viewshedCoverage(grid, mask, obsCol, obsRow, vlosM);
     rec.bvlosCoverage = bvlosM ? viewshedCoverage(grid, mask, obsCol, obsRow, bvlosM, vlosM) : null;
+    const maxAlt = typeof viewshedMaxAltitude === 'function'
+      ? viewshedMaxAltitude(grid, dem.demFlat, mask, obsCol, obsRow, aglFt, !!bvlosM)
+      : null;
+    rec.obsElevFt = maxAlt ? maxAlt.obsElevFt : null;
+    rec.vlosMaxTerrainFt = maxAlt ? maxAlt.vlosMaxTerrainFt : null;
+    rec.vlosMaxAltFt = maxAlt ? maxAlt.vlosMaxAltFt : null;
+    rec.bvlosMaxTerrainFt = maxAlt ? maxAlt.bvlosMaxTerrainFt : null;
+    rec.bvlosMaxAltFt = maxAlt ? maxAlt.bvlosMaxAltFt : null;
     rec.demSource = dem.source;
     rec.canopySource = can.canopyFlat ? can.source : null;
     rec.computedAt = Date.now();
@@ -18363,7 +18828,9 @@ function collect3dState() {
   });
   // Current radar frame (if the radar layer is toggled on in 2D).
   let radarUrl = null, radarMaxZoom;
-  if (S.radarAnim && S.radarAnim.layers && S.radarAnim.layers.length) {
+  if (S.radarFcst) {
+    if (S.radarFcst.on && S.radarFcst.url) { radarUrl = S.radarFcst.url; radarMaxZoom = HRRR_TILE_MAX_ZOOM; }
+  } else if (S.radarAnim && S.radarAnim.layers && S.radarAnim.layers.length) {
     const frame = S.radarAnim.layers[S.radarAnim.index];
     if (frame && S.map.hasLayer(frame) && frame.options && frame.options.opacity > 0) {
       const src = _radar3dSource(frame);
@@ -20801,6 +21268,9 @@ if (typeof module !== 'undefined' && module.exports) {
     RADAR_SOURCE_KEY, getRadarSourceSetting, setRadarSource, _renderRadarTile, _noteRadarTile, _radarBackgroundRefresh,
     NWS_TILE_FAIL_LIMIT, RADAR_REFRESH_MS,
     radarToggle, radarStep, updateRadarTime,
+    _syncRadarToTime, _loadForecastRadar, _leaveForecastRadar, _resolveHrrrFrame, _radarIsOn, _clearHrrrMetaCache,
+    stepTimeBar, timeBarToNow, _viewedTime, _markViewedTime, updateStatusStrip,
+    renderAqi, _assessmentTimeNote, _assessTextForExport,
     openExport, closeExport, doExport, doExportGeoJson, getKMLCoords, populateExportModal,
     downloadBlob, exportRasterGeoTiff, exportRasterKmz, gatherVisibleLayerFolders, buildSunWindFolders,
     exportAllViewshedGeoTiffs, exportAllViewshedKmz, _exportObserverRecords, _exportViewshedPolygonRecords,
